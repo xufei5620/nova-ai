@@ -22,16 +22,18 @@
 cargo run --release -p nova-app
 ```
 
-首次启动会打开设置页，填写 API 密钥后即可使用。设置环境变量 `NOVA_DEMO=1` 可以改用本地演示模型和演示智能体，不联网。
+首次启动会打开设置页，填写 API 密钥后即可使用。设置环境变量 `NOVA_DEMO=1` 可以改用本地的演示内容，不联网。
 
-### 智能体
+### Claude Code 和 Codex
 
-点“新智能体任务”，选 Claude Code 或 Codex，再选工作文件夹。
+在输入框左下角的“聊天”里改选 Claude Code 或 Codex，再选工作文件夹。
 
-- 需要 [Node.js](https://nodejs.org/) 22 或更新的版本。第一次使用时，应用会征得同意后从 npm 下载官方的 [ACP](https://agentclientprotocol.com/) 适配器。
+- 不需要自己准备 Node.js 和 Git。第一次使用时点一下下载，应用会从 npm 下载官方的 [ACP](https://agentclientprotocol.com/) 适配器；电脑上没有合适的 Node.js 时，也会从官网下载一份放在自己的文件夹里。
 - 电脑上已有够新的 Claude Code 或 Codex 命令行程序时直接使用，否则一起下载。使用你自己的账号登录，应用不经手登录信息。
-- 审阅和撤销改动需要 [Git](https://git-scm.com/)。文件夹本身不必是 Git 仓库，已有的仓库也不会被改动。
-- 智能体以你的身份运行，应用不提供额外的隔离。请只选信任的文件夹，放宽权限前想清楚。
+- 模型、思考强度和审批方式在输入框底部，随时可以换。“+”里有文件、计划模式、目标、技能和命令，内容以它们实际提供的为准。
+- 工作期间可以继续补充要求。中途换另一家时会开一个新会话，把之前的要求和结果放进输入框，由你看过再发。
+- 改动可以逐个文件查看和撤销。文件夹不必是 Git 仓库，已有的仓库也不会被改动。
+- 它们以你的身份运行，应用不提供额外的隔离。请只选信任的文件夹，放宽审批前想清楚。
 
 Linux 上编译还需要 OpenSSL、xkbcommon、Wayland 和 XCB 的开发包。
 
@@ -56,7 +58,7 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 ## 数据
 
 - 会话、附件和设置：`%LOCALAPPDATA%\nova-ai\nova.db`，未加密。
-- 智能体适配器：`%LOCALAPPDATA%\nova-ai\agents`。
+- Claude Code、Codex 的适配器和 Node.js：`%LOCALAPPDATA%\nova-ai\agents`。
 - 审阅用的文件快照：`%LOCALAPPDATA%\nova-ai\snapshots`，删除会话时一起删除。
 - API 密钥：Windows 凭据管理器，按接口地址分开保存。
 

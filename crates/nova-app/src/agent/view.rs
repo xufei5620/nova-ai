@@ -48,6 +48,7 @@ use super::{
 use crate::{
     attachments::{ImageCache, Source, from_clipboard},
     composer::{Worker, composer, send_button, stop_button, worker_picker},
+    handoff,
     reply_text::shown,
     side_panel::{self, Progress, SidePanel, Source as PanelSource, Step, StepState},
 };
@@ -56,7 +57,7 @@ use crate::{
 const FRAME: Duration = Duration::from_millis(16);
 /// 工作期间写盘的最小间隔。一轮结束时总会再写一次。
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
-/// 闲置这么久就结束智能体进程，下次发消息时再恢复。
+/// 闲置这么久就结束进程，下次发消息时再恢复。
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 const TITLE_CHARS: usize = 30;
 /// 工具输出在界面里最多显示的行数。
@@ -411,8 +412,11 @@ impl AgentView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.input
-            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.input.update(cx, |input, cx| {
+            let end = text.len();
+            input.set_value(text, window, cx);
+            input.set_selected_range(end..end, cx);
+        });
         self.attached = attachments.into_iter().map(Attached::Content).collect();
         cx.notify();
     }
@@ -655,7 +659,7 @@ impl AgentView {
             }
         }
         let next = self.input.read(cx).value();
-        crate::handoff::text(&requests, reply.unwrap_or_default(), &files, next.trim())
+        handoff::text(&requests, reply.unwrap_or_default(), &files, next.trim())
     }
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
@@ -1514,7 +1518,10 @@ impl AgentView {
             } else {
                 &written
             };
-            input.set_value(format!("{prefix} {rest}"), window, cx);
+            let text = format!("{prefix} {rest}");
+            let end = text.len();
+            input.set_value(text, window, cx);
+            input.set_selected_range(end..end, cx);
             input.focus(window, cx);
         });
         cx.notify();

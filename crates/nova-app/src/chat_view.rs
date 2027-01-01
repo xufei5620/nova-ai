@@ -25,7 +25,8 @@ use nova_store::{SessionSummary, Store};
 
 use crate::{
     attachments::{ImageCache, Source, from_clipboard},
-    composer::{Worker, composer, handoff, send_button, stop_button, worker_picker},
+    composer::{Worker, composer, send_button, stop_button, worker_picker},
+    handoff,
     model_menu::ModelMenu,
     reply_text::shown,
     settings_view::direct_warning,
@@ -175,11 +176,13 @@ impl ChatView {
         let mut text = self.input.read(cx).value().to_string();
         let messages = self.session.messages();
         if !messages.is_empty() {
-            let last = |role| {
-                let message = messages.iter().rev().find(|message| message.role == role);
-                message.map_or("", |message| message.text.as_str())
+            let of = |role| {
+                let messages = messages.iter().filter(move |message| message.role == role);
+                messages.map(|message| message.text.as_str())
             };
-            text = handoff(last(Role::User), last(Role::Assistant), &text);
+            let requests: Vec<_> = of(Role::User).collect();
+            let reply = of(Role::Assistant).next_back().unwrap_or_default();
+            text = handoff::text(&requests, reply, &[], text.trim());
         }
         let attachments = std::mem::take(&mut self.attachments);
         self.input
