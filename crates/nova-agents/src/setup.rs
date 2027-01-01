@@ -1,7 +1,7 @@
 use std::{
     env,
     ffi::OsString,
-    fs, io,
+    fs, io, iter,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -9,10 +9,12 @@ use std::{
 
 use nova_core::tr;
 
-use crate::{AgentKind, process};
+use crate::{
+    AgentKind,
+    node::{self, Node, PROBE_TIMEOUT, find_program, parse_version},
+    process, proxy,
+};
 
-const MIN_NODE: u32 = 22;
-const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// 启动适配器要运行的命令。
@@ -27,176 +29,113 @@ pub struct AgentCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setup {
     Ready(AgentCommand),
-    /// 要先下载适配器。`reuse` 表示可以直接用电脑上已有的命令行程序，下载量小得多。
+    /// 要先下载。
     NeedsInstall {
+        /// 可以直接用电脑上已有的命令行程序，下载量小得多。
         reuse: bool,
+        /// 还要下载 Node.js。
+        node: bool,
     },
+    /// 没有合适的 Node.js，这个系统也不能自动下载。
     NodeMissing,
-    NodeTooOld(String),
-    /// 找到的 Node.js 都不带 npm，没法下载适配器。
-    NpmMissing,
 }
 
-struct Node {
-    program: PathBuf,
-    version: String,
-}
-
-impl Node {
-    /// 电脑上可能有好几份 Node.js，别的软件自带的往往较旧或不带 npm。
-    fn find() -> Option<Self> {
-        Self::best(Self::candidates())
-    }
-
-    /// 优先用版本够新又带 npm 的，其次是版本够新的。找到最合适的就不再往后看。
-    fn best(nodes: impl Iterator<Item = Self>) -> Option<Self> {
-        let mut best: Option<(u8, Self)> = None;
-        for node in nodes {
-            let rank = match (node.is_supported(), node.npm()) {
-                (true, Some(_)) => return Some(node),
-                (true, None) => 1,
-                (false, _) => 0,
-            };
-            if best.as_ref().is_none_or(|(known, _)| rank > *known) {
-                best = Some((rank, node));
-            }
-        }
-        best.map(|(_, node)| node)
-    }
-
-    fn is_supported(&self) -> bool {
-        parse_version(&self.version).is_some_and(|version| version[0] >= MIN_NODE)
-    }
-
-    fn candidates() -> impl Iterator<Item = Self> {
-        find_program("node").filter_map(|candidate| {
-            // 版本管理工具放在 PATH 里的可能只是转发程序，问出真正的位置。
-            let output = process::run(
-                Command::new(candidate)
-                    .args(["-p", "process.execPath + '\\n' + process.versions.node"]),
-                PROBE_TIMEOUT,
-            )
-            .ok()
-            .filter(|output| output.status.success())?;
-            let text = String::from_utf8(output.stdout).ok()?;
-            let (program, version) = text.trim().split_once('\n')?;
-            Some(Self {
-                program: program.trim().into(),
-                version: version.trim().into(),
-            })
-        })
-    }
-
-    /// npm 随 Node.js 安装。直接运行它的脚本，不经过 npm.cmd，省去批处理的转义问题。
-    fn npm(&self) -> Option<PathBuf> {
-        let dir = self.program.parent()?;
-        ["node_modules", "../lib/node_modules"]
-            .into_iter()
-            .map(|modules| dir.join(modules).join("npm/bin/npm-cli.js"))
-            .find(|path| path.is_file())
-    }
-}
-
-/// 按 PATH 的顺序找程序，再找常见的安装位置。应用启动后才装的程序不在当前 PATH 里。
-fn find_program(name: &str) -> impl Iterator<Item = PathBuf> {
-    let extensions: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd"]
-    } else {
-        &[""]
-    };
-    let path = env::var_os("PATH").unwrap_or_default();
-    let mut dirs: Vec<PathBuf> = env::split_paths(&path).collect();
-    let extra = [
-        ("ProgramFiles", "nodejs"),
-        ("APPDATA", "npm"),
-        ("USERPROFILE", ".local/bin"),
-        ("HOME", ".local/bin"),
-    ];
-    for (variable, dir) in extra {
-        dirs.extend(env::var_os(variable).map(|base| PathBuf::from(base).join(dir)));
-    }
-    let names: Vec<_> = extensions
-        .iter()
-        .map(|ext| format!("{name}{ext}"))
-        .collect();
-    dirs.into_iter()
-        .filter(|dir| dir.is_absolute())
-        .flat_map(move |dir| names.clone().into_iter().map(move |name| dir.join(name)))
-        .filter(|path| path.is_file())
-}
-
-fn parse_version(text: &str) -> Option<[u32; 3]> {
-    text.split(|c: char| !c.is_ascii_digit() && c != '.')
-        .find_map(|word| {
-            let mut parts = word.split('.').map(str::parse);
-            match (parts.next(), parts.next(), parts.next()) {
-                (Some(Ok(a)), Some(Ok(b)), Some(Ok(c))) => Some([a, b, c]),
-                _ => None,
-            }
-        })
+/// 下载进行到哪一步。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallStep {
+    /// 下载 Node.js，已完成的百分比。
+    Runtime(u8),
+    /// 下载适配器。npm 不报告进度。
+    Connector,
 }
 
 /// 电脑上已有的、版本够新的命令行程序。
 fn installed_cli(kind: AgentKind) -> Option<PathBuf> {
-    let (name, minimum, _) = kind.cli();
-    find_program(name).find(|program| {
+    let cli = kind.tool().cli?;
+    find_program(cli.name).find(|program| {
         process::run(Command::new(program).arg("--version"), PROBE_TIMEOUT)
             .ok()
             .and_then(|output| parse_version(&String::from_utf8_lossy(&output.stdout)))
-            .is_some_and(|version| version >= minimum)
+            .is_some_and(|version| version >= cli.minimum)
     })
 }
 
 /// 完整安装自带命令行程序；精简安装使用电脑上已有的。
 fn install_dir(kind: AgentKind, root: &Path, slim: bool) -> PathBuf {
     let suffix = if slim { "-slim" } else { "" };
-    root.join(format!("{}-{}{suffix}", kind.key(), kind.package_version()))
+    root.join(format!("{}-{}{suffix}", kind.key(), kind.tool().version))
 }
 
 fn entry(kind: AgentKind, dir: &Path) -> PathBuf {
+    let tool = kind.tool();
     dir.join("node_modules")
-        .join(kind.package())
-        .join("dist/index.js")
+        .join(tool.package)
+        .join(tool.script)
 }
 
 /// 检查能否启动。会运行外部程序，不要在界面线程上调用。`root` 是存放适配器的文件夹。
 pub fn check(kind: AgentKind, root: &Path) -> Setup {
-    let Some(node) = Node::find() else {
-        return Setup::NodeMissing;
-    };
-    if !node.is_supported() {
-        return Setup::NodeTooOld(node.version);
-    }
-    let command = |script: PathBuf, env| {
-        Setup::Ready(AgentCommand {
-            program: node.program.clone(),
-            args: vec![script.into()],
-            env,
-        })
-    };
+    let tool = kind.tool();
+    let node = Node::find(root, tool.node);
     let full = entry(kind, &install_dir(kind, root, false));
-    if full.is_file() {
-        return command(full, Vec::new());
-    }
-    let cli = installed_cli(kind);
     let slim = entry(kind, &install_dir(kind, root, true));
-    match cli {
-        Some(cli) if slim.is_file() => {
-            command(slim, vec![(kind.cli().2.into(), cli.into_os_string())])
+    let cli = (!full.is_file()).then(|| installed_cli(kind)).flatten();
+    if let Some(node) = &node {
+        let command = |script: PathBuf| AgentCommand {
+            program: node.program.clone(),
+            args: iter::once(script.into())
+                .chain(tool.args.iter().map(Into::into))
+                .collect(),
+            env: environment(&node.program),
+        };
+        if full.is_file() {
+            return Setup::Ready(command(full));
         }
-        _ if node.npm().is_none() => Setup::NpmMissing,
-        cli => Setup::NeedsInstall {
-            reuse: cli.is_some(),
-        },
+        if let (Some(program), Some(cli), true) = (&cli, &tool.cli, slim.is_file()) {
+            let mut command = command(slim);
+            command.env.push((cli.variable.into(), program.into()));
+            return Setup::Ready(command);
+        }
+    }
+    let usable = node.is_some_and(|node| node.npm().is_some());
+    if !usable && !node::can_download() {
+        return Setup::NodeMissing;
+    }
+    Setup::NeedsInstall {
+        reuse: cli.is_some(),
+        node: !usable,
     }
 }
 
+/// 代理设置，以及能找到 Node.js 的 PATH：用户没装 Node.js 时，智能体运行的命令也能用上这一份。
+fn environment(node: &Path) -> Vec<(OsString, OsString)> {
+    let mut variables = proxy::environment();
+    let path = env::var_os("PATH").unwrap_or_default();
+    let dirs = env::split_paths(&path).chain(node.parent().map(Into::into));
+    if let Ok(path) = env::join_paths(dirs) {
+        variables.push(("PATH".into(), path));
+    }
+    variables
+}
+
 /// 下载适配器。耗时较长，不要在界面线程上调用。
-pub fn install(kind: AgentKind, root: &Path, reuse: bool) -> Result<(), String> {
-    let node = Node::find().ok_or_else(|| tr("没有找到 Node.js", "Node.js not found"))?;
-    let npm = node
-        .npm()
-        .ok_or_else(|| tr("Node.js 里没有 npm", "npm is missing from Node.js"))?;
+pub fn install(
+    kind: AgentKind,
+    root: &Path,
+    reuse: bool,
+    progress: &dyn Fn(InstallStep),
+) -> Result<(), String> {
+    let tool = kind.tool();
+    let usable = || Node::find(root, tool.node).and_then(|node| node.npm().map(|npm| (node, npm)));
+    let (node, npm) = match usable() {
+        Some(found) => found,
+        None => {
+            progress(InstallStep::Runtime(0));
+            node::download(root, &|percent| progress(InstallStep::Runtime(percent)))?;
+            usable().ok_or_else(|| tr("没有找到 Node.js", "Node.js was not found"))?
+        }
+    };
+    progress(InstallStep::Connector);
     let target = install_dir(kind, root, reuse);
     // 先装到临时文件夹，成功后再改名，中断的下载不会被当成装好的。
     let partial = target.with_extension("partial");
@@ -219,22 +158,55 @@ pub fn install(kind: AgentKind, root: &Path, reuse: bool) -> Result<(), String> 
         // 两个适配器都不需要安装脚本，不给依赖包运行脚本的机会。
         .arg("--ignore-scripts")
         .args(reuse.then_some("--omit=optional"))
-        .arg(format!("{}@{}", kind.package(), kind.package_version()))
+        .arg(format!("{}@{}", tool.package, tool.version))
+        .envs(environment(&node.program))
         .current_dir(&partial);
     let output = process::run(&mut command, INSTALL_TIMEOUT).map_err(|error| failed(&error))?;
     if !output.status.success() || !entry(kind, &partial).is_file() {
         let text = String::from_utf8_lossy(&output.stderr);
         let lines: Vec<_> = text.lines().filter(|l| l.contains("npm error")).collect();
         let _ = fs::remove_dir_all(&partial);
-        return Err(failed(&lines.join("\n")));
+        return Err(explain_npm(&lines.join("\n")));
     }
     let publish = || -> io::Result<()> {
         if target.exists() {
             fs::remove_dir_all(&target)?;
         }
-        fs::rename(&partial, &target)
+        process::rename(&partial, &target)
     };
     publish().map_err(|error| failed(&error))
+}
+
+/// 把 npm 的报错变成看得懂的原因，原文留在后面。
+fn explain_npm(text: &str) -> String {
+    let has = |codes: &[&str]| codes.iter().any(|code| text.contains(code));
+    let reason = if has(&["ENOSPC"]) {
+        tr(
+            "磁盘空间不够，请先清理一些空间再试。",
+            "The disk is full. Free some space and try again.",
+        )
+    } else if has(&[
+        "ENOTFOUND",
+        "ETIMEDOUT",
+        "ECONNRESET",
+        "ECONNREFUSED",
+        "EAI_AGAIN",
+        "ERR_SOCKET",
+        "network",
+    ]) {
+        tr(
+            "连不上下载服务器。请检查网络或代理后再试一次。",
+            "The download server could not be reached. Check your network or proxy and try again.",
+        )
+    } else if has(&["EPERM", "EACCES", "EBUSY"]) {
+        tr(
+            "文件被别的程序占用或没有权限。关掉安全软件的拦截后再试一次。",
+            "A file is in use or access was denied. Check your security software and try again.",
+        )
+    } else {
+        tr("安装失败，请再试一次。", "Installation failed. Try again.")
+    };
+    format!("{reason}\n{text}").trim_end().to_string()
 }
 
 /// 打开一个终端窗口，让用户在里面完成登录。
@@ -257,38 +229,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_versions_from_cli_output() {
-        assert_eq!(parse_version("2.1.327 (Claude Code)"), Some([2, 1, 327]));
-        assert_eq!(
-            parse_version("codex-cli 0.180.0-alpha.1"),
-            Some([0, 180, 0])
-        );
-        assert_eq!(parse_version("22.24.0"), Some([22, 24, 0]));
-        assert_eq!(parse_version("未知"), None);
+    fn explains_npm_errors() {
+        let text = explain_npm("npm error code ENOTFOUND");
+        assert!(text.contains('\n') && text.ends_with("ENOTFOUND"));
+        assert_ne!(explain_npm("ENOSPC").lines().next(), text.lines().next());
+        assert!(!explain_npm("").contains('\n'));
     }
 
     #[test]
-    fn prefers_a_supported_node_with_npm() {
-        let root = std::env::temp_dir().join(format!("nova-node-{}", std::process::id()));
-        let npm = root.join("full/node_modules/npm/bin");
-        fs::create_dir_all(&npm).unwrap();
-        fs::write(npm.join("npm-cli.js"), "").unwrap();
-        let node = |dir: &str, version: &str| Node {
-            program: root.join(dir).join("node"),
-            version: version.into(),
-        };
-        let pick = |nodes: Vec<Node>| Node::best(nodes.into_iter()).map(|node| node.version);
-
-        let all = vec![
-            node("full", "18.0.0"),
-            node("bare", "22.1.0"),
-            node("full", "24.0.0"),
-        ];
-        assert_eq!(pick(all).as_deref(), Some("24.0.0"));
-        let without_npm = vec![node("full", "18.0.0"), node("bare", "22.1.0")];
-        assert_eq!(pick(without_npm).as_deref(), Some("22.1.0"));
-        assert_eq!(pick(Vec::new()), None);
-        fs::remove_dir_all(&root).unwrap();
+    fn commands_can_find_node() {
+        let variables = environment(Path::new("/data/node-1/bin/node"));
+        let (_, path) = variables.iter().find(|(name, _)| name == "PATH").unwrap();
+        assert_eq!(
+            env::split_paths(path).last().unwrap(),
+            Path::new("/data/node-1/bin")
+        );
     }
 
     #[test]
