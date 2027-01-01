@@ -53,10 +53,16 @@ impl ThemeChoice {
 }
 
 /// GPUI 的标题栏只跟随系统，这里让它跟随应用主题。失败时只影响标题栏颜色。
+///
+/// Windows 10 改了属性也不重画标题栏，要等窗口的激活状态变化。所以再让标题栏按
+/// 相反的状态和实际状态各画一次。用 `PostMessageW` 是为了不在 GPUI 处理事件时重入窗口过程。
 #[cfg(all(windows, not(test)))]
 fn set_title_bar_dark(window: &Window, dark: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+    use windows_sys::Win32::{
+        Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+        UI::WindowsAndMessaging::{PostMessageW, WM_NCACTIVATE},
+    };
 
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
@@ -64,14 +70,19 @@ fn set_title_bar_dark(window: &Window, dark: bool) {
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return;
     };
+    let hwnd = handle.hwnd.get() as _;
+    let active = window.is_window_active();
     let dark = i32::from(dark);
-    // SAFETY：窗口在本次调用期间有效；属性值是一个 BOOL，大小与类型一致。
+    // SAFETY：窗口在本次调用期间有效；属性值是一个 BOOL，大小与类型一致；消息不带指针。
     unsafe {
         DwmSetWindowAttribute(
-            handle.hwnd.get() as _,
+            hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
             (&raw const dark).cast(),
             size_of::<i32>() as u32,
         );
+        for active in [!active, active] {
+            PostMessageW(hwnd, WM_NCACTIVATE, usize::from(active), 0);
+        }
     }
 }

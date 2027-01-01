@@ -1,7 +1,10 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
+use gpui_kit::component::{Icon, IconName};
 use nova_core::{Backend, EventStream, Message, SessionEvent, event_channel, tr};
 use nova_providers::{HttpBackend, Protocol, ProviderConfig};
+
+use crate::brand::Brand;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Provider {
@@ -38,6 +41,15 @@ impl Provider {
         }
     }
 
+    pub fn icon(self) -> Icon {
+        match self {
+            Self::DeepSeek => Brand::DeepSeek.icon(),
+            Self::OpenAi => Brand::OpenAi.icon(),
+            Self::Anthropic => Brand::Anthropic.icon(),
+            Self::Custom => Icon::new(IconName::Globe),
+        }
+    }
+
     pub fn protocol(self) -> Protocol {
         match self {
             Self::Anthropic => Protocol::Anthropic,
@@ -69,6 +81,8 @@ impl Provider {
 pub struct Models {
     pub active: Provider,
     pub ready: BTreeMap<Provider, ProviderConfig>,
+    /// 各家已存的密钥可以使用的模型。没有查到的不在里面。
+    pub available: BTreeMap<Provider, Vec<String>>,
 }
 
 pub type SharedModels = Rc<RefCell<Models>>;

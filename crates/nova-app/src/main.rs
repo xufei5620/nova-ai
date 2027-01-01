@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod attachments;
+mod brand;
 mod chat_view;
 mod hotkey;
 mod language;

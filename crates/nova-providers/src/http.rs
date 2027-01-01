@@ -48,6 +48,24 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// 拼出完整地址。Anthropic 的接口地址可以不带 `/v1`。
+pub fn endpoint(protocol: Protocol, base_url: &str, path: &str) -> Result<Url, ConfigError> {
+    let base = base_url.trim().trim_end_matches('/');
+    let version = match protocol {
+        Protocol::Anthropic if !base.ends_with("/v1") => "/v1",
+        _ => "",
+    };
+    let url = Url::parse(&format!("{base}{version}{path}")).map_err(|_| ConfigError::InvalidUrl)?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    match url.scheme() {
+        "https" => {}
+        "http" if local => {}
+        "http" => return Err(ConfigError::InsecureUrl),
+        _ => return Err(ConfigError::InvalidUrl),
+    }
+    Ok(url)
+}
+
 #[derive(Clone)]
 pub struct ProviderConfig {
     protocol: Protocol,
@@ -73,23 +91,11 @@ impl ProviderConfig {
         model: &str,
         api_key: &str,
     ) -> Result<Self, ConfigError> {
-        let base = base_url.trim().trim_end_matches('/');
         let path = match protocol {
             Protocol::OpenAi => "/chat/completions",
-            Protocol::Anthropic if base.ends_with("/v1") => "/messages",
-            Protocol::Anthropic => "/v1/messages",
+            Protocol::Anthropic => "/messages",
         };
-        let endpoint = Url::parse(&format!("{base}{path}")).map_err(|_| ConfigError::InvalidUrl)?;
-        let local = matches!(
-            endpoint.host_str(),
-            Some("localhost" | "127.0.0.1" | "[::1]")
-        );
-        match endpoint.scheme() {
-            "https" => {}
-            "http" if local => {}
-            "http" => return Err(ConfigError::InsecureUrl),
-            _ => return Err(ConfigError::InvalidUrl),
-        }
+        let endpoint = endpoint(protocol, base_url, path)?;
         let (model, api_key) = (model.trim(), api_key.trim());
         if model.is_empty() {
             return Err(ConfigError::EmptyModel);
@@ -107,6 +113,14 @@ impl ProviderConfig {
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    /// 同一个接口和密钥，换一个模型。
+    pub fn with_model(&self, model: &str) -> Self {
+        Self {
+            model: model.into(),
+            ..self.clone()
+        }
     }
 }
 
@@ -143,7 +157,7 @@ impl Backend for HttpBackend {
     }
 }
 
-fn runtime() -> &'static Runtime {
+pub fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -156,7 +170,7 @@ fn runtime() -> &'static Runtime {
 }
 
 /// 共用一个客户端以复用连接。
-fn client() -> Result<&'static Client, String> {
+pub fn client() -> Result<&'static Client, String> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -285,7 +299,7 @@ async fn run(config: &ProviderConfig, history: &[Message], tx: &EventSender) -> 
     }
 }
 
-fn describe_network(error: reqwest::Error) -> String {
+pub fn describe_network(error: reqwest::Error) -> String {
     if error.is_timeout() {
         tr(
             "连接超时，请检查网络或代理",
@@ -303,7 +317,7 @@ fn describe_network(error: reqwest::Error) -> String {
     }
 }
 
-async fn describe_status(response: Response) -> String {
+pub async fn describe_status(response: Response) -> String {
     let status = response.status();
     let detail = response
         .text()
@@ -341,7 +355,7 @@ async fn describe_status(response: Response) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::{
         io::{Read, Write},
         net::{TcpListener, TcpStream},
@@ -378,12 +392,8 @@ mod tests {
         }
     }
 
-    /// 启动只应答一次的本地服务，返回配置和收到的请求。
-    fn serve(
-        protocol: Protocol,
-        status: &str,
-        body: &str,
-    ) -> (ProviderConfig, mpsc::Receiver<String>) {
+    /// 启动只应答一次的本地服务，返回地址和收到的请求。
+    pub fn serve_once(status: &str, body: &str) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
             "http://127.0.0.1:{}/v1/",
@@ -396,6 +406,15 @@ mod tests {
             tx.send(read_request(&mut stream)).unwrap();
             stream.write_all(reply.as_bytes()).unwrap();
         });
+        (url, rx)
+    }
+
+    fn serve(
+        protocol: Protocol,
+        status: &str,
+        body: &str,
+    ) -> (ProviderConfig, mpsc::Receiver<String>) {
+        let (url, rx) = serve_once(status, body);
         (
             ProviderConfig::new(protocol, &url, "test-model", "test-key").unwrap(),
             rx,
