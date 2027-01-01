@@ -1,0 +1,17 @@
+[package]
+name = "nova-providers"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+nova-core.workspace = true
+# native-tls 在 Windows 上使用系统自带的 SChannel；system-proxy 读取系统代理设置。
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "json", "system-proxy"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+
+[dev-dependencies]
+futures-executor = "0.3"
+futures-util = "0.3"

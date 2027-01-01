@@ -5,9 +5,14 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+dirs = "6"
+futures-util = "0.3"
 gpui-kit.workspace = true
 nova-core.workspace = true
-futures-util = "0.3"
+nova-providers.workspace = true
+nova-store.workspace = true
+uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+futures-executor = "0.3"
 gpui-kit = { workspace = true, features = ["test-support"] }

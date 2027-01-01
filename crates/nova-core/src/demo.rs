@@ -2,7 +2,7 @@ use std::{thread, time::Duration};
 
 use crate::{Backend, EventStream, Message, Role, SessionEvent, event_channel};
 
-/// 技术验证用的假模型：不联网，按固定节奏流式输出一段长 Markdown。
+/// 演示和测试界面用的假模型：不联网，按固定节奏流式输出一段长 Markdown。
 pub struct DemoBackend {
     pub sections: usize,
     pub chars_per_chunk: usize,
@@ -56,19 +56,6 @@ fn demo_reply(question: &str, sections: usize) -> String {
         ));
     }
     out
-}
-
-/// 生成 `count` 条历史消息，用来验证长列表滚动。
-pub fn demo_history(count: usize) -> Vec<Message> {
-    (0..count)
-        .map(|i| match i % 2 {
-            0 => Message::user(format!("第 {} 个问题", i / 2 + 1)),
-            _ => Message::assistant(format!(
-                "第 {} 个回答，含**加粗**和代码：\n\n```rust\nlet n = {i};\n```",
-                i / 2 + 1
-            )),
-        })
-        .collect()
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@
 
 纯 Rust 编写的 AI 桌面应用，界面使用 [GPUI Kit](https://github.com/longbridge/gpui-kit)，先支持 Windows。
 
-目前处于技术验证阶段：只有一个最小聊天窗口，回复来自本地演示模型，不连接任何服务。
+目前可以连接 DeepSeek 或其他 OpenAI 兼容接口聊天，会话保存在本机。
 
 ## 运行
 
@@ -12,13 +12,18 @@
 cargo run --release -p nova-app
 ```
 
-## 验收项
+首次启动会打开设置页，填写 API 密钥后即可使用。设置环境变量 `NOVA_DEMO=1` 可以改用本地演示模型，不联网。
 
-- 用微软拼音输入中文：候选窗位置正确，按 Enter 上屏时不会误发送。
-- 发送一条消息，长回复流式显示时滚动不卡，向上滚动后不会被拉回底部。
-- 点“载入 1000 条消息”，快速滚动不卡。
+Linux 上编译还需要 OpenSSL、xkbcommon、Wayland 和 XCB 的开发包。
+
+## 数据
+
+- 会话和设置：`%LOCALAPPDATA%\nova-ai\nova.db`，未加密。
+- API 密钥：Windows 凭据管理器，按接口地址分开保存。
 
 ## 结构
 
 - `crates/nova-core`：会话状态和后端接口，不依赖界面。
+- `crates/nova-providers`：模型接口。
+- `crates/nova-store`：本地存储和密钥。
 - `crates/nova-app`：界面。

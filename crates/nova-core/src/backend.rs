@@ -6,6 +6,8 @@ use crate::Message;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionEvent {
     TextDelta(String),
+    /// 模型的思考过程，与正文分开显示，也不会发回给模型。
+    ReasoningDelta(String),
     Completed,
     Failed(String),
 }

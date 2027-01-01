@@ -1,4 +1,8 @@
-use std::{rc::Rc, time::Duration};
+use std::{
+    collections::HashSet,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use futures_util::{FutureExt as _, StreamExt as _};
 use gpui_kit::{
@@ -12,17 +16,32 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use nova_core::{Backend, ChatSession, MessageStatus, Role, SessionEvent, demo_history};
+use nova_core::{Backend, ChatSession, Message, MessageStatus, Role, SessionEvent};
+use nova_store::{SessionSummary, Store};
 
 /// 两次界面刷新的最小间隔。期间到达的文字片段合并成一次更新。
 const FRAME: Duration = Duration::from_millis(16);
-const HISTORY_SIZE: usize = 1000;
+/// 生成期间写盘的最小间隔。结束时总会再写一次。
+const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+const TITLE_CHARS: usize = 30;
+
+pub enum ChatEvent {
+    /// 用户发出了一条消息。第一条消息决定标题。
+    Sent(SessionSummary),
+    SaveFailed(String),
+}
+
+impl EventEmitter<ChatEvent> for ChatView {}
 
 pub struct ChatView {
+    id: String,
+    store: Store,
     backend: Rc<dyn Backend>,
     session: ChatSession,
     /// 与消息一一对应，滚动到时才创建。
     rendered: Vec<Option<Entity<TextViewState>>>,
+    expanded_reasoning: HashSet<usize>,
+    last_saved: Instant,
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     /// 丢弃即取消：流随任务一起释放，后端随之停止。
@@ -31,28 +50,63 @@ pub struct ChatView {
 }
 
 impl ChatView {
-    pub fn new(backend: Rc<dyn Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        id: String,
+        messages: Vec<Message>,
+        backend: Rc<dyn Backend>,
+        store: Store,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let count = messages.len();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
                 .placeholder("输入消息，Enter 发送，Shift+Enter 换行")
         });
-        input.update(cx, |input, cx| input.focus(window, cx));
         let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                 this.send(window, cx);
             }
         });
         Self {
+            id,
+            store,
             backend,
-            session: ChatSession::default(),
-            rendered: Vec::new(),
+            session: ChatSession::with_history(messages),
+            rendered: vec![None; count],
+            expanded_reasoning: HashSet::new(),
+            last_saved: Instant::now(),
             input,
-            scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            scroller: cx.new(|cx| {
+                let mut state = MessageScrollerState::new(count, cx);
+                state.scroll_to_end(cx);
+                state
+            }),
             reply: None,
             _subscription: subscription,
         }
+    }
+
+    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    /// 保存第 `index` 条消息，失败时通知外层提示用户。
+    fn save(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.last_saved = Instant::now();
+        let saved = self
+            .store
+            .save_message(&self.id, index, &self.session.messages()[index]);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(error)) = saved.await {
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(ChatEvent::SaveFailed(error.to_string()))
+                });
+            }
+        })
+        .detach();
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -67,6 +121,18 @@ impl ChatView {
             scroller.append(2, cx);
             scroller.scroll_to_end(cx);
         });
+
+        let summary = SessionSummary {
+            id: self.id.clone(),
+            title: self.title(),
+        };
+        let count = self.session.messages().len();
+        if count == 2 {
+            drop(self.store.create_session(summary.clone()));
+        }
+        self.save(count - 2, cx);
+        self.save(count - 1, cx);
+        cx.emit(ChatEvent::Sent(summary));
 
         let history = self.session.messages();
         let mut events = self.backend.start(&history[..history.len() - 1]);
@@ -90,6 +156,10 @@ impl ChatView {
     }
 
     fn apply(&mut self, batch: Vec<SessionEvent>, cx: &mut Context<Self>) {
+        // 正常结束后流关闭时还会来一次，此时没有可更新的内容。
+        if !self.session.is_streaming() {
+            return;
+        }
         for event in batch {
             self.session.apply(event);
         }
@@ -100,27 +170,34 @@ impl ChatView {
             let text = &self.session.messages()[index].text;
             state.update(cx, |state, cx| state.set_text(text, cx));
         }
+        if !self.session.is_streaming() || self.last_saved.elapsed() >= SAVE_INTERVAL {
+            self.save(index, cx);
+        }
         self.remeasure(index, cx);
         cx.notify();
+    }
+
+    fn title(&self) -> String {
+        let text = self.session.messages().first().map_or("", |m| &m.text);
+        let line = text.lines().next().unwrap_or_default();
+        line.chars().take(TITLE_CHARS).collect()
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.reply = None;
         self.session.stop();
         if let Some(index) = self.session.messages().len().checked_sub(1) {
+            self.save(index, cx);
             self.remeasure(index, cx);
         }
         cx.notify();
     }
 
-    fn load_history(&mut self, cx: &mut Context<Self>) {
-        self.reply = None;
-        self.session = ChatSession::with_history(demo_history(HISTORY_SIZE));
-        self.rendered = vec![None; HISTORY_SIZE];
-        self.scroller.update(cx, |scroller, cx| {
-            scroller.reset(HISTORY_SIZE, cx);
-            scroller.scroll_to_end(cx);
-        });
+    fn toggle_reasoning(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.expanded_reasoning.remove(&index) {
+            self.expanded_reasoning.insert(index);
+        }
+        self.remeasure(index, cx);
         cx.notify();
     }
 
@@ -162,9 +239,36 @@ impl ChatView {
             MessageStatus::Failed(reason) => Some(format!("出错：{reason}")),
             _ => None,
         };
+        let reasoning = (!message.reasoning.is_empty()).then(|| {
+            let expanded = self.expanded_reasoning.contains(&index);
+            let label = if expanded {
+                "收起思考过程"
+            } else {
+                "查看思考过程"
+            };
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_1()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    Button::new(("reasoning", index))
+                        .ghost()
+                        .label(label)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.toggle_reasoning(index, cx)),
+                        ),
+                )
+                .when(expanded, |this| {
+                    this.child(SharedString::from(message.reasoning.clone()))
+                })
+        });
         let text = self.rendered[index]
             .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&message.text, cx)));
-        row.child(TextView::new(text).selectable(true))
+        row.children(reasoning)
+            .child(TextView::new(text).selectable(true))
             .children(note.map(|note| {
                 div()
                     .text_sm()
@@ -196,22 +300,6 @@ impl Render for ChatView {
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child("技术验证 · 本地演示模型")
-                    .child(
-                        Button::new("load-history")
-                            .label(format!("载入 {HISTORY_SIZE} 条消息"))
-                            .on_click(cx.listener(|this, _, _, cx| this.load_history(cx))),
-                    ),
-            )
             .child(
                 div().flex_1().min_h_0().child(
                     MessageScroller::new("messages", self.scroller.clone(), move |index, _, cx| {
@@ -250,6 +338,7 @@ mod tests {
     use nova_core::{
         Backend, EventSender, EventStream, Message, MessageStatus, SessionEvent, event_channel,
     };
+    use nova_store::Store;
 
     // 不能用 `super::*`：它会带入 GPUI 的 `test` 宏，遮蔽标准库的 `#[test]`。
     use super::{ChatView, FRAME};
@@ -278,16 +367,39 @@ mod tests {
         }
     }
 
-    fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<ChatView>, Rc<ManualBackend>) {
+    struct Fixture {
+        window: WindowHandle<Root>,
+        view: Entity<ChatView>,
+        backend: Rc<ManualBackend>,
+        store: Store,
+    }
+
+    fn open(messages: Vec<Message>, cx: &mut TestAppContext) -> Fixture {
+        // 保存结果由真实的存储线程返回。
+        cx.executor().allow_parking();
         cx.update(gpui_kit::init);
         let backend = Rc::new(ManualBackend::default());
+        let store = Store::in_memory().unwrap();
         let mut view = None;
         let window = cx.add_window(|window, cx| {
-            let chat = cx.new(|cx| ChatView::new(backend.clone(), window, cx));
+            let (backend, store) = (backend.clone(), store.clone());
+            let chat = cx.new(|cx| ChatView::new("s".into(), messages, backend, store, window, cx));
+            chat.update(cx, |chat, cx| chat.focus_input(window, cx));
             view = Some(chat.clone());
             Root::new(chat, window, cx)
         });
-        (window, view.unwrap(), backend)
+        Fixture {
+            window,
+            view: view.unwrap(),
+            backend,
+            store,
+        }
+    }
+
+    fn saved(store: &Store) -> Vec<Message> {
+        futures_executor::block_on(store.messages("s"))
+            .unwrap()
+            .unwrap()
     }
 
     fn type_and_enter(window: WindowHandle<Root>, text: &str, cx: &mut TestAppContext) {
@@ -306,8 +418,13 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn enter_sends_and_reply_streams(cx: &mut TestAppContext) {
-        let (window, view, backend) = open(cx);
+    fn enter_sends_streams_and_saves(cx: &mut TestAppContext) {
+        let Fixture {
+            window,
+            view,
+            backend,
+            store,
+        } = open(Vec::new(), cx);
         type_and_enter(window, "你好", cx);
         assert_eq!(backend.0.borrow()[0].0, [Message::user("你好")]);
         view.read_with(cx, |view, cx| {
@@ -327,11 +444,38 @@ mod tests {
             let shown = view.rendered[1].as_ref().expect("回复已渲染");
             assert_eq!(shown.read(cx).rendered_text().as_str().trim(), "你好");
         });
+        assert_eq!(
+            saved(&store),
+            [Message::user("你好"), Message::assistant("**你好**")]
+        );
+        let sessions = futures_executor::block_on(store.sessions())
+            .unwrap()
+            .unwrap();
+        assert_eq!(sessions[0].title, "你好");
+    }
+
+    #[gpui_kit::test]
+    fn reasoning_is_collapsed_until_clicked(cx: &mut TestAppContext) {
+        let mut reply = Message::assistant("答");
+        reply.reasoning = "想".into();
+        let Fixture { window, view, .. } = open(vec![Message::user("问"), reply], cx);
+        view.read_with(cx, |view, _| assert!(view.expanded_reasoning.is_empty()));
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("reasoning", 1usize), cx);
+        })
+        .unwrap();
+        view.read_with(cx, |view, _| assert!(view.expanded_reasoning.contains(&1)));
     }
 
     #[gpui_kit::test]
     fn stop_cancels_the_backend(cx: &mut TestAppContext) {
-        let (window, view, backend) = open(cx);
+        let Fixture {
+            window,
+            view,
+            backend,
+            store,
+        } = open(Vec::new(), cx);
         type_and_enter(window, "一", cx);
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -343,31 +487,36 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(view.session.messages()[1].status, MessageStatus::Stopped);
         });
+        assert_eq!(saved(&store)[1].status, MessageStatus::Stopped);
     }
 
     #[gpui_kit::test]
     fn dropped_stream_is_reported_as_failure(cx: &mut TestAppContext) {
-        let (window, view, backend) = open(cx);
+        let Fixture {
+            window,
+            backend,
+            store,
+            ..
+        } = open(Vec::new(), cx);
         type_and_enter(window, "一", cx);
         backend.0.borrow_mut().clear();
         settle(cx);
-        view.read_with(cx, |view, _| {
-            assert!(matches!(
-                view.session.messages()[1].status,
-                MessageStatus::Failed(_)
-            ));
-        });
+        assert!(matches!(saved(&store)[1].status, MessageStatus::Failed(_)));
     }
 
     #[gpui_kit::test]
     fn long_history_renders_only_visible_rows(cx: &mut TestAppContext) {
-        let (window, view, _) = open(cx);
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            window.click("load-history", cx);
-            window.render_frame(cx);
-        })
-        .unwrap();
+        let history = (0..500)
+            .flat_map(|i| {
+                [
+                    Message::user(format!("问 {i}")),
+                    Message::assistant("答 **粗体**"),
+                ]
+            })
+            .collect();
+        let Fixture { window, view, .. } = open(history, cx);
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
         cx.run_until_parked();
         view.read_with(cx, |view, _| {
             let created = view.rendered.iter().flatten().count();

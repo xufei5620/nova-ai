@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/nova-core", "crates/nova-app"]
+members = ["crates/nova-core", "crates/nova-providers", "crates/nova-store", "crates/nova-app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,8 @@ publish = false
 # GPUI 未到 1.0，锁定精确版本；升级当作单独任务。
 gpui-kit = "=1.2.0"
 nova-core = { path = "crates/nova-core" }
+nova-providers = { path = "crates/nova-providers" }
+nova-store = { path = "crates/nova-store" }
 
 [profile.dev.package."*"]
 opt-level = 1

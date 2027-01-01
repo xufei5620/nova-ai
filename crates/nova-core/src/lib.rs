@@ -6,5 +6,5 @@ mod demo;
 mod session;
 
 pub use backend::{Backend, EventSender, EventStream, SessionEvent, event_channel};
-pub use demo::{DemoBackend, demo_history};
+pub use demo::DemoBackend;
 pub use session::{ChatSession, Message, MessageStatus, Role};

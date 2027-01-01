@@ -18,6 +18,7 @@ pub enum MessageStatus {
 pub struct Message {
     pub role: Role,
     pub text: String,
+    pub reasoning: String,
     pub status: MessageStatus,
 }
 
@@ -26,6 +27,7 @@ impl Message {
         Self {
             role: Role::User,
             text: text.into(),
+            reasoning: String::new(),
             status: MessageStatus::Done,
         }
     }
@@ -34,6 +36,7 @@ impl Message {
         Self {
             role: Role::Assistant,
             text: text.into(),
+            reasoning: String::new(),
             status: MessageStatus::Done,
         }
     }
@@ -70,6 +73,7 @@ impl ChatSession {
         self.messages.push(Message {
             role: Role::Assistant,
             text: String::new(),
+            reasoning: String::new(),
             status: MessageStatus::Streaming,
         });
         true
@@ -82,6 +86,7 @@ impl ChatSession {
         };
         match event {
             SessionEvent::TextDelta(delta) => message.text.push_str(&delta),
+            SessionEvent::ReasoningDelta(delta) => message.reasoning.push_str(&delta),
             SessionEvent::Completed => message.status = MessageStatus::Done,
             SessionEvent::Failed(reason) => message.status = MessageStatus::Failed(reason),
         }
@@ -110,8 +115,11 @@ mod tests {
         assert!(session.submit("  你好  "));
         session.apply(SessionEvent::TextDelta("你".into()));
         session.apply(SessionEvent::TextDelta("好！".into()));
+        session.apply(SessionEvent::ReasoningDelta("想".into()));
         assert!(session.is_streaming());
         session.apply(SessionEvent::Completed);
+        assert_eq!(session.messages()[1].reasoning, "想");
+        session.messages[1].reasoning.clear();
         assert_eq!(
             session.messages(),
             [Message::user("你好"), Message::assistant("你好！")]
