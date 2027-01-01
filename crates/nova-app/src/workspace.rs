@@ -1,6 +1,11 @@
 mod sidebar;
 
-use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{
     component::{
@@ -13,12 +18,13 @@ use gpui_kit::{
 };
 use nova_agents::AgentKind;
 use nova_core::{Attachment, Backend, Message, tr};
-use nova_store::{AgentRecord, SessionSummary, Store};
+use nova_store::{AgentRecord, Project, SessionSummary, Store};
 
 use self::sidebar::Sidebar;
 use crate::{
-    agent::{AgentEventKind, AgentHost, AgentView, Restored},
-    chat_view::{ChatEvent, ChatView},
+    agent::{AgentEventKind, AgentHost, AgentView, Downloads, Restored},
+    chat_view::{ChatEvent, ChatView, Projects},
+    composer::{folder_project, is_folder},
     model::SharedModels,
     model_menu::ModelMenu,
     settings_view::{SettingsEvent, SettingsView},
@@ -118,6 +124,8 @@ impl Workspace {
         };
         this.new_chat(window, cx);
         this.load_sessions(cx);
+        Downloads::shared(&this.agent_host, &this.store, cx)
+            .update(cx, |downloads, cx| downloads.prepare_ahead(cx));
         this
     }
 
@@ -388,20 +396,66 @@ impl Workspace {
         // 已经在一个还没发过消息的新会话里，就不再新建。
         if let Some(id) = self.unused(self.chats.keys()) {
             self.activate(id, window, cx);
+            self.plan_project(None, cx);
             return;
         }
         self.show_chat(uuid::Uuid::new_v4().to_string(), Vec::new(), window, cx);
     }
 
+    /// 能选来放新对话的项目，包括用过的文件夹。
+    fn project_choices(&self, cx: &App) -> Vec<Project> {
+        let projects = self.sections(cx).projects.into_iter();
+        projects.map(|(project, _)| project).collect()
+    }
+
+    /// 还没发消息的当前对话要放进哪个项目，发出第一条消息时归进去。
+    fn plan_project(&mut self, key: Option<String>, cx: &mut Context<Self>) {
+        let project = key.as_ref().map(|key| {
+            let known = self.project_choices(cx).into_iter().find(|p| p.key == *key);
+            known.unwrap_or_else(|| folder_project(Path::new(key)))
+        });
+        match key {
+            Some(key) => self.planned.insert(self.active.clone(), key),
+            None => self.planned.remove(&self.active),
+        };
+        if let Some(chat) = self.chats.get(&self.active) {
+            chat.update(cx, |chat, cx| chat.set_project(project, cx));
+        }
+    }
+
+    /// 最近用的是哪一个，文件夹里还没有人干过活时由它来做。
+    fn last_kind(&self, folder: &str) -> AgentKind {
+        let records = self.sessions.iter();
+        let records: Vec<_> = records
+            .filter_map(|session| self.agent_records.get(&session.id))
+            .collect();
+        let here = records.iter().find(|record| record.cwd == folder);
+        here.or_else(|| records.first())
+            .and_then(|record| AgentKind::from_key(&record.agent))
+            .unwrap_or(AgentKind::Claude)
+    }
+
+    /// 新对话页上选了项目。普通聊天看不到电脑上的文件，选文件夹就改由能干活的来做。
+    fn choose_place(
+        &mut self,
+        chat: &Entity<ChatView>,
+        project: Option<Project>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = project.as_ref().filter(|project| is_folder(project));
+        let kind = folder.map(|project| self.last_kind(&project.key));
+        self.plan_project(project.map(|project| project.key), cx);
+        if let Some(kind) = kind {
+            chat.update(cx, |chat, cx| chat.switch_to(kind, window, cx));
+        }
+    }
+
     /// 项目是文件夹时，用上次在那里的 Claude Code 或 Codex；否则新建聊天。
     fn new_in_project(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let records = self.sessions.iter();
-        let last = records
-            .filter_map(|session| self.agent_records.get(&session.id))
-            .find(|record| record.cwd == key)
-            .and_then(|record| AgentKind::from_key(&record.agent));
-        match last {
-            Some(kind) => {
+        match Path::new(key).is_absolute() {
+            true => {
+                let kind = self.last_kind(key);
                 // 文件夹在创建时确定，所以不用之前开着的空任务。
                 let empty = self.unused(self.agents.keys());
                 if let Some(id) = empty.filter(|id| !self.agents[id].read(cx).has_draft(cx)) {
@@ -411,9 +465,9 @@ impl Workspace {
                 self.show_agent(id, None, Some(key.into()), window, cx);
                 self.agents[&self.active].update(cx, |agent, cx| agent.set_kind(kind, cx));
             }
-            None => self.new_chat(window, cx),
+            false => self.new_chat(window, cx),
         }
-        self.planned.insert(self.active.clone(), key.into());
+        self.plan_project(Some(key.into()), cx);
     }
 
     /// 改由 Claude Code 或 Codex 来做，带上已经输入的内容。
@@ -429,10 +483,8 @@ impl Workspace {
             .planned
             .remove(&self.active)
             .or_else(|| self.project_of(&self.active));
-        // 项目是用过的文件夹时，直接在那里开始。
-        let folder = project
-            .as_ref()
-            .filter(|key| self.agent_records.values().any(|r| r.cwd == **key));
+        // 项目是文件夹时，直接在那里开始。
+        let folder = project.as_ref().filter(|key| Path::new(key).is_absolute());
         // 之前开着的空任务可能有没发的内容，不要盖掉。
         let unused = self.unused(self.agents.keys());
         if folder.is_some() || unused.is_some_and(|id| self.agents[&id].read(cx).has_draft(cx)) {
@@ -457,12 +509,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 普通聊天看不到文件，不留在文件夹里，免得让人误会。
         let project = self.planned.remove(&self.active);
+        let project = project.filter(|key| !Path::new(key).is_absolute());
         self.new_chat(window, cx);
         self.chats[&self.active]
             .update(cx, |chat, cx| chat.set_draft(text, attachments, window, cx));
-        self.planned
-            .extend(project.map(|key| (self.active.clone(), key)));
+        self.plan_project(project, cx);
     }
 
     /// 还没发过消息的会话。
@@ -537,6 +590,16 @@ impl Workspace {
                 self.agent_records.insert(id.into(), record.clone());
             }
             AgentEventKind::Approval => {}
+            // 按新的文件夹归类；放进了自己建的项目的不变。
+            AgentEventKind::FolderChanged => {
+                if self
+                    .planned
+                    .get(id)
+                    .is_some_and(|key| Path::new(key).is_absolute())
+                {
+                    self.planned.remove(id);
+                }
+            }
             AgentEventKind::SaveFailed(error) => self.save_failed(error),
         }
         cx.notify();
@@ -551,8 +614,16 @@ impl Workspace {
     ) {
         let (backend, store) = (self.backend.clone(), self.store.clone());
         let models = self.model_menu(cx);
+        let downloads = Downloads::shared(&self.agent_host, &self.store, cx);
+        let this = cx.weak_entity();
+        let projects: Projects = Rc::new(move |cx| {
+            let this = this.upgrade();
+            this.map_or_else(Vec::new, |this| this.read(cx).project_choices(cx))
+        });
         let chat = cx.new(|cx| {
-            ChatView::new(id.clone(), messages, backend, store, window, cx).with_models(models)
+            ChatView::new(id.clone(), messages, backend, store, window, cx)
+                .with_models(models)
+                .with_projects(projects, downloads, cx)
         });
         cx.subscribe_in(&chat, window, Self::on_chat_event).detach();
         self.chats.insert(id.clone(), chat);
@@ -703,6 +774,7 @@ impl Workspace {
                 text,
                 attachments,
             } => self.switch_to_agent(*kind, text.clone(), attachments.clone(), window, cx),
+            ChatEvent::ChoosePlace(project) => self.choose_place(chat, project.clone(), window, cx),
             ChatEvent::SaveFailed(error) => self.save_failed(error),
         }
         cx.notify();

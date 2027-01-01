@@ -51,6 +51,13 @@ pub fn describe(command: &SlashCommand) -> String {
         "usage" => tr("查看用量和额度", ""),
         "goal" => tr("定一个目标，它会一直做到完成", ""),
         "plan" => tr("打开计划模式", ""),
+        // Codex 自带的技能。
+        "$imagegen" => tr("生成或修改图片", ""),
+        "$openai-docs" => tr("查 OpenAI 的官方文档", ""),
+        "$review-agent" => tr("只检查不改动，先指出最严重的问题", ""),
+        "$skill-creator" => tr("新建或修改一个技能", ""),
+        "$skill-installer" => tr("安装现成的技能", ""),
+        "$create-statusline" => tr("给命令行做一个状态栏", ""),
         _ => "",
     };
     if known.is_empty() {

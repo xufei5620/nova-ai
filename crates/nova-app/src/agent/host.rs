@@ -18,12 +18,12 @@ use crate::model::Provider;
 pub trait AgentHost: Send + Sync + 'static {
     /// 检查能否启动，会运行外部程序，在后台线程上调用。
     fn check(&self, kind: AgentKind) -> Setup;
-    /// 下载适配器，在后台线程上调用。
+    /// 下载适配器，在后台线程上调用。`progress` 返回 `false` 就停下。
     fn install(
         &self,
         kind: AgentKind,
         reuse: bool,
-        progress: &dyn Fn(InstallStep),
+        progress: &dyn Fn(InstallStep) -> bool,
     ) -> Result<(), String>;
     fn connect(
         &self,
@@ -64,7 +64,7 @@ impl AgentHost for LocalHost {
         &self,
         kind: AgentKind,
         reuse: bool,
-        progress: &dyn Fn(InstallStep),
+        progress: &dyn Fn(InstallStep) -> bool,
     ) -> Result<(), String> {
         install(kind, &self.adapters, reuse, progress)
     }
@@ -123,7 +123,12 @@ impl AgentHost for DemoHost {
         })
     }
 
-    fn install(&self, _: AgentKind, _: bool, _: &dyn Fn(InstallStep)) -> Result<(), String> {
+    fn install(
+        &self,
+        _: AgentKind,
+        _: bool,
+        _: &dyn Fn(InstallStep) -> bool,
+    ) -> Result<(), String> {
         Ok(())
     }
 
