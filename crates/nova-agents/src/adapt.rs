@@ -313,10 +313,12 @@ impl Adapter {
             properties.insert(format!("q{index:02}_other"), json!({"type": "string"}));
             questions.push(title.as_str().unwrap_or_default().to_string());
         }
+        // 只有一个短问题时，界面显示的是这一句，不是字段的标题。
+        let heading = questions.first().cloned();
         self.questions.insert(message["id"].to_string(), questions);
         json!({
             "jsonrpc": "2.0", "id": message["id"], "method": "elicitation/create",
-            "params": {"mode": "form", "requestedSchema": {"properties": properties}},
+            "params": {"mode": "form", "message": heading, "requestedSchema": {"properties": properties}},
         })
     }
 
@@ -368,7 +370,17 @@ impl Adapter {
                 json!([{"type": "diff", "path": path?,
                     "oldText": input["old_string"], "newText": input["new_string"]}]),
             ),
-            "apply_patch" => ("edit", patch_changes(input["input"].as_str()?)),
+            "apply_patch" => {
+                let patch = input["input"].as_str()?;
+                match patch_changes(patch) {
+                    Some(changes) => ("edit", changes),
+                    // 看不懂就不能断定只改了哪些文件，把原文给用户看。
+                    None => {
+                        call["rawInput"]["command"] = patch.into();
+                        ("other", json!([]))
+                    }
+                }
+            }
             "bash" | "pwsh" => ("execute", json!([])),
             "glob" | "grep" => ("search", json!([])),
             "web_fetch" => ("fetch", json!([])),
@@ -491,13 +503,14 @@ fn is_inside(path: &Path, cwd: &Path) -> bool {
 
 /// 文件原来的内容。文件不存在时为 `None`，太大或不是文字时按空的算。
 fn existing_text(path: &Path) -> Option<String> {
-    let size = fs::metadata(path).ok()?.len();
-    let text = (size <= MAX_COMPARED).then(|| fs::read_to_string(path).ok());
+    let file = fs::metadata(path).ok()?;
+    let text =
+        (file.is_file() && file.len() <= MAX_COMPARED).then(|| fs::read_to_string(path).ok());
     Some(text.flatten().unwrap_or_default())
 }
 
-/// 把 `*** Begin Patch` 格式的补丁拆成各个文件的前后内容。
-fn patch_changes(patch: &str) -> Value {
+/// 把 `*** Begin Patch` 格式的补丁拆成各个文件的前后内容。有不认识的标记时返回 `None`。
+fn patch_changes(patch: &str) -> Option<Value> {
     let mut changes: Vec<(String, Option<String>, String)> = Vec::new();
     for line in patch.lines() {
         let file = |prefix: &str| {
@@ -510,6 +523,11 @@ fn patch_changes(patch: &str) -> Value {
             changes.push((path, Some(String::new()), String::new()));
         } else if let Some(path) = file("*** Move to: ") {
             changes.push((path, None, String::new()));
+        } else if line.trim_start().starts_with("***") {
+            let known = ["*** Begin Patch", "*** End Patch", "*** End of File"];
+            if !known.contains(&line.trim()) {
+                return None;
+            }
         } else if let Some((_, old, new)) = changes.last_mut() {
             let add = |text: &mut String| {
                 text.push_str(line.get(1..).unwrap_or_default());
@@ -526,10 +544,10 @@ fn patch_changes(patch: &str) -> Value {
             }
         }
     }
-    changes
-        .into_iter()
+    let changes = changes.into_iter()
         .map(|(path, old, new)| json!({"type": "diff", "path": path, "oldText": old, "newText": new}))
-        .collect()
+        .collect();
+    Some(changes)
 }
 
 #[cfg(test)]
@@ -621,6 +639,7 @@ mod tests {
              "options": [{"label": "甲", "description": ""}]}]}});
         let form = adapter.incoming(message.clone()).unwrap();
         let request = crate::question_request(1, &form["params"]).unwrap();
+        assert_eq!(request.message, "颜色？");
         assert_eq!(request.fields.len(), 2);
         assert_eq!(request.fields[0].title, "颜色？");
         assert!(request.fields[0].free_text && request.fields[1].multiple);
@@ -701,11 +720,12 @@ mod tests {
             "*** Begin Patch\n*** Update File: a\n@@\n x\n-旧\n+新\n*** Add File: b\n+一\n*** End Patch",
         );
         assert_eq!(
-            changes,
+            changes.unwrap(),
             json!([
                 {"type": "diff", "path": "a", "oldText": "x\n旧\n", "newText": "x\n新\n"},
                 {"type": "diff", "path": "b", "oldText": null, "newText": "一\n"},
             ])
         );
+        assert_eq!(patch_changes("***  Update File: /etc/hosts\n+x"), None);
     }
 }
