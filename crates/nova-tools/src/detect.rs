@@ -97,7 +97,9 @@ fn candidates(machine: &Machine, tool: Tool, program: &str) -> Vec<PathBuf> {
     folders
         .iter()
         .filter(|folder| folder.is_absolute())
-        .flat_map(|folder| names.iter().map(|name| folder.join(name)))
+        // 重新拼一遍，Windows 上就不会混着两种斜杠。
+        .map(|folder| folder.components().collect::<PathBuf>())
+        .flat_map(|folder| names.iter().map(move |name| folder.join(name)))
         .collect()
 }
 
