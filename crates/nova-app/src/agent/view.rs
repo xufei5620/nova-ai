@@ -308,18 +308,25 @@ impl AgentView {
             ),
         };
         let count = entries.len();
-        let this = cx.weak_entity();
+        let (this, main) = (cx.weak_entity(), cx.weak_entity());
         let source = PanelSource {
+            recap: Some(Rc::new(move |cx| {
+                let main = main.upgrade();
+                main.map(|main| main.read(cx).recap(handoff::recap))
+                    .unwrap_or_default()
+            })),
             progress: Some(Rc::new(move |cx| {
                 let this = this.upgrade();
                 this.map(|this| this.read(cx).progress())
                     .unwrap_or_default()
             })),
             changes: Some(changes.clone()),
+            folder: cwd.clone(),
+            pickable: false,
         };
         let panel = cx.new(|cx| {
             let (id, store) = (id.clone(), store.clone());
-            SidePanel::new(id, store, source, cwd.clone(), false, !fresh, window, cx)
+            SidePanel::new(id, store, source, !fresh, window, cx)
         });
         let mut this = Self {
             id,
@@ -425,6 +432,7 @@ impl AgentView {
         !self.input.read(cx).value().trim().is_empty()
             || !self.attached.is_empty()
             || self.changes.read(cx).has_comments()
+            || self.panel.read(cx).has_unsaved(cx)
     }
 
     /// 正在执行，或者在等用户审批。
@@ -632,6 +640,11 @@ impl AgentView {
     }
 
     fn hand_off_text(&self, cx: &App) -> String {
+        let next = self.input.read(cx).value();
+        self.recap(|requests, reply, files| handoff::text(requests, reply, files, next.trim()))
+    }
+
+    fn recap(&self, write: impl FnOnce(&[&str], &str, &[String]) -> String) -> String {
         let entries = self.log.entries();
         let requests: Vec<_> = entries
             .iter()
@@ -658,8 +671,7 @@ impl AgentView {
                 }
             }
         }
-        let next = self.input.read(cx).value();
-        handoff::text(&requests, reply.unwrap_or_default(), &files, next.trim())
+        write(&requests, reply.unwrap_or_default(), &files)
     }
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {

@@ -30,7 +30,7 @@ use crate::{
     model_menu::ModelMenu,
     reply_text::shown,
     settings_view::direct_warning,
-    side_panel::{self, SidePanel},
+    side_panel::{self, Recap, SidePanel},
 };
 
 /// 两次界面刷新的最小间隔。期间到达的文字片段合并成一次更新。
@@ -92,6 +92,8 @@ pub struct ChatView {
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     panel: Entity<SidePanel>,
+    /// 右侧栏里的侧边聊天才有：主对话的近况，每次提问时带上。
+    aside: Option<Recap>,
     /// 丢弃即取消：流随任务一起释放，后端随之停止。
     reply: Option<Task<()>>,
     _subscription: Subscription,
@@ -118,9 +120,19 @@ impl ChatView {
                 this.send(window, cx);
             }
         });
+        let main = cx.weak_entity();
         let panel = cx.new(|cx| {
-            let (id, store, source) = (id.clone(), store.clone(), Default::default());
-            SidePanel::new(id, store, source, None, true, count > 0, window, cx)
+            let (id, store) = (id.clone(), store.clone());
+            let source = side_panel::Source {
+                recap: Some(Rc::new(move |cx| {
+                    let main = main.upgrade();
+                    main.map(|main| main.read(cx).recap(handoff::recap))
+                        .unwrap_or_default()
+                })),
+                pickable: true,
+                ..Default::default()
+            };
+            SidePanel::new(id, store, source, count > 0, window, cx)
         });
         Self {
             id,
@@ -144,6 +156,7 @@ impl ChatView {
                 state
             }),
             panel,
+            aside: None,
             reply: None,
             _subscription: subscription,
         }
@@ -152,6 +165,12 @@ impl ChatView {
     /// 在输入框里显示模型选择。
     pub fn with_models(mut self, models: ModelMenu) -> Self {
         self.models = Some(models);
+        self
+    }
+
+    /// 作为另一个会话的侧边聊天。
+    pub fn beside(mut self, recap: Recap) -> Self {
+        self.aside = Some(recap);
         self
     }
 
@@ -172,17 +191,23 @@ impl ChatView {
         cx.notify();
     }
 
+    fn recap(&self, write: impl FnOnce(&[&str], &str, &[String]) -> String) -> String {
+        let of = |role| {
+            let messages = self.session.messages().iter();
+            messages
+                .filter(move |message| message.role == role)
+                .map(|message| message.text.as_str())
+        };
+        let requests: Vec<_> = of(Role::User).collect();
+        let reply = of(Role::Assistant).next_back().unwrap_or_default();
+        write(&requests, reply, &[])
+    }
+
     fn switch_to(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
         let mut text = self.input.read(cx).value().to_string();
-        let messages = self.session.messages();
-        if !messages.is_empty() {
-            let of = |role| {
-                let messages = messages.iter().filter(move |message| message.role == role);
-                messages.map(|message| message.text.as_str())
-            };
-            let requests: Vec<_> = of(Role::User).collect();
-            let reply = of(Role::Assistant).next_back().unwrap_or_default();
-            text = handoff::text(&requests, reply, &[], text.trim());
+        if !self.session.messages().is_empty() {
+            text = self
+                .recap(|requests, reply, files| handoff::text(requests, reply, files, text.trim()));
         }
         let attachments = std::mem::take(&mut self.attachments);
         self.input
@@ -260,7 +285,13 @@ impl ChatView {
     }
 
     pub fn has_draft(&self, cx: &App) -> bool {
-        !self.attachments.is_empty() || !self.input.read(cx).value().trim().is_empty()
+        !self.attachments.is_empty()
+            || !self.input.read(cx).value().trim().is_empty()
+            || self.panel.read(cx).has_unsaved(cx)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.session.messages().is_empty()
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -387,7 +418,17 @@ impl ChatView {
     /// 为末尾的空回复请求内容。
     fn start_reply(&mut self, cx: &mut Context<Self>) {
         let history = self.session.messages();
-        let mut events = self.backend.start(&history[..history.len() - 1]);
+        let history = &history[..history.len() - 1];
+        let mut events = match &self.aside {
+            Some(recap) => {
+                let mut history = history.to_vec();
+                if let Some(question) = history.last_mut() {
+                    question.text = handoff::aside(&recap(cx), &question.text);
+                }
+                self.backend.start(&history)
+            }
+            None => self.backend.start(history),
+        };
         self.started = Instant::now();
         self.proxy_failed = false;
         // 没有新内容时也要让用时继续走，看得出没有卡住。
@@ -452,6 +493,10 @@ impl ChatView {
 
     /// 让模型给对话起个看得懂的标题。起不出来就保留原来的。
     fn make_title(&mut self, cx: &mut Context<Self>) {
+        // 侧边聊天不进列表，用不着标题。
+        if self.aside.is_some() {
+            return;
+        }
         let Some(mut events) = self.backend.title(self.session.messages()) else {
             return;
         };
@@ -779,13 +824,17 @@ impl Render for ChatView {
             .on_click(cx.listener(|this, _, window, cx| this.pick_files(window, cx)));
         let mut left = vec![attach.into_any_element()];
         let fresh = self.session.messages().is_empty();
-        let this = cx.weak_entity();
-        let picker = worker_picker(Worker::Chat, move |worker, window, cx| {
-            if let Worker::Agent(kind) = worker {
-                let _ = this.update(cx, |this, cx| this.switch_to(kind, window, cx));
-            }
-        });
-        left.push(picker.into_any_element());
+        // 侧边聊天只用来问一句，不换人干活，也没有自己的右侧栏。
+        let aside = self.aside.is_some();
+        if !aside {
+            let this = cx.weak_entity();
+            let picker = worker_picker(Worker::Chat, move |worker, window, cx| {
+                if let Worker::Agent(kind) = worker {
+                    let _ = this.update(cx, |this, cx| this.switch_to(kind, window, cx));
+                }
+            });
+            left.push(picker.into_any_element());
+        }
         let models = self.models.as_ref().map(ModelMenu::button);
         let right = models.into_iter().chain([action.into_any_element()]);
         let attached = (!pending.is_empty() || self.attachment_error.is_some()).then(|| {
@@ -807,7 +856,12 @@ impl Render for ChatView {
             .aria_label(tr("消息", "Message"))
             .on_paste(move |item, _, cx| paste_view.update(cx, |this, cx| this.paste(item, cx)));
         let input = composer(attached, input, left, right.collect(), cx);
-        let toggle = side_panel::toggle_button(&self.panel, cx).map(|button| {
+        let toggle = if aside {
+            None
+        } else {
+            side_panel::toggle_button(&self.panel, cx)
+        };
+        let toggle = toggle.map(|button| {
             let row = div().px_3().pt_2().flex().justify_end().child(button);
             // 新会话的内容居中，按钮不占位置。
             row.when(fresh, |row| row.absolute().top_0().right_0())
@@ -824,7 +878,14 @@ impl Render for ChatView {
                 this.add_files(files.paths().to_vec(), cx)
             }))
             .children(toggle)
-            .when(fresh, |this| {
+            .when(fresh && aside, |this| {
+                let about = tr(
+                    "在这里随便问，不会打断主对话。回答时会参考主对话最近的内容，关掉标签页后这里的内容不保留。",
+                    "Ask anything here without interrupting the main conversation. Answers take its latest content into account. Nothing here is kept once you close the tab.",
+                );
+                this.child(div().flex_1().min_h_0().child(side_panel::hint(about, cx)))
+            })
+            .when(fresh && !aside, |this| {
                 this.justify_center().child(
                     div()
                         .text_center()
@@ -867,6 +928,9 @@ impl Render for ChatView {
                     )
             }))
             .child(div().w_full().max_w(px(760.)).mx_auto().p_4().child(input));
+        if aside {
+            return conversation.into_any_element();
+        }
         side_panel::layout(conversation, &self.panel, window, cx)
     }
 }
@@ -979,6 +1043,26 @@ mod tests {
     fn settle(cx: &mut TestAppContext) {
         cx.executor().advance_clock(FRAME * 2);
         cx.run_until_parked();
+    }
+
+    #[gpui_kit::test]
+    fn side_chat_knows_the_main_conversation(cx: &mut TestAppContext) {
+        let Fixture {
+            window,
+            view,
+            backend,
+            ..
+        } = open(Vec::new(), cx);
+        view.update(cx, |view, _| {
+            view.aside = Some(Rc::new(|_| "最后的回复：\n改好了\n\n".into()));
+        });
+        type_and_enter(window, "为什么？", cx);
+        let sent = backend.0.borrow()[0].0[0].text.clone();
+        assert!(sent.contains("改好了") && sent.ends_with("为什么？"));
+        view.read_with(cx, |view, _| {
+            let shown = &view.session.messages()[0].text;
+            assert_eq!(shown, "为什么？", "带上的内容不显示给用户");
+        });
     }
 
     #[gpui_kit::test]

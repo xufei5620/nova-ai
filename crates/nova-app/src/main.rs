@@ -78,6 +78,7 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            side_panel::init(cx);
             LanguageChoice::default().apply(cx);
             if let (Some(updater), Some(instances)) = (updater, instances) {
                 update::init(updater, instances, store.clone(), cx);

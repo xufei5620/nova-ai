@@ -114,6 +114,13 @@ enum Shown {
     Unavailable(SharedString),
 }
 
+pub enum PreviewEvent {
+    /// 把这个网页文件显示出来。
+    ShowPage(String),
+}
+
+impl EventEmitter<PreviewEvent> for FilePreview {}
+
 pub struct FilePreview {
     path: PathBuf,
     /// 标题栏里显示的相对路径。
@@ -228,7 +235,7 @@ impl Render for FilePreview {
             });
             if web {
                 button
-                    .primary()
+                    .when(!cfg!(windows), |button| button.primary())
                     .label(tr("用浏览器打开", "Open in browser"))
             } else {
                 button
@@ -236,6 +243,19 @@ impl Render for FilePreview {
                     .icon(Icon::new(gpui_kit::assets::IconName::ExternalLink))
                     .tooltip(tr("用默认程序打开", "Open with the default app"))
             }
+        });
+        // 网页能显示在右侧栏里的系统，优先在这里看。
+        let page = (cfg!(windows) && web && exists)
+            .then(|| url::Url::from_file_path(&self.path).ok())
+            .flatten();
+        let show = page.map(|page| {
+            Button::new("show-page")
+                .primary()
+                .small()
+                .label(tr("预览网页", "Preview page"))
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(PreviewEvent::ShowPage(page.clone().into()));
+                }))
         });
         let source = self.has_source().then(|| {
             Button::new("toggle-source")
@@ -267,6 +287,7 @@ impl Render for FilePreview {
                     .child(self.name.clone()),
             )
             .children(source)
+            .children(show)
             .children(open)
             .children(exists.then(|| {
                 Button::new("reveal-file")

@@ -22,6 +22,7 @@ use crate::{
     model::SharedModels,
     model_menu::ModelMenu,
     settings_view::{SettingsEvent, SettingsView},
+    side_panel::{self, SideChats},
     update::{self, UpdatesEvent},
 };
 
@@ -116,6 +117,15 @@ impl Workspace {
             planned: HashMap::new(),
             notice: notice.map(Into::into),
         };
+        let workspace = cx.weak_entity();
+        let models = this.model_menu(cx);
+        cx.set_global(SideChats {
+            backend: this.backend.clone(),
+            models,
+            use_direct: Rc::new(move |window, cx| {
+                let _ = workspace.update(cx, |this, cx| this.use_direct(window, cx));
+            }),
+        });
         this.new_chat(window, cx);
         this.load_sessions(cx);
         this
@@ -155,8 +165,8 @@ impl Workspace {
                 alert
                     .title(tr("现在重启更新？", "Restart now?"))
                     .description(tr(
-                        "输入框里还有没发送的内容，重启后会丢失。",
-                        "You have an unsent message. Restarting will discard it.",
+                        "没发送的内容、打开的终端和侧边聊天，重启后都会丢失。",
+                        "Unsent messages, open terminals and side chats will be lost.",
                     ))
                     .show_cancel(true)
                     .cancel_text(tr("取消", "Cancel"))
@@ -672,6 +682,13 @@ impl Workspace {
         self.notice = Some(format!("{title}: {error}").into());
     }
 
+    fn use_direct(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = self.models.borrow().active;
+        self.settings.update(cx, |settings, cx| {
+            settings.set_direct(provider, true, window, cx)
+        });
+    }
+
     fn on_chat_event(
         &mut self,
         chat: &Entity<ChatView>,
@@ -682,10 +699,7 @@ impl Workspace {
         match event {
             ChatEvent::Sent(session) => self.move_to_top(session, cx),
             ChatEvent::UseDirect => {
-                let provider = self.models.borrow().active;
-                self.settings.update(cx, |settings, cx| {
-                    settings.set_direct(provider, true, window, cx)
-                });
+                self.use_direct(window, cx);
                 chat.update(cx, |chat, cx| chat.regenerate(cx));
             }
             ChatEvent::Titled { id, from, to } => {
@@ -752,6 +766,7 @@ impl Render for Workspace {
                     }))
                     .child(div().flex_1().min_h_0().child(content)),
             )
+            .child(side_panel::hide_covered_pages())
     }
 }
 

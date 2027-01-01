@@ -4,8 +4,14 @@
 mod files;
 mod preview;
 mod progress;
+mod terminal;
+mod web;
 
-use std::{collections::HashMap, path::PathBuf, rc::Rc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    rc::Rc,
+};
 
 use gpui_kit::{
     component::{
@@ -16,17 +22,45 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use nova_core::tr;
+use nova_core::{Backend, tr};
 use nova_store::Store;
 use serde::{Deserialize, Serialize};
 
 use self::{
     files::{FilesEvent, FilesView, file_icon, relative},
-    preview::FilePreview,
+    preview::{FilePreview, PreviewEvent},
+    terminal::{Terminal, TerminalEvent},
+    web::{WebEvent, WebPage},
 };
-use crate::agent::ChangesView;
+use crate::{
+    agent::ChangesView,
+    chat_view::{ChatEvent, ChatView},
+    model_menu::ModelMenu,
+};
 
 pub use progress::{Progress, Step, StepState, plan_steps};
+pub use web::hide_covered_pages;
+
+pub fn init(cx: &mut App) {
+    terminal::init(cx);
+}
+
+type ReadProgress = Rc<dyn Fn(&App) -> Progress>;
+
+/// 主对话的近况，写成一段给 AI 看的文字。
+pub type Recap = Rc<dyn Fn(&App) -> String>;
+
+type UseDirect = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// 侧边聊天用的模型，所有会话共用。
+pub struct SideChats {
+    pub backend: Rc<dyn Backend>,
+    pub models: ModelMenu,
+    /// 系统代理用不了时改为直连。
+    pub use_direct: UseDirect,
+}
+
+impl Global for SideChats {}
 
 /// 窗口比这窄时放不下两栏，右侧栏盖住对话。
 const SIDE_BY_SIDE: Pixels = px(1000.);
@@ -43,8 +77,14 @@ impl Global for Width {}
 /// 会话提供给右侧栏的内容。新接入的 AI 只要有通用的对话记录就能填好。
 #[derive(Clone, Default)]
 pub struct Source {
-    pub progress: Option<Rc<dyn Fn(&App) -> Progress>>,
+    pub progress: Option<ReadProgress>,
     pub changes: Option<Entity<ChangesView>>,
+    /// 有它才能开侧边聊天。
+    pub recap: Option<Recap>,
+    /// 打开时的工作文件夹。
+    pub folder: Option<PathBuf>,
+    /// 没有固定的工作文件夹，可以由用户选一个来看。
+    pub pickable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +96,10 @@ enum Page {
     Changes,
     Files,
     File(PathBuf),
+    /// 后面几种可以同时开好几个，用编号区分。
+    Terminal(u32),
+    Chat(u32),
+    Web(u32),
 }
 
 /// 存下来的样子，下次打开这个会话时恢复。
@@ -66,6 +110,9 @@ struct Saved {
     active: usize,
     /// 聊天里选过的文件夹。有工作文件夹的会话不用它。
     folder: Option<PathBuf>,
+    /// 各个网页标签的地址。
+    #[serde(default)]
+    webs: BTreeMap<u32, String>,
 }
 
 pub struct SidePanel {
@@ -78,8 +125,12 @@ pub struct SidePanel {
     pages: Vec<Page>,
     active: usize,
     files: Entity<FilesView>,
-    pickable: bool,
     previews: HashMap<PathBuf, Entity<FilePreview>>,
+    terminals: HashMap<u32, Entity<Terminal>>,
+    chats: HashMap<u32, Entity<ChatView>>,
+    /// 显示到时才真正打开网页。
+    webs: HashMap<u32, Entity<WebPage>>,
+    addresses: BTreeMap<u32, String>,
     window: AnyWindowHandle,
     tabs_scroll: ScrollHandle,
     /// 会话已经存下来了。没发过消息的会话不留记录。
@@ -88,7 +139,7 @@ pub struct SidePanel {
 }
 
 /// 居中的一句说明。
-fn hint(text: impl Into<SharedString>, cx: &App) -> AnyElement {
+pub fn hint(text: impl Into<SharedString>, cx: &App) -> AnyElement {
     div()
         .size_full()
         .p_6()
@@ -98,22 +149,20 @@ fn hint(text: impl Into<SharedString>, cx: &App) -> AnyElement {
         .text_center()
         .text_sm()
         .text_color(cx.theme().muted_foreground)
-        .child(text.into())
+        .child(div().w_full().max_w(px(360.)).child(text.into()))
         .into_any_element()
 }
 
 impl SidePanel {
-    /// `folder` 是工作文件夹。`pickable` 表示没有固定的工作文件夹，可以由用户选一个来看。
     pub fn new(
         session: String,
         store: Store,
         source: Source,
-        folder: Option<PathBuf>,
-        pickable: bool,
         restored: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (folder, pickable) = (source.folder.clone(), source.pickable);
         let files = cx.new(|cx| FilesView::new(folder, pickable, window, cx));
         let subscription = cx.subscribe(&files, |this, _, event, cx| match event {
             FilesEvent::Open(path) => this.show(Page::File(path.clone()), cx),
@@ -128,8 +177,11 @@ impl SidePanel {
             pages: Vec::new(),
             active: 0,
             files,
-            pickable,
             previews: HashMap::new(),
+            terminals: HashMap::new(),
+            chats: HashMap::new(),
+            webs: HashMap::new(),
+            addresses: BTreeMap::new(),
             window: window.window_handle(),
             tabs_scroll: ScrollHandle::new(),
             keep: restored,
@@ -174,14 +226,16 @@ impl SidePanel {
                 if this.open || !this.pages.is_empty() {
                     return;
                 }
-                if this.pickable {
+                if this.source.pickable {
                     this.files
                         .update(cx, |files, cx| files.set_folder(saved.folder, cx));
                 }
                 this.pages = saved.pages;
+                this.addresses = saved.webs;
                 this.pages.retain(|page| this.source.offers(page));
                 this.active = saved.active.min(this.pages.len().saturating_sub(1));
                 this.open = saved.open && !this.pages.is_empty();
+                this.tabs_scroll.scroll_to_item(this.active);
                 this.refresh(cx);
             });
         })
@@ -201,11 +255,16 @@ impl SidePanel {
             return;
         }
         let folder = self.files.read(cx).folder().map(Into::into);
+        // 终端和侧边聊天关掉程序就没有了，不用记。
+        let lasting = |page: &&Page| !matches!(page, Page::Terminal(_) | Page::Chat(_));
+        let pages: Vec<_> = self.pages.iter().filter(lasting).cloned().collect();
+        let before = self.pages.iter().take(self.active).filter(lasting).count();
         let saved = Saved {
-            open: self.open,
-            pages: self.pages.clone(),
-            active: self.active,
-            folder: folder.filter(|_| self.pickable),
+            open: self.open && !pages.is_empty(),
+            active: before.min(pages.len().saturating_sub(1)),
+            pages,
+            folder: folder.filter(|_| self.source.pickable),
+            webs: self.addresses.clone(),
         };
         // 路径里有无法用文字表示的字符时存不下来，下次从头开始就行。
         if let Ok(text) = serde_json::to_string(&saved) {
@@ -216,7 +275,19 @@ impl SidePanel {
     pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.files
             .update(cx, |files, cx| files.language_changed(window, cx));
+        for chat in self.chats.values() {
+            chat.update(cx, |chat, cx| chat.language_changed(window, cx));
+        }
+        for web in self.webs.values() {
+            web.update(cx, |web, cx| web.language_changed(window, cx));
+        }
         cx.notify();
+    }
+
+    /// 有终端或侧边聊天开着，关掉程序就没有了。
+    pub fn has_unsaved(&self, cx: &App) -> bool {
+        let used = |chat: &ChatView| !chat.is_empty() || chat.has_draft(cx);
+        !self.terminals.is_empty() || self.chats.values().any(|chat| used(chat.read(cx)))
     }
 
     fn shows(&self, page: &Page) -> bool {
@@ -264,11 +335,113 @@ impl SidePanel {
             Some(folder) => relative(&path, folder),
             None => path.display().to_string(),
         };
+        if let Some(preview) = self.previews.get(&path) {
+            return preview.clone();
+        }
         let window = self.window;
-        self.previews
-            .entry(path.clone())
-            .or_insert_with(|| cx.new(|cx| FilePreview::new(path, name, window, cx)))
-            .clone()
+        let preview = cx.new(|cx| FilePreview::new(path.clone(), name, window, cx));
+        cx.subscribe(&preview, |this, _, event, cx| match event {
+            PreviewEvent::ShowPage(url) => this.show_url(url.clone(), cx),
+        })
+        .detach();
+        self.previews.insert(path, preview.clone());
+        preview
+    }
+
+    /// 已经开着这个网页时直接切过去。
+    fn show_url(&mut self, url: String, cx: &mut Context<Self>) {
+        let known = self.addresses.iter().find(|(_, known)| **known == url);
+        let id = known.map(|(id, _)| *id).unwrap_or_else(|| self.next_id());
+        self.addresses.insert(id, url);
+        self.show(Page::Web(id), cx);
+    }
+
+    fn next_id(&self) -> u32 {
+        let ids = self.pages.iter().filter_map(|page| match page {
+            Page::Terminal(id) | Page::Chat(id) | Page::Web(id) => Some(*id),
+            _ => None,
+        });
+        ids.max().map_or(0, |id| id + 1)
+    }
+
+    /// 从起始页打开一项。可以开好几个的，每次都开新的。
+    fn open_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.next_id();
+        match page {
+            Page::Terminal(_) => {
+                let folder = self.files.read(cx).folder().map(Into::into);
+                let terminal = cx.new(|cx| Terminal::new(folder, cx));
+                cx.subscribe(&terminal, move |this, _, event, cx| match event {
+                    TerminalEvent::Closed => this.close_page(&Page::Terminal(id), cx),
+                })
+                .detach();
+                terminal.update(cx, |terminal, cx| terminal.focus(window, cx));
+                self.terminals.insert(id, terminal);
+                self.show(Page::Terminal(id), cx);
+            }
+            Page::Chat(_) => {
+                let Some(chat) = self.new_chat(window, cx) else {
+                    return;
+                };
+                chat.update(cx, |chat, cx| chat.focus_input(window, cx));
+                self.chats.insert(id, chat);
+                self.show(Page::Chat(id), cx);
+            }
+            Page::Web(_) => self.show(Page::Web(id), cx),
+            page => self.show(page, cx),
+        }
+    }
+
+    fn new_chat(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<ChatView>> {
+        let recap = self.source.recap.clone()?;
+        let shared = cx.try_global::<SideChats>()?;
+        let (backend, models) = (shared.backend.clone(), shared.models.clone());
+        // 只放在内存里，不进对话列表。
+        let store = Store::in_memory().ok()?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let chat = cx.new(|cx| {
+            ChatView::new(id, Vec::new(), backend, store, window, cx)
+                .with_models(models)
+                .beside(recap)
+        });
+        cx.subscribe_in(&chat, window, |_, chat, event, window, cx| {
+            if let ChatEvent::UseDirect = event {
+                let shared = cx.try_global::<SideChats>();
+                if let Some(use_direct) = shared.map(|shared| shared.use_direct.clone()) {
+                    use_direct(window, cx);
+                    chat.update(cx, |chat, cx| chat.regenerate(cx));
+                }
+            }
+        })
+        .detach();
+        Some(chat)
+    }
+
+    fn web(&mut self, id: u32, window: &mut Window, cx: &mut Context<Self>) -> Entity<WebPage> {
+        if let Some(web) = self.webs.get(&id) {
+            return web.clone();
+        }
+        let url = self.addresses.get(&id).cloned().unwrap_or_default();
+        let web = cx.new(|cx| WebPage::new(url, window, cx));
+        cx.subscribe(&web, move |this, web, event, cx| match event {
+            WebEvent::Changed => {
+                let url = web.read(cx).url().to_string();
+                if this.addresses.get(&id) != Some(&url) {
+                    this.addresses.insert(id, url);
+                    this.save(cx);
+                }
+                cx.notify();
+            }
+        })
+        .detach();
+        self.webs.insert(id, web.clone());
+        web
+    }
+
+    fn close_page(&mut self, page: &Page, cx: &mut Context<Self>) {
+        if let Some(index) = self.pages.iter().position(|known| known == page) {
+            self.close(index, cx);
+        }
     }
 
     pub fn toggle(&mut self, cx: &mut Context<Self>) {
@@ -320,8 +493,15 @@ impl SidePanel {
         if index >= self.pages.len() {
             return;
         }
-        if let Page::File(path) = self.pages.remove(index) {
-            self.previews.remove(&path);
+        match self.pages.remove(index) {
+            Page::File(path) => drop(self.previews.remove(&path)),
+            Page::Terminal(id) => drop(self.terminals.remove(&id)),
+            Page::Chat(id) => drop(self.chats.remove(&id)),
+            Page::Web(id) => {
+                self.webs.remove(&id);
+                self.addresses.remove(&id);
+            }
+            _ => {}
         }
         if self.active > index || self.active == self.pages.len() {
             self.active = self.active.saturating_sub(1);
@@ -333,8 +513,15 @@ impl SidePanel {
         self.activated(cx);
     }
 
-    fn label(page: &Page) -> SharedString {
+    fn label(&self, page: &Page, cx: &App) -> SharedString {
         match page {
+            Page::Terminal(_) => tr("终端", "Terminal").into(),
+            Page::Chat(_) => tr("侧边聊天", "Side chat").into(),
+            Page::Web(id) => {
+                let title = self.webs.get(id).and_then(|web| web.read(cx).label());
+                let title = title.map(|title| title.to_string());
+                title.map_or_else(|| tr("网页", "Web page").into(), Into::into)
+            }
             Page::Start => tr("新标签页", "New tab").into(),
             Page::Progress => tr("进度", "Progress").into(),
             Page::Changes => tr("改动", "Changes").into(),
@@ -356,13 +543,16 @@ impl SidePanel {
             Page::Changes => Icon::new(IconName::FileDiff),
             Page::Files => Icon::new(IconName::Folder),
             Page::File(path) => file_icon(path),
+            Page::Terminal(_) => Icon::new(IconName::Terminal),
+            Page::Chat(_) => Icon::new(IconName::MessageCircle),
+            Page::Web(_) => Icon::new(IconName::Globe),
         }
     }
 
     fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = self.pages.iter().enumerate().map(|(index, page)| {
             let active = index == self.active;
-            let name = div().max_w(px(140.)).truncate().child(Self::label(page));
+            let name = div().max_w(px(140.)).truncate().child(self.label(page, cx));
             div()
                 .flex_none()
                 .pr_1()
@@ -467,13 +657,32 @@ impl SidePanel {
                     "Browse the folder and view code, documents and images",
                 ),
             ),
+            (
+                Page::Chat(0),
+                tr(
+                    "临时问一句，不打断主对话",
+                    "Ask a quick question without interrupting",
+                ),
+            ),
+            (
+                Page::Terminal(0),
+                tr("在文件夹里运行命令", "Run commands in the folder"),
+            ),
+            (
+                Page::Web(0),
+                tr(
+                    "打开网址，或者看正在做的网页",
+                    "Open an address or the page you are building",
+                ),
+            ),
         ];
         let cards = choices
             .into_iter()
             .filter(|(page, _)| self.source.offers(page))
+            .filter(|(page, _)| *page != Page::Chat(0) || cx.has_global::<SideChats>())
             .enumerate()
             .map(|(index, (page, about))| {
-                let (icon, label) = (Self::icon(&page), Self::label(&page));
+                let (icon, label) = (Self::icon(&page), self.label(&page, cx));
                 let muted = cx.theme().muted_foreground;
                 let text = div()
                     .flex_1()
@@ -495,7 +704,9 @@ impl SidePanel {
                             .child(icon)
                             .child(text),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.show(page.clone(), cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_page(page.clone(), window, cx)
+                    }))
             });
         div()
             .id("panel-start")
@@ -524,7 +735,8 @@ impl Source {
         match page {
             Page::Progress => self.progress.is_some(),
             Page::Changes => self.changes.is_some(),
-            Page::Start | Page::Files | Page::File(_) => true,
+            Page::Chat(_) => self.recap.is_some(),
+            _ => true,
         }
     }
 
@@ -543,7 +755,8 @@ impl Source {
 }
 
 impl Render for SidePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let empty = || div().into_any_element();
         let body = match self.pages.get(self.active) {
             None | Some(Page::Start) => self.render_start(cx),
             Some(Page::Progress) => {
@@ -552,7 +765,7 @@ impl Render for SidePanel {
             }
             Some(Page::Changes) => match &self.source.changes {
                 Some(changes) => changes.clone().into_any_element(),
-                None => div().into_any_element(),
+                None => empty(),
             },
             Some(Page::Files) => {
                 let changed = self.source.changes.as_ref();
@@ -565,6 +778,18 @@ impl Render for SidePanel {
             Some(Page::File(path)) => {
                 let path = path.clone();
                 self.preview(path, cx).into_any_element()
+            }
+            Some(Page::Terminal(id)) => match self.terminals.get(id) {
+                Some(terminal) => terminal.clone().into_any_element(),
+                None => empty(),
+            },
+            Some(Page::Chat(id)) => match self.chats.get(id) {
+                Some(chat) => chat.clone().into_any_element(),
+                None => empty(),
+            },
+            Some(Page::Web(id)) => {
+                let id = *id;
+                self.web(id, window, cx).into_any_element()
             }
         };
         div()
@@ -640,37 +865,31 @@ pub fn layout(
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf, time::Duration};
+    use std::{fs, path::Path, time::Duration};
 
     use gpui_kit::{
         AppContext as _, Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _,
     };
     use nova_store::{SessionSummary, Store};
 
-    use super::{Page, SidePanel, files::FilesEvent};
+    use super::{Page, SidePanel, Source, files::FilesEvent};
 
     fn open(
         store: &Store,
-        folder: &PathBuf,
+        folder: &Path,
         restored: bool,
         cx: &mut TestAppContext,
     ) -> (WindowHandle<Root>, Entity<SidePanel>) {
         cx.executor().allow_parking();
-        let (store, folder) = (store.clone(), Some(folder.clone()));
+        let (store, folder) = (store.clone(), Some(folder.to_path_buf()));
         let mut panel = None;
         let window = cx.add_window(|window, cx| {
             let view = cx.new(|cx| {
-                let source = Default::default();
-                SidePanel::new(
-                    "s".into(),
-                    store,
-                    source,
+                let source = Source {
                     folder,
-                    false,
-                    restored,
-                    window,
-                    cx,
-                )
+                    ..Default::default()
+                };
+                SidePanel::new("s".into(), store, source, restored, window, cx)
             });
             panel = Some(view.clone());
             Root::new(view, window, cx)
