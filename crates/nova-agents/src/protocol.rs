@@ -1,11 +1,12 @@
 //! ACP 第 1 版的消息。只解析用得到的字段，其余忽略，未知的更新类型直接跳过。
 
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use nova_core::{Attachment, AttachmentContent, tr};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sha2::{Digest as _, Sha256};
 
 /// 一次工具输出最多保留的字节数。
 const MAX_OUTPUT: usize = 64 * 1024;
@@ -190,6 +191,32 @@ impl From<String> for Prompt {
 }
 
 impl Prompt {
+    /// 对方不接收图片时，存成临时文件让它自己去读。存不下来的仍按原样发，由对方说明原因。
+    pub(crate) fn images_as_files(mut self) -> Self {
+        let dir = std::env::temp_dir().join("nova-ai-images");
+        let mut kept = Vec::new();
+        for attachment in self.attachments {
+            let AttachmentContent::Image(kind, data) = &attachment.content else {
+                kept.push(attachment);
+                continue;
+            };
+            let digest = Sha256::digest(&data[..]);
+            let name: String = digest[..8]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let extension = kind.mime().trim_start_matches("image/");
+            let path = dir.join(format!("{name}.{extension}"));
+            let saved = fs::create_dir_all(&dir).and_then(|()| fs::write(&path, &data[..]));
+            match saved {
+                Ok(()) => self.files.push(path),
+                Err(_) => kept.push(attachment),
+            }
+        }
+        self.attachments = kept;
+        self
+    }
+
     pub(crate) fn blocks(&self) -> Vec<Value> {
         let mut text = self.text.clone();
         if !self.files.is_empty() {
@@ -642,6 +669,19 @@ mod tests {
         assert_eq!(tool.paths, Some(vec!["/w/a".to_string()]));
         assert_eq!(tool.note.as_deref(), Some("列出文件"));
         assert_eq!(tool.target.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn images_can_be_sent_as_files() {
+        let image = Attachment::from_bytes("a.png", b"\x89PNG\r\n\x1a\nfile".to_vec()).unwrap();
+        let prompt = Prompt {
+            attachments: vec![image],
+            ..Default::default()
+        };
+        let prompt = prompt.images_as_files();
+        assert!(prompt.attachments.is_empty());
+        assert_eq!(prompt.files[0].extension().unwrap(), "png");
+        assert!(prompt.files[0].is_file());
     }
 
     #[test]

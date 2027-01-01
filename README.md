@@ -8,7 +8,7 @@
 - 填好密钥后自动列出它可以使用的聊天模型，查不到时可以手动填写。
 - 流式回复、停止、重新生成、编辑后重发，可以展开思考过程。
 - 添加图片和文本文件：点“+”选择、拖进窗口，或直接粘贴截图。
-- 让 Claude Code 或 Codex 在选定的文件夹里干活：默认每次改文件、运行命令前都要你批准，改动可以按文件查看、撤销、逐行批注。
+- 让 Claude Code、Codex、Grok Build 或 DeepSeek 在选定的文件夹里干活：默认每次改文件、运行命令前都要你批准，改动可以按文件查看、撤销、逐行批注。
 - 会话保存在本机，可以搜索、重命名和删除。
 - 明暗主题，中文和英文界面。
 - 自动更新：后台下载，重启后生效；可以选正式版或测试版。
@@ -26,10 +26,13 @@ cargo run --release -p nova-app
 
 ### 智能体
 
-点“新智能体任务”，选 Claude Code 或 Codex，再选工作文件夹。
+点“新智能体任务”，选 Claude Code、Codex、Grok Build 或 DeepSeek，再选工作文件夹。
 
 - 需要 [Node.js](https://nodejs.org/) 22 或更新的版本。第一次使用时，应用会征得同意后从 npm 下载官方的 [ACP](https://agentclientprotocol.com/) 适配器。
 - 电脑上已有够新的 Claude Code 或 Codex 命令行程序时直接使用，否则一起下载。使用你自己的账号登录，应用不经手登录信息。
+- Grok Build 用官方程序包 `@xai-official/grok-*`，单独放在 Nova 的文件夹里，不动你自己装的 Grok；登录状态两边共用。
+- DeepSeek 用官方的 DeepSeek Harness（`@deepseek-ai/dsh`，预发布版，约 390 MB）。它没有登录，用你在设置里为 DeepSeek 填的密钥；它在只读沙箱里工作，要改动时先申请。
+- 这两个工具没有权限方式的选项，由 Nova 代管。就算你在它们或 Claude Code 自己的设置里打开过自动放行，在 Nova 里默认仍然每次都问。
 - 审阅和撤销改动需要 [Git](https://git-scm.com/)。文件夹本身不必是 Git 仓库，已有的仓库也不会被改动。
 - 智能体以你的身份运行，应用不提供额外的隔离。请只选信任的文件夹，放宽权限前想清楚。
 
@@ -64,7 +67,7 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 
 - `crates/nova-core`：会话状态和后端接口，不依赖界面。
 - `crates/nova-providers`：模型接口。
-- `crates/nova-agents`：连接 Claude Code 和 Codex，记录文件快照。
+- `crates/nova-agents`：连接 Claude Code、Codex、Grok Build 和 DeepSeek，记录文件快照。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-update`：自动更新。
 - `crates/nova-app`：界面。
