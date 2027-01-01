@@ -69,7 +69,8 @@ fn main() {
     };
     let minimized = std::env::args().any(|arg| arg == update::MINIMIZED);
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        // 默认只带组件自己用的图标，用到别的图标会显示空白，所以带上全部。
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             LanguageChoice::default().apply(cx);
@@ -128,7 +129,11 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Bounds, point, px, size};
+    use gpui_kit::{
+        AssetSource as _, Bounds,
+        assets::{AllAssets, IconName},
+        point, px, size,
+    };
 
     use super::initial_bounds;
 
@@ -140,5 +145,11 @@ mod tests {
         let window = initial_bounds(Some(small));
         assert_eq!(window.size, size(px(976.), px(680.)));
         assert_eq!(window.origin, point(px(124.), px(24.)));
+    }
+
+    #[test]
+    fn bundles_icons_beyond_the_defaults() {
+        let icon = AllAssets.load(&IconName::Download.path());
+        assert!(icon.unwrap().is_some());
     }
 }
