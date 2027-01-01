@@ -5,11 +5,14 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.23"
+ed25519-dalek = "2"
 futures-channel = "0.3"
 # Velopack 自带的下载不读系统代理，所以用 reqwest 另写下载源，配置和 nova-providers 一致。
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "blocking", "system-proxy"] }
 semver = "1"
 serde_json = "1"
+sha2 = "0.11"
 # 自己写下载源要用到 Manifest 类型，它在 public-utils 里。
 velopack = { version = "=1.2.161", features = ["public-utils"] }
 
