@@ -22,6 +22,8 @@ pub struct Message {
     /// 只有用户消息会带附件。
     pub attachments: Vec<Attachment>,
     pub status: MessageStatus,
+    /// 写这条回复的模型。用户消息和旧版本留下的回复没有。
+    pub model: Option<String>,
 }
 
 impl Message {
@@ -32,6 +34,7 @@ impl Message {
             reasoning: String::new(),
             attachments: Vec::new(),
             status: MessageStatus::Done,
+            model: None,
         }
     }
 
@@ -42,6 +45,7 @@ impl Message {
             reasoning: String::new(),
             attachments: Vec::new(),
             status: MessageStatus::Done,
+            model: None,
         }
     }
 }
@@ -114,6 +118,13 @@ impl ChatSession {
         }
     }
 
+    /// 记下正在生成的回复出自哪个模型。
+    pub fn set_model(&mut self, model: Option<String>) {
+        if let Some(message) = self.streaming_mut() {
+            message.model = model;
+        }
+    }
+
     /// 应用后端事件。停止之后才到的事件会被忽略。
     pub fn apply(&mut self, event: SessionEvent) {
         let Some(message) = self.streaming_mut() else {
@@ -123,7 +134,9 @@ impl ChatSession {
             SessionEvent::TextDelta(delta) => message.text.push_str(&delta),
             SessionEvent::ReasoningDelta(delta) => message.reasoning.push_str(&delta),
             SessionEvent::Completed => message.status = MessageStatus::Done,
-            SessionEvent::Failed(reason) => message.status = MessageStatus::Failed(reason),
+            SessionEvent::Failed(reason) | SessionEvent::ProxyFailed(reason) => {
+                message.status = MessageStatus::Failed(reason);
+            }
         }
     }
 

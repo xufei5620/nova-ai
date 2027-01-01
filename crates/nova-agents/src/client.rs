@@ -16,10 +16,13 @@ use tokio::{
 };
 
 use crate::{
-    AgentCommand, AgentEvent, AgentKind, Gateway, TurnEnd, process,
+    AgentCommand, AgentEvent, AgentKind, ConfigOption, FieldAnswer, Gateway, Prompt, QuestionField,
+    TurnEnd,
+    failure::explain,
+    process,
     protocol::{
         AUTH_REQUIRED, NO_MODEL, config_options, initialize_params, login_methods,
-        permission_request, session_update,
+        permission_request, question_reply, question_request, session_update,
     },
 };
 
@@ -33,12 +36,18 @@ const TITLE_CHARS: usize = 60;
 /// 界面发给智能体的操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentRequest {
-    Prompt(String),
+    /// 正在工作时就是中途补充，智能体做完手上这一步会看到。
+    Prompt(Prompt),
     Cancel,
     /// 回答审批。`choice` 为空表示取消。
     Answer {
         key: u64,
         choice: Option<String>,
+    },
+    /// 回答提问。`answers` 为空表示跳过。
+    Reply {
+        key: u64,
+        answers: Option<Vec<FieldAnswer>>,
     },
     SetOption {
         id: String,
@@ -64,8 +73,8 @@ impl AgentHandle {
     }
 
     /// 会话还没就绪时先排队。
-    pub fn prompt(&self, text: String) {
-        self.send(AgentRequest::Prompt(text));
+    pub fn prompt(&self, prompt: impl Into<Prompt>) {
+        self.send(AgentRequest::Prompt(prompt.into()));
     }
 
     /// 停止当前这一轮。等待审批的操作都算取消。
@@ -78,6 +87,11 @@ impl AgentHandle {
         self.send(AgentRequest::Answer { key, choice });
     }
 
+    /// 回答提问。`None` 表示跳过。
+    pub fn reply(&self, key: u64, answers: Option<Vec<FieldAnswer>>) {
+        self.send(AgentRequest::Reply { key, answers });
+    }
+
     pub fn set_option(&self, id: String, value: String) {
         self.send(AgentRequest::SetOption { id, value });
     }
@@ -88,22 +102,32 @@ impl AgentHandle {
     }
 }
 
-/// 启动适配器并打开会话。`resume` 是上次 [`AgentEvent::Ready`] 给出的编号。
-/// 有 `gateway` 时模型请求都发给它，否则用智能体自己登录的账号。
+/// 怎样打开会话。
+#[derive(Debug, Clone, Default)]
+pub struct SessionStart {
+    /// 上次 [`AgentEvent::Ready`] 给出的编号。
+    pub resume: Option<String>,
+    /// 希望使用的选项：类别和值，按顺序设置。没有这个值时用智能体的默认值。
+    /// 权限方式不在里面时是逐项审批。
+    pub options: Vec<(String, String)>,
+    /// 有它时模型请求都发给它，否则用智能体自己登录的账号。
+    pub gateway: Option<Gateway>,
+}
+
+/// 启动适配器并打开会话。
 pub fn connect(
     kind: AgentKind,
     mut command: AgentCommand,
     cwd: PathBuf,
-    resume: Option<String>,
-    gateway: Option<Gateway>,
+    start: SessionStart,
 ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
     let (handle, inbox) = AgentHandle::channel();
     let (events, stream) = unbounded();
-    if gateway.is_some() {
+    if start.gateway.is_some() {
         command.env.extend(kind.gateway_env());
     }
     process::runtime().spawn(async move {
-        let reason = match run(kind, &command, &cwd, resume, gateway, inbox, &events).await {
+        let reason = match run(kind, &command, &cwd, start, inbox, &events).await {
             Ok(()) => return,
             Err(reason) => reason,
         };
@@ -112,14 +136,31 @@ pub fn connect(
     (handle, stream)
 }
 
+fn key_rejected() -> &'static str {
+    tr(
+        "Nova 账号没有被接受，请点左下角退出后重新登录。",
+        "Your Nova account was not accepted. Sign out at the bottom left, then sign in again.",
+    )
+}
+
 /// 已发出、等待回复的请求。
 enum Pending {
     Initialize,
     Gateway,
-    NewSession { context_lost: bool },
+    NewSession {
+        context_lost: bool,
+    },
     Resume,
-    AskMode { context_lost: bool },
+    AskMode {
+        context_lost: bool,
+    },
+    /// 设置用户上次选过的选项。失败时保持现在的选项。
+    Restore {
+        options: Vec<ConfigOption>,
+        context_lost: bool,
+    },
     Prompt,
+    Steer(Prompt),
     SetOption,
     Login,
     Title,
@@ -130,6 +171,7 @@ struct Client<'a> {
     cwd: &'a Path,
     resume: Option<String>,
     gateway: Option<Gateway>,
+    wanted: VecDeque<(String, String)>,
     events: &'a UnboundedSender<AgentEvent>,
     /// 写给适配器的消息，由主循环逐条发出。
     outbox: VecDeque<Value>,
@@ -140,9 +182,12 @@ struct Client<'a> {
     ready: bool,
     /// 新会话还没有标题。
     untitled: bool,
-    queued: VecDeque<String>,
+    queued: VecDeque<Prompt>,
+    /// 等用户审批或回答时补充的话。这时交出去，对方会拖到整轮结束才看，所以等答完再交。
+    held: Vec<Prompt>,
     prompting: bool,
     permissions: HashMap<u64, Value>,
+    questions: HashMap<u64, (Value, Vec<QuestionField>)>,
     kill_at: Option<Instant>,
 }
 
@@ -150,8 +195,7 @@ async fn run(
     kind: AgentKind,
     command: &AgentCommand,
     cwd: &Path,
-    resume: Option<String>,
-    gateway: Option<Gateway>,
+    start: SessionStart,
     mut inbox: mpsc::UnboundedReceiver<AgentRequest>,
     events: &UnboundedSender<AgentEvent>,
 ) -> Result<(), String> {
@@ -165,8 +209,9 @@ async fn run(
     let mut client = Client {
         kind,
         cwd,
-        resume,
-        gateway,
+        resume: start.resume,
+        gateway: start.gateway,
+        wanted: start.options.into(),
         events,
         outbox: VecDeque::new(),
         pending: HashMap::new(),
@@ -176,8 +221,10 @@ async fn run(
         ready: false,
         untitled: false,
         queued: VecDeque::new(),
+        held: Vec::new(),
         prompting: false,
         permissions: HashMap::new(),
+        questions: HashMap::new(),
         kill_at: None,
     };
     client.request("initialize", initialize_params(), Pending::Initialize);
@@ -204,7 +251,7 @@ async fn run(
                 None => break Ok(()),
             },
             _ = sleep_until(kill_at.unwrap_or_else(Instant::now)), if kill_at.is_some() => {
-                break Err(tr("智能体没有响应停止，已强制结束", "The agent ignored Stop and was ended").into());
+                break Err(tr("它没有响应停止，已强制结束。再发一条消息会接着之前的对话", "It did not respond to Stop and was ended. Your next message continues the conversation").into());
             }
         }
     };
@@ -251,25 +298,13 @@ fn describe_exit(error: &str, stderr: &Mutex<VecDeque<String>>) -> String {
     };
     format!(
         "{}\n{detail}",
-        tr("智能体进程已退出", "The agent process exited")
+        tr(
+            "连接意外断开了。再发一条消息会重新连接，接着之前的对话。",
+            "The connection ended unexpectedly. Your next message reconnects and continues the conversation."
+        )
     )
     .trim_end()
     .to_string()
-}
-
-fn key_rejected() -> &'static str {
-    tr(
-        "设置里的密钥无效或已失效",
-        "The key from Settings is not valid or has expired",
-    )
-}
-
-fn error_text(error: &Value) -> String {
-    let message = error["message"].as_str().unwrap_or("?");
-    match error["data"]["details"].as_str() {
-        Some(details) => format!("{message}: {details}"),
-        None => message.to_string(),
-    }
 }
 
 impl Client<'_> {
@@ -292,24 +327,61 @@ impl Client<'_> {
 
     fn handle(&mut self, request: AgentRequest) {
         match request {
-            AgentRequest::Prompt(text) => {
-                self.queued.push_back(text);
-                self.send_queued();
+            AgentRequest::Prompt(prompt) => {
+                let steering = &self.initialized["_meta"]["steering"]["supported"];
+                // 停止之后才发的消息属于下一轮。
+                let running = self.prompting && self.queued.is_empty() && self.kill_at.is_none();
+                if running && *steering == true {
+                    self.held.push(prompt);
+                    self.send_held();
+                } else {
+                    self.queued.push_back(prompt);
+                    self.send_queued();
+                }
             }
             AgentRequest::Cancel => self.cancel(),
             AgentRequest::Answer { key, choice } => {
                 if let Some(id) = self.permissions.remove(&key) {
                     self.answer(id, choice);
+                    self.send_held();
+                }
+            }
+            AgentRequest::Reply { key, answers } => {
+                if let Some((id, fields)) = self.questions.remove(&key) {
+                    self.reply(id, question_reply(&fields, answers));
+                    self.send_held();
                 }
             }
             AgentRequest::SetOption { id, value } => {
-                if let Some(session) = self.session.clone() {
-                    let params = json!({"sessionId": session, "configId": id, "value": value});
-                    self.request("session/set_config_option", params, Pending::SetOption);
+                if self.session.is_some() {
+                    self.set_option(&id, &value, Pending::SetOption);
                 }
             }
             AgentRequest::Login(method) => {
                 self.request("authenticate", json!({"methodId": method}), Pending::Login);
+            }
+        }
+    }
+
+    fn set_option(&mut self, id: &str, value: &str, pending: Pending) {
+        let params = json!({"sessionId": self.session, "configId": id, "value": value});
+        self.request("session/set_config_option", params, pending);
+    }
+
+    /// 把补充的话交给正在工作的智能体。它正好做完时会要求另发一条消息。
+    fn steer(&mut self, prompt: Prompt) {
+        let params = json!({
+            "sessionId": self.session,
+            "prompt": prompt.blocks(),
+            "_meta": {"steering": {"idleBehavior": "promptRequired"}},
+        });
+        self.request("_session/steering", params, Pending::Steer(prompt));
+    }
+
+    fn send_held(&mut self) {
+        if self.permissions.is_empty() && self.questions.is_empty() {
+            for prompt in std::mem::take(&mut self.held) {
+                self.steer(prompt);
             }
         }
     }
@@ -334,9 +406,14 @@ impl Client<'_> {
         let params = json!({"sessionId": self.session});
         self.outbox
             .push_back(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": params}));
+        self.queued.clear();
+        self.held.clear();
         // 协议要求：取消时，所有等待中的审批都回答“已取消”。
         for (_, id) in std::mem::take(&mut self.permissions) {
             self.answer(id, None);
+        }
+        for (_, (id, _)) in std::mem::take(&mut self.questions) {
+            self.reply(id, json!({"action": "cancel"}));
         }
         self.kill_at
             .get_or_insert_with(|| Instant::now() + CANCEL_GRACE);
@@ -346,20 +423,18 @@ impl Client<'_> {
         if !self.ready || self.prompting {
             return;
         }
-        if let Some(text) = self.queued.pop_front() {
+        if let Some(prompt) = self.queued.pop_front() {
             self.prompting = true;
+            self.emit(AgentEvent::TurnStarted);
             // 没有标题时 Codex 会另开一个会话来起名：要多花一次额度，而且那个会话
             // 不听 `gateway_env` 里的设置，会把密钥临时写进用户文件夹。
             let untitled = std::mem::take(&mut self.untitled);
             if untitled && self.kind == AgentKind::Codex && self.gateway.is_some() {
-                let title: String = text.chars().take(TITLE_CHARS).collect();
+                let title: String = prompt.text.chars().take(TITLE_CHARS).collect();
                 let params = json!({"sessionId": self.session, "title": title});
                 self.request("session/set_title", params, Pending::Title);
             }
-            let params = json!({
-                "sessionId": self.session,
-                "prompt": [{"type": "text", "text": text}],
-            });
+            let params = json!({"sessionId": self.session, "prompt": prompt.blocks()});
             self.request("session/prompt", params, Pending::Prompt);
         }
     }
@@ -417,6 +492,30 @@ impl Client<'_> {
                     _ => self.answer(id, None),
                 }
             }
+            ("elicitation/create", Some(id)) => {
+                let (key, id) = (self.next_id, id.clone());
+                self.next_id += 1;
+                match question_request(key, params) {
+                    Some(request) if self.kill_at.is_none() => {
+                        self.questions.insert(key, (id, request.fields.clone()));
+                        self.emit(AgentEvent::Question(request));
+                    }
+                    _ => self.reply(id, json!({"action": "cancel"})),
+                }
+            }
+            ("$/cancel_request", _) => {
+                let id = &params["requestId"];
+                let permission = self.permissions.iter().find(|(_, found)| *found == id);
+                let question = self.questions.iter().find(|(_, (found, _))| found == id);
+                let key = permission
+                    .map(|(key, _)| *key)
+                    .or(question.map(|(key, _)| *key));
+                if let Some(key) = key {
+                    self.permissions.remove(&key);
+                    self.questions.remove(&key);
+                    self.emit(AgentEvent::Withdrawn(key));
+                }
+            }
             (_, Some(_)) => {
                 let id = message["id"].take();
                 self.outbox.push_back(json!({
@@ -440,8 +539,8 @@ impl Client<'_> {
                     // 不支持时不能照常继续，否则会悄悄用掉用户自己的账号。
                     Some(_) if self.initialized["agentCapabilities"]["providers"].is_null() => {
                         return Err(tr(
-                            "这个版本的连接组件不能使用设置里的密钥",
-                            "This connector version cannot use the key from Settings",
+                            "这个版本的连接组件不能使用 Nova 账号",
+                            "This connector version cannot use your Nova account",
                         )
                         .into());
                     }
@@ -459,14 +558,11 @@ impl Client<'_> {
                 return Err(key_rejected().into());
             }
             (Pending::NewSession { .. } | Pending::Resume, Some(error))
-                if error["code"] == NO_MODEL =>
+                if error["code"] == NO_MODEL && self.gateway.is_some() =>
             {
                 return Err(format!(
                     "{} {} {}",
-                    tr(
-                        "设置里的密钥没有",
-                        "The key from Settings has no model that"
-                    ),
+                    tr("Nova 账号里没有", "Your Nova account has no model that"),
                     self.kind.label(),
                     tr("能用的模型", "can use")
                 ));
@@ -482,9 +578,11 @@ impl Client<'_> {
             (Pending::NewSession { context_lost }, None) => {
                 self.session = result["sessionId"].as_str().map(Into::into);
                 if self.session.is_none() {
-                    return Err(
-                        tr("智能体没有返回会话编号", "The agent returned no session").into(),
-                    );
+                    return Err(tr(
+                        "没能打开会话，请重试",
+                        "The session could not be opened. Try again",
+                    )
+                    .into());
                 }
                 self.untitled = true;
                 self.ask_first(result, context_lost);
@@ -496,29 +594,39 @@ impl Client<'_> {
             // 旧会话可能已被清理，改开新会话，并告诉用户之前的内容它不记得了。
             (Pending::Resume, Some(_)) => self.new_session(true),
             (Pending::AskMode { context_lost }, None) => {
-                self.make_ready(config_options(&result), context_lost)
+                self.restore(config_options(&result), context_lost)
             }
+            (Pending::Restore { context_lost, .. }, None) => {
+                self.restore(config_options(&result), context_lost)
+            }
+            (
+                Pending::Restore {
+                    options,
+                    context_lost,
+                },
+                Some(_),
+            ) => self.restore(options, context_lost),
             // 切不到逐项审批就不能开工，否则可能不经同意改文件。
             (Pending::AskMode { .. }, Some(error)) => {
                 return Err(format!(
                     "{}: {}",
                     tr(
                         "不能切换到逐项审批，已停止",
-                        "Could not turn on approval for every action, so the agent was stopped"
+                        "Could not turn on approval for every action, so it was stopped"
                     ),
-                    error_text(&error)
+                    explain(&error)
                 ));
             }
             (Pending::Prompt, error) => {
                 self.prompting = false;
                 self.kill_at = None;
                 self.permissions.clear();
+                self.questions.clear();
                 let end = match &error {
                     Some(error) => {
-                        let text = if auth {
-                            key_rejected().into()
-                        } else {
-                            error_text(error)
+                        let text = match auth {
+                            true => key_rejected().into(),
+                            false => explain(error),
                         };
                         self.emit(AgentEvent::Error(text));
                         TurnEnd::Failed
@@ -526,7 +634,16 @@ impl Client<'_> {
                     None => TurnEnd::parse(&result),
                 };
                 self.emit(AgentEvent::TurnEnded(end));
+                self.queued.extend(self.held.drain(..));
                 self.send_queued();
+            }
+            (Pending::Steer(_), None) if result["outcome"] == "injected" => {}
+            // 没赶上这一轮，或智能体暂时不能接受：作为下一条消息发出，不能丢。
+            (Pending::Steer(prompt), _) => {
+                if self.kill_at.is_none() {
+                    self.queued.push_back(prompt);
+                    self.send_queued();
+                }
             }
             (Pending::SetOption, None) => {
                 self.emit(AgentEvent::Options(config_options(&result)));
@@ -534,10 +651,10 @@ impl Client<'_> {
             (Pending::Title, _) => {}
             (Pending::Login, None) => self.emit(AgentEvent::LoggedIn),
             (Pending::SetOption | Pending::Login, Some(error)) => {
-                self.emit(AgentEvent::Error(error_text(&error)));
+                self.emit(AgentEvent::Error(explain(&error)));
             }
             (Pending::Initialize | Pending::Gateway | Pending::NewSession { .. }, Some(error)) => {
-                return Err(error_text(&error));
+                return Err(explain(&error));
             }
         }
         Ok(())
@@ -549,22 +666,35 @@ impl Client<'_> {
         let wanted = self.kind.ask_mode();
         let mode = options.iter().find(|option| option.category == "mode");
         if mode.is_some_and(|mode| mode.current == wanted) {
-            self.make_ready(options, context_lost);
+            self.restore(options, context_lost);
             return;
         }
-        let params = json!({
-            "sessionId": self.session,
-            "configId": mode.map_or("mode", |mode| mode.id.as_str()),
-            "value": wanted,
-        });
-        self.request(
-            "session/set_config_option",
-            params,
-            Pending::AskMode { context_lost },
-        );
+        let id = mode.map_or("mode", |mode| mode.id.as_str()).to_string();
+        self.set_option(&id, wanted, Pending::AskMode { context_lost });
     }
 
-    fn make_ready(&mut self, options: Vec<crate::ConfigOption>, context_lost: bool) {
+    /// 逐个恢复用户选过的选项，全部处理完才接受消息。换模型后能选的思考强度可能不同，
+    /// 所以每次都按最新的选项判断。
+    fn restore(&mut self, options: Vec<ConfigOption>, context_lost: bool) {
+        while let Some((category, value)) = self.wanted.pop_front() {
+            let option = options.iter().find(|option| {
+                (option.category == category || option.id == category)
+                    && option.current != value
+                    && option.choices.iter().any(|choice| choice.value == value)
+            });
+            if let Some(id) = option.map(|option| option.id.clone()) {
+                let pending = Pending::Restore {
+                    options,
+                    context_lost,
+                };
+                self.set_option(&id, &value, pending);
+                return;
+            }
+        }
+        self.make_ready(options, context_lost);
+    }
+
+    fn make_ready(&mut self, options: Vec<ConfigOption>, context_lost: bool) {
         self.ready = true;
         self.emit(AgentEvent::Ready {
             id: self.session.clone().unwrap_or_default(),

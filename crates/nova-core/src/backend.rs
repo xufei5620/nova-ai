@@ -10,6 +10,8 @@ pub enum SessionEvent {
     ReasoningDelta(String),
     Completed,
     Failed(String),
+    /// 系统代理用不了。用户同意后可以改为直连再试。
+    ProxyFailed(String),
 }
 
 pub type EventStream = mpsc::UnboundedReceiver<SessionEvent>;
@@ -22,4 +24,14 @@ pub fn event_channel() -> (EventSender, EventStream) {
 /// 产生回复的一方。丢弃返回的流就是取消，后端发送失败后应立即停止工作。
 pub trait Backend: 'static {
     fn start(&self, history: &[Message]) -> EventStream;
+
+    /// 下一条回复会由哪个模型写，用来显示在回复旁边。
+    fn model(&self) -> Option<String> {
+        None
+    }
+
+    /// 给对话起一个简短的标题。不支持时返回 `None`。
+    fn title(&self, _history: &[Message]) -> Option<EventStream> {
+        None
+    }
 }

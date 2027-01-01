@@ -1,5 +1,6 @@
 use std::{
-    collections::{BTreeSet, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -15,7 +16,7 @@ use gpui_kit::{
         clipboard::Clipboard,
         diff::{Diff, DiffFile, DiffState},
         input::{InputEvent, Textarea, TextareaState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
         resizable::{h_resizable, resizable_panel},
         spinner::Spinner,
@@ -25,27 +26,41 @@ use gpui_kit::{
     *,
 };
 use nova_agents::{
-    AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, ConfigOption, Entry, Gateway,
-    LoginMethod, PermissionRequest, PlanStepStatus, Setup, Snapshot, SnapshotError, ToolCall,
+    AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, ConfigOption, Entry, FieldAnswer,
+    Gateway, InstallStep, LoginMethod, PermissionRequest, PlanStep, PlanStepStatus, Prompt,
+    QuestionRequest, SessionStart, Setup, SlashCommand, Snapshot, SnapshotError, ToolCall,
     ToolKind, ToolStatus, Transcript, TurnEnd, file_patch, open_login, preview_change,
     relative_path,
 };
-use nova_core::tr;
+use nova_core::{Attachment, AttachmentContent, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
+use serde::{Deserialize, Serialize};
 
 use crate::model::SharedModels;
 
 use super::{
     AgentHost,
     changes::{ChangesEvent, ChangesView},
-    labels::{brand_icon, choice_label, is_unrestricted, option_label, tool_icon},
+    commands,
+    labels::{
+        brand_icon, choice_label, extra_label, is_unrestricted, mode_hint, option_label,
+        plan_choice_label, scope_label, tool_icon,
+    },
+    question::{Answered, QuestionCard},
+    steps,
+};
+use crate::{
+    attachments::{ImageCache, Source, from_clipboard},
+    composer::{Worker, composer, send_button, stop_button, worker_picker},
+    handoff,
+    reply_text::shown,
 };
 
 /// 两次界面刷新的最小间隔。期间到达的事件合并成一次更新。
 const FRAME: Duration = Duration::from_millis(16);
 /// 工作期间写盘的最小间隔。一轮结束时总会再写一次。
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
-/// 闲置这么久就结束智能体进程，下次发消息时再恢复。
+/// 闲置这么久就结束进程，下次发消息时再恢复。
 const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 const TITLE_CHARS: usize = 30;
 /// 工具输出在界面里最多显示的行数。
@@ -53,12 +68,21 @@ const OUTPUT_LINES: usize = 200;
 /// 窗口比这窄时，改动和对话不并排，只显示其中一个。
 const SIDE_BY_SIDE: Pixels = px(1000.);
 const NODE_URL: &str = "https://nodejs.org/";
-const GIT_URL: &str = "https://git-scm.com/downloads/win";
+/// 失败后点“继续”时发出的话。
+fn resume_text() -> &'static str {
+    tr("继续", "Continue")
+}
 
-fn placeholder() -> &'static str {
+fn placeholder(running: bool) -> &'static str {
+    if running {
+        return tr(
+            "可以随时补充要求，它会边做边看",
+            "Add to your request at any time",
+        );
+    }
     tr(
-        "描述任务，Enter 发送，Shift+Enter 换行",
-        "Describe a task. Enter sends, Shift+Enter adds a line",
+        "说说要做什么，Enter 发送，Shift+Enter 换行",
+        "Say what you need. Enter sends, Shift+Enter adds a line",
     )
 }
 
@@ -67,8 +91,19 @@ pub enum AgentEventKind {
     Sent(SessionSummary),
     /// 会话的设置有变化。
     Record(AgentRecord),
-    /// 开始或不再等待审批。
+    /// 开始或不再等用户审批、回答。
     Approval,
+    /// 发第一条消息之前，用户改选了普通聊天。
+    SwitchToChat {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    /// 开始之后改由另一个接着做：在同一个文件夹开新会话，说明先放进输入框。
+    HandOff {
+        kind: AgentKind,
+        folder: Option<PathBuf>,
+        text: String,
+    },
     SaveFailed(String),
 }
 
@@ -84,13 +119,76 @@ pub struct Restored {
 enum SetupState {
     Checking,
     Done(Setup),
-    Installing,
+    Installing(InstallStep),
     Failed(String),
+}
+
+/// 输入框里等着发送的附件。
+enum Attached {
+    /// 图片，直接交给它看。
+    Content(Attachment),
+    /// 其他文件，由它自己去读。
+    File(PathBuf),
+}
+
+impl Attached {
+    /// 在后台线程上调用。能当图片看的读进来，其余只记位置。
+    fn from_path(path: PathBuf) -> Self {
+        match Source::File(path.clone()).load() {
+            Ok(attachment) if matches!(attachment.content, AttachmentContent::Image(..)) => {
+                Self::Content(attachment)
+            }
+            _ => Self::File(path),
+        }
+    }
+
+    fn name(&self) -> String {
+        match self {
+            Self::Content(attachment) => attachment.name.clone(),
+            Self::File(path) => AgentView::folder_name(path),
+        }
+    }
+}
+
+/// 每个工具上次用的选项，新任务沿用。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct SavedOptions {
+    /// 类别和值，按设置的顺序。权限方式不保存，新任务总是从逐项审批开始。
+    chosen: Vec<(String, String)>,
+    /// 上次见到的全部选项，连上之前先显示它们。
+    options: Vec<ConfigOption>,
+}
+
+fn options_key(kind: AgentKind) -> String {
+    format!("agent-options-{}", kind.key())
 }
 
 struct Preview {
     key: u64,
     diff: Entity<DiffState>,
+    /// 差异一共多少行，决定显示多高。
+    lines: usize,
+}
+
+/// 输入框底部有固定位置的选项类别。其余选项放进“+”菜单。
+const PLACED: [&str; 4] = ["model", "thought_level", "mode", PLAN_SWITCH];
+/// Codex 的计划模式是单独的开关，Claude Code 的是一种权限方式。
+const PLAN_SWITCH: &str = "collaboration_mode";
+
+/// 选过的选项用类别记，不同工具、不同版本的编号会变。没有固定位置的可能同类别有几个，用编号记。
+fn option_key(option: &ConfigOption) -> &str {
+    if PLACED.contains(&option.category.as_str()) {
+        &option.category
+    } else {
+        &option.id
+    }
+}
+
+/// 计划模式怎么开关。
+struct PlanSwitch {
+    category: &'static str,
+    off: String,
+    on: bool,
 }
 
 pub struct AgentView {
@@ -98,7 +196,7 @@ pub struct AgentView {
     store: Store,
     host: Arc<dyn AgentHost>,
     models: SharedModels,
-    /// 当前连接用的服务。设置改了以后要重新连接。
+    /// 当前连接用的 Nova 账号。换了以后要重新连接。
     gateway: Option<Gateway>,
     kind: AgentKind,
     cwd: Option<PathBuf>,
@@ -109,27 +207,58 @@ pub struct AgentView {
     log: Transcript,
     /// 与对话里的文字段落对应，滚动到时才创建。
     rendered: Vec<Option<Entity<TextViewState>>>,
+    /// 展开了详情的步骤。
     expanded: HashSet<usize>,
+    /// 展开了的步骤组，用第一项的位置表示。
+    open_groups: HashSet<usize>,
     unsaved: BTreeSet<usize>,
     last_saved: Instant,
     agent: Option<AgentHandle>,
     events: Option<Task<()>>,
     options: Vec<ConfigOption>,
+    /// 用户选过的选项，重新连接时要再设置一遍。
+    chosen: Vec<(String, String)>,
+    saved: SavedOptions,
+    commands: Vec<SlashCommand>,
+    /// 上次连接一打开就断了。用户发消息之前不再自动重连，免得反复报错。
+    broken: bool,
+    usage: Option<(u64, u64)>,
     running: bool,
+    /// 这一轮开始的时间，结束后换成用时。
+    started_at: Option<Instant>,
+    took: Option<Duration>,
+    clock: Option<Task<()>>,
+    /// 上一轮出错停下了，可以点“继续”。
+    failed: bool,
     /// 这一轮的消息已经交给智能体。之前点停止只需作废本地的准备工作。
     prompted: bool,
     /// 发送前的准备工作，丢弃即取消。
     prepare: Option<Task<()>>,
     idle: Option<Task<()>>,
+    /// 准备期间用户补充的话，准备好后一起发。
+    waiting: Vec<Prompt>,
     /// 最近一条消息，登录之后自动重发。
-    last_prompt: Option<String>,
+    last_prompt: Option<Prompt>,
     login: Option<Vec<LoginMethod>>,
     permissions: VecDeque<PermissionRequest>,
     preview: Option<Preview>,
+    questions: VecDeque<QuestionRequest>,
+    question: Option<(Entity<QuestionCard>, Subscription)>,
+    /// 等批准的计划，显示成排好版的文字。
+    plan_text: Option<(u64, Entity<TextViewState>)>,
+    plan_open: bool,
     changes: Entity<ChangesView>,
     changes_error: Option<SnapshotError>,
     show_changes: bool,
     input: Entity<TextareaState>,
+    /// 输入框里的提示是不是工作期间的那一句。
+    hinted: bool,
+    attached: Vec<Attached>,
+    attach_error: Option<SharedString>,
+    images: ImageCache,
+    /// 这次打开之后发出的图片，对话里显示缩略图。
+    sent_images: HashMap<usize, Vec<Attachment>>,
+    window: AnyWindowHandle,
     scroller: Entity<MessageScrollerState>,
     _subscriptions: [Subscription; 2],
 }
@@ -154,13 +283,19 @@ impl AgentView {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder(placeholder())
+                .placeholder(placeholder(false))
         });
         let changes = cx.new(ChangesView::new);
         let subscriptions = [
             cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                    this.send(window, cx);
+                match event {
+                    InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
+                    // 打开旧任务时不急着连，开始写字才连，发送时就不用等。
+                    InputEvent::Change => {
+                        this.warm_up(cx);
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             }),
             cx.subscribe_in(&changes, window, Self::on_changes_event),
@@ -207,23 +342,44 @@ impl AgentView {
             log: Transcript::with_entries(entries),
             rendered: vec![None; count],
             expanded: HashSet::new(),
+            open_groups: HashSet::new(),
             unsaved: BTreeSet::new(),
             last_saved: Instant::now(),
             agent: None,
             events: None,
             options: Vec::new(),
+            chosen: Vec::new(),
+            saved: SavedOptions::default(),
+            commands: Vec::new(),
+            broken: false,
+            usage: None,
             running: false,
+            started_at: None,
+            took: None,
+            clock: None,
+            failed: false,
             prompted: false,
             prepare: None,
             idle: None,
+            waiting: Vec::new(),
             last_prompt: None,
             login: None,
             permissions: VecDeque::new(),
             preview: None,
+            questions: VecDeque::new(),
+            question: None,
+            plan_text: None,
+            plan_open: false,
             changes,
             changes_error: None,
             show_changes: false,
             input,
+            hinted: false,
+            attached: Vec::new(),
+            attach_error: None,
+            images: ImageCache::default(),
+            sent_images: HashMap::new(),
+            window: window.window_handle(),
             scroller: cx.new(|cx| {
                 let mut state = MessageScrollerState::new(count, cx);
                 state.scroll_to_end(cx);
@@ -242,7 +398,7 @@ impl AgentView {
 
     pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            input.set_placeholder(placeholder(), window, cx)
+            input.set_placeholder(placeholder(self.running), window, cx)
         });
         self.changes.update(cx, |_, cx| cx.notify());
         let count = self.log.entries().len();
@@ -251,11 +407,30 @@ impl AgentView {
     }
 
     pub fn needs_approval(&self) -> bool {
-        !self.permissions.is_empty()
+        !self.permissions.is_empty() || !self.questions.is_empty()
+    }
+
+    /// 放进输入框，等用户发送。
+    pub fn set_draft(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input.update(cx, |input, cx| {
+            let end = text.len();
+            input.set_value(text, window, cx);
+            input.set_selected_range(end..end, cx);
+        });
+        self.attached = attachments.into_iter().map(Attached::Content).collect();
+        cx.notify();
     }
 
     pub fn has_draft(&self, cx: &App) -> bool {
-        !self.input.read(cx).value().trim().is_empty() || self.changes.read(cx).has_comments()
+        !self.input.read(cx).value().trim().is_empty()
+            || !self.attached.is_empty()
+            || self.changes.read(cx).has_comments()
     }
 
     /// 正在执行，或者在等用户审批。
@@ -286,13 +461,16 @@ impl AgentView {
     fn check(&mut self, connect: bool, cx: &mut Context<Self>) {
         self.setup = SetupState::Checking;
         let (host, kind) = (self.host.clone(), self.kind);
+        let saved = self.store.setting(&options_key(kind));
         cx.spawn(async move |this, cx| {
             let setup = cx.background_spawn(async move { host.check(kind) }).await;
+            let saved = saved.await.ok().and_then(Result::ok).flatten();
             let _ = this.update(cx, |this, cx| {
-                // 检查期间用户可能换了智能体，那次检查的结果另有一份。
+                // 检查期间用户可能改选了另一个，那次检查的结果另有一份。
                 if this.kind != kind {
                     return;
                 }
+                this.use_saved(saved.as_deref());
                 this.setup = SetupState::Done(setup);
                 if connect {
                     this.connect(cx);
@@ -304,13 +482,70 @@ impl AgentView {
         cx.notify();
     }
 
+    /// 显示上次见到的选项；新任务沿用上次选的模型和思考强度，旧任务保持它自己的。
+    fn use_saved(&mut self, saved: Option<&str>) {
+        let Some(saved) = saved.and_then(|text| serde_json::from_str(text).ok()) else {
+            return;
+        };
+        self.saved = saved;
+        if !self.options.is_empty() {
+            return;
+        }
+        self.options = self.saved.options.clone();
+        self.show_start_mode();
+        if !self.started() {
+            self.chosen = self.saved.chosen.clone();
+            for (key, value) in &self.chosen {
+                for option in self.options.iter_mut().filter(|o| option_key(o) == key) {
+                    option.current = value.clone();
+                }
+            }
+        }
+    }
+
+    /// 记下选过的模型和思考强度，以及现在有哪些选项。
+    fn save_options(&mut self) {
+        let mut chosen = self.saved.chosen.clone();
+        // 其他选项可能更费额度或放宽权限，只在这个任务里有效。
+        let kept = ["model", "thought_level"];
+        for (key, value) in &self.chosen {
+            if kept.contains(&key.as_str()) {
+                chosen.retain(|(known, _)| known != key);
+                chosen.push((key.clone(), value.clone()));
+            }
+        }
+        let saved = SavedOptions {
+            chosen,
+            options: self.options.clone(),
+        };
+        if saved != self.saved
+            && let Ok(text) = serde_json::to_string(&saved)
+        {
+            drop(self.store.set_setting(&options_key(self.kind), text));
+            self.saved = saved;
+        }
+    }
+
     fn install(&mut self, reuse: bool, cx: &mut Context<Self>) {
-        self.setup = SetupState::Installing;
+        self.setup = SetupState::Installing(InstallStep::Connector);
         let (host, kind) = (self.host.clone(), self.kind);
+        let (progress, mut steps) = futures_channel::mpsc::unbounded();
+        let result = cx.background_spawn(async move {
+            host.install(kind, reuse, &|step| {
+                let _ = progress.unbounded_send(step);
+            })
+        });
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { host.install(kind, reuse) })
-                .await;
+            // 装完或失败时发送端关闭，循环结束。
+            while let Some(step) = steps.next().await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.kind == kind {
+                        this.setup = SetupState::Installing(step);
+                        cx.notify();
+                    }
+                });
+            }
+            let result = result.await;
             let _ = this.update(cx, |this, cx| {
                 if this.kind != kind {
                     return;
@@ -350,21 +585,87 @@ impl AgentView {
         self.login = None;
         self.disconnect();
         self.connect(cx);
-        if let Some(text) = self.last_prompt.clone() {
-            self.start_turn(text, cx);
+        if let Some(prompt) = self.last_prompt.clone() {
+            self.start_turn(prompt, cx);
         }
         cx.notify();
     }
 
     // ---- 连接 ----
 
-    fn select(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+    /// 发第一条消息之前改由另一个来做，输入框和附件不变。
+    pub fn set_kind(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
         if self.kind == kind || self.started() {
             return;
         }
         self.disconnect();
+        self.options.clear();
+        self.chosen.clear();
+        self.saved = SavedOptions::default();
         self.kind = kind;
         self.check(true, cx);
+    }
+
+    fn choose_worker(&mut self, worker: Worker, window: &mut Window, cx: &mut Context<Self>) {
+        match worker {
+            Worker::Agent(kind) if self.started() => {
+                if kind != self.kind {
+                    let text = self.hand_off_text(cx);
+                    let folder = self.cwd.clone();
+                    cx.emit(AgentEventKind::HandOff { kind, folder, text });
+                }
+            }
+            Worker::Chat if self.started() => cx.emit(AgentEventKind::SwitchToChat {
+                text: self.hand_off_text(cx),
+                attachments: Vec::new(),
+            }),
+            Worker::Agent(kind) => self.set_kind(kind, cx),
+            Worker::Chat => {
+                let text = self.input.read(cx).value().to_string();
+                let attachments = std::mem::take(&mut self.attached)
+                    .into_iter()
+                    .filter_map(|item| match item {
+                        Attached::Content(attachment) => Some(attachment),
+                        // 聊天看不到电脑上的文件，能读成文字的带过去。
+                        Attached::File(path) => Source::File(path).load().ok(),
+                    })
+                    .collect();
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                cx.emit(AgentEventKind::SwitchToChat { text, attachments });
+            }
+        }
+    }
+
+    fn hand_off_text(&self, cx: &App) -> String {
+        let entries = self.log.entries();
+        let requests: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let reply = entries.iter().rev().find_map(|entry| match entry {
+            Entry::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        let cwd = self.cwd.as_deref().unwrap_or(Path::new(""));
+        let mut files: Vec<String> = Vec::new();
+        for entry in entries {
+            if let Entry::Tool(tool) = entry
+                && tool.status == ToolStatus::Completed
+            {
+                for change in &tool.changes {
+                    let path = relative_path(&change.path, cwd);
+                    if !files.contains(&path) {
+                        files.push(path);
+                    }
+                }
+            }
+        }
+        let next = self.input.read(cx).value();
+        handoff::text(&requests, reply.unwrap_or_default(), &files, next.trim())
     }
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
@@ -404,12 +705,30 @@ impl AgentView {
         self.agent = None;
         self.idle = None;
         self.login = None;
-        self.options.clear();
         self.permissions.clear();
         self.preview = None;
-        // 还没发过消息的会话不用接着用；换了智能体或文件夹后，旧编号也不适用。
+        self.questions.clear();
+        self.question = None;
+        // 还没发过消息的会话没有存下来，恢复不了。
         if !self.started() {
             self.remote = None;
+        }
+        self.show_start_mode();
+    }
+
+    /// 没连上时，显示下次连上会用的权限方式。
+    fn show_start_mode(&mut self) {
+        let chosen = self.chosen.iter().find(|(category, _)| category == "mode");
+        let mode = chosen.map_or(self.kind.ask_mode(), |(_, value)| value.as_str());
+        for option in self.options.iter_mut().filter(|o| o.category == "mode") {
+            option.current = mode.into();
+        }
+    }
+
+    /// 用户准备用了，先连上，命令和选项也才是最新的。
+    fn warm_up(&mut self, cx: &mut Context<Self>) {
+        if !self.broken {
+            self.connect(cx);
         }
     }
 
@@ -421,18 +740,25 @@ impl AgentView {
             return;
         }
         self.gateway = self.models.borrow().agent_gateway();
-        let (agent, events) = self.host.connect(
-            self.kind,
-            command,
-            cwd,
-            self.remote.clone(),
-            self.gateway.clone(),
-        );
+        // 先模型后思考强度，因为能选的强度随模型变化。权限方式放最后。
+        let mut options = self.chosen.clone();
+        options.sort_by_key(|(key, _)| match key.as_str() {
+            "model" => 0,
+            "thought_level" => 1,
+            "mode" => 3,
+            _ => 2,
+        });
+        let start = SessionStart {
+            resume: self.remote.clone(),
+            options,
+            gateway: self.gateway.clone(),
+        };
+        let (agent, events) = self.host.connect(self.kind, command, cwd, start);
         self.agent = Some(agent);
         self.events = Some(self.listen(events, cx));
     }
 
-    /// 设置里的服务或密钥变了：空闲的会话马上换过去，正在执行的等下一条消息再换。
+    /// Nova 账号登录、退出或换了用法：空闲的会话马上换过去，正在执行的等下一条消息再换。
     pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
         if self.running {
             return;
@@ -473,51 +799,164 @@ impl AgentView {
         })
     }
 
+    // ---- 附件 ----
+
+    /// Windows 的选择框不能同时选文件和文件夹，所以分开。
+    fn pick_files(&mut self, directories: bool, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.attach(paths.into_iter().map(Source::File).collect(), cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn attach(&mut self, sources: Vec<Source>, cx: &mut Context<Self>) {
+        self.attach_error = None;
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_spawn(async move {
+                    let load = |source| match source {
+                        Source::File(path) => Ok(Attached::from_path(path)),
+                        pasted => pasted.load().map(Attached::Content),
+                    };
+                    sources.into_iter().map(load).collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                for result in results {
+                    match result {
+                        Ok(item) => this.attached.push(item),
+                        Err(error) => this.attach_error = Some(error.into()),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     // ---- 一轮对话 ----
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().trim().to_string();
-        if self.submit(text, cx) {
+        let mut prompt = Prompt::from(self.input.read(cx).value().trim().to_string());
+        for item in &self.attached {
+            match item {
+                Attached::Content(attachment) => prompt.attachments.push(attachment.clone()),
+                Attached::File(path) => prompt.files.push(path.clone()),
+            }
+        }
+        if self.submit_prompt(prompt, cx) {
+            self.attached.clear();
+            self.attach_error = None;
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
     }
 
+    /// 工作期间也能发，算中途补充。
     fn can_submit(&self) -> bool {
-        !self.running && self.cwd.is_some() && self.command().is_some() && self.login.is_none()
+        self.cwd.is_some() && self.command().is_some() && self.login.is_none()
     }
 
     pub fn submit(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        if text.is_empty() || !self.can_submit() || crate::update::blocked(cx) {
+        self.submit_prompt(text.into(), cx)
+    }
+
+    fn submit_prompt(&mut self, prompt: Prompt, cx: &mut Context<Self>) -> bool {
+        let empty =
+            prompt.text.is_empty() && prompt.attachments.is_empty() && prompt.files.is_empty();
+        if empty || !self.can_submit() || crate::update::blocked(cx) {
             return false;
         }
         let first = !self.started();
-        let line = text.lines().next().unwrap_or_default();
+        let names = prompt.files.iter().map(|path| Self::folder_name(path));
+        let files: Vec<_> = prompt
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .chain(names)
+            .collect();
+        let line = prompt.text.lines().next().unwrap_or_default();
+        let title = if line.is_empty() { &files[0] } else { line };
         let summary = SessionSummary {
             id: self.id.clone(),
-            title: line.chars().take(TITLE_CHARS).collect(),
+            title: title.chars().take(TITLE_CHARS).collect(),
         };
         if first {
             drop(self.store.create_session(summary.clone()));
             self.save_record(cx);
         }
-        self.push(Entry::User { text: text.clone() }, cx);
+        self.failed = false;
+        let images: Vec<_> = prompt
+            .attachments
+            .iter()
+            .filter(|attachment| matches!(attachment.content, AttachmentContent::Image(..)))
+            .cloned()
+            .collect();
+        if !images.is_empty() {
+            self.sent_images.insert(self.log.entries().len(), images);
+        }
+        let entry = Entry::User {
+            text: prompt.text.clone(),
+            files,
+            added: self.running,
+        };
+        self.push(entry, cx);
         self.save(cx);
         self.scroller
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
         cx.emit(AgentEventKind::Sent(summary));
-        self.start_turn(text, cx);
+        // 出错重发、登录后重发时，补充的话也要带上。
+        if self.running
+            && let Some(last) = &mut self.last_prompt
+        {
+            last.text = format!("{}\n\n{}", last.text, prompt.text);
+            last.attachments.extend(prompt.attachments.iter().cloned());
+            last.files.extend(prompt.files.iter().cloned());
+        }
+        match &self.agent {
+            _ if !self.running => self.start_turn(prompt, cx),
+            Some(agent) if self.prompted => agent.prompt(prompt),
+            _ => self.waiting.push(prompt),
+        }
+        cx.notify();
         true
     }
 
-    fn start_turn(&mut self, text: String, cx: &mut Context<Self>) {
+    /// 上一轮出错之后接着做。什么都还没做就重发原来的消息，否则让它继续。
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        let turn = &self.log.entries()[self.log.turn_start()..];
+        let untouched = turn
+            .iter()
+            .all(|entry| matches!(entry, Entry::User { .. } | Entry::Notice { .. }));
+        match self.last_prompt.clone().filter(|_| untouched) {
+            Some(prompt) if self.can_submit() => {
+                self.failed = false;
+                self.start_turn(prompt, cx);
+            }
+            _ => {
+                self.submit(resume_text().into(), cx);
+            }
+        }
+    }
+
+    fn start_turn(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
         self.set_running(true, cx);
         self.prompted = false;
         self.idle = None;
-        self.last_prompt = Some(text.clone());
+        self.last_prompt = Some(prompt.clone());
         self.drop_stale_connection();
         self.connect(cx);
-        // 智能体动手之前先记下文件夹的内容，审阅时才有对比的起点。
+        // 动手之前先记下文件夹的内容，审阅时才有对比的起点。
         let snapshot = self
             .baseline
             .is_none()
@@ -542,7 +981,9 @@ impl AgentView {
                 }
                 match &this.agent {
                     Some(agent) => {
-                        agent.prompt(text);
+                        for prompt in [prompt].into_iter().chain(this.waiting.drain(..)) {
+                            agent.prompt(prompt);
+                        }
                         this.prompted = true;
                     }
                     // 准备期间连接断了，原因已经显示过。
@@ -554,6 +995,25 @@ impl AgentView {
     }
 
     fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
+        if running && !self.running {
+            self.started_at = Some(Instant::now());
+            self.took = None;
+            self.failed = false;
+            // 每秒更新一次用时。
+            self.clock = Some(cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        return;
+                    }
+                }
+            }));
+        } else if !running {
+            self.clock = None;
+            if let Some(started) = self.started_at.take() {
+                self.took = Some(started.elapsed());
+            }
+        }
         self.running = running;
         self.changes
             .update(cx, |changes, cx| changes.set_busy(running, cx));
@@ -565,7 +1025,7 @@ impl AgentView {
         }
         if let (true, Some(agent)) = (self.prompted, &self.agent) {
             agent.cancel();
-            self.clear_permissions(cx);
+            self.clear_requests(cx);
             cx.notify();
         } else {
             self.finish_turn(TurnEnd::Cancelled, cx);
@@ -573,8 +1033,20 @@ impl AgentView {
     }
 
     fn apply(&mut self, batch: Vec<AgentEvent>, cx: &mut Context<Self>) {
+        let (running, asking) = (self.running, self.needs_approval());
         for event in batch {
             self.apply_one(event, cx);
+        }
+        // 用户可能在看别的窗口。排队的消息接着做时不算做完。
+        if (running && !self.running) || (!asking && self.needs_approval()) {
+            let window = self.window;
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, _| {
+                    if !window.is_window_active() {
+                        window.request_attention();
+                    }
+                });
+            });
         }
         if self.last_saved.elapsed() >= SAVE_INTERVAL {
             self.save(cx);
@@ -590,7 +1062,12 @@ impl AgentView {
                 context_lost,
             } => {
                 self.options = options;
+                self.save_options();
+                self.broken = false;
                 self.login = None;
+                if !self.running {
+                    self.rest(cx);
+                }
                 if self.remote.as_ref() != Some(&id) {
                     self.remote = Some(id);
                     // 还没发消息的会话不留记录。
@@ -600,19 +1077,44 @@ impl AgentView {
                 }
                 if context_lost {
                     let text = tr(
-                        "没能恢复之前的会话。智能体不记得上面的内容，需要的话请重新说明。",
-                        "The earlier session could not be resumed. The agent does not remember the conversation above.",
+                        "没能恢复之前的对话，它不记得上面的内容。需要的话请重新说明。",
+                        "The earlier conversation could not be resumed, so it does not remember what is above. Explain again if needed.",
                     );
                     self.notice(text.into(), false, cx);
                 }
             }
             AgentEvent::LoginRequired(methods) => {
                 self.login = Some(methods);
+                self.waiting.clear();
                 self.prepare = None;
                 self.set_running(false, cx);
             }
             AgentEvent::LoggedIn => self.logged_in(cx),
-            AgentEvent::Options(options) => self.options = options,
+            AgentEvent::Options(options) => {
+                self.options = options;
+                self.save_options();
+            }
+            AgentEvent::Commands(commands) => self.commands = commands,
+            AgentEvent::Usage { used, size } => {
+                self.usage = (size > 0).then_some((used, size));
+            }
+            AgentEvent::TurnStarted => {
+                self.idle = None;
+                self.prompted = true;
+                if !self.running {
+                    self.set_running(true, cx);
+                }
+            }
+            AgentEvent::Question(request) => {
+                self.questions.push_back(request);
+                cx.emit(AgentEventKind::Approval);
+            }
+            AgentEvent::Withdrawn(key) => {
+                self.permissions.retain(|request| request.key != key);
+                self.questions.retain(|request| request.key != key);
+                self.load_preview(cx);
+                cx.emit(AgentEventKind::Approval);
+            }
             AgentEvent::Permission(request) => {
                 if let Some(index) = self.log.apply(AgentEvent::Permission(request.clone())) {
                     self.changed(index, cx);
@@ -625,6 +1127,7 @@ impl AgentView {
             AgentEvent::Error(error) => self.notice(error, true, cx),
             AgentEvent::Closed(reason) => {
                 self.disconnect();
+                self.broken = true;
                 cx.emit(AgentEventKind::Approval);
                 // 还没开始对话时显示在准备区，仍然可以换智能体或重试。
                 if !self.started() {
@@ -658,22 +1161,21 @@ impl AgentView {
     fn finish_turn(&mut self, end: TurnEnd, cx: &mut Context<Self>) {
         self.prepare = None;
         self.prompted = false;
-        // 等着登录时还要重发。
-        if self.login.is_none() {
+        self.failed = end == TurnEnd::Failed;
+        self.waiting.clear();
+        // 等着登录，或者出错后点“继续”时还要重发。
+        if self.login.is_none() && !self.failed {
             self.last_prompt = None;
         }
         self.set_running(false, cx);
-        self.clear_permissions(cx);
+        self.clear_requests(cx);
         for index in self.log.end_turn(end) {
             self.changed(index, cx);
         }
         let note = match end {
             TurnEnd::Done | TurnEnd::Failed => None,
             TurnEnd::Cancelled => Some(tr("已停止", "Stopped")),
-            TurnEnd::Refused => Some(tr(
-                "智能体拒绝了这个请求",
-                "The agent declined this request",
-            )),
+            TurnEnd::Refused => Some(tr("它拒绝了这个请求", "It declined this request")),
             TurnEnd::Limit => Some(tr(
                 "达到单次长度或步数上限，可以让它继续",
                 "Stopped at a length or step limit. You can ask it to continue",
@@ -684,6 +1186,12 @@ impl AgentView {
         }
         self.save(cx);
         self.refresh_changes(cx);
+        self.rest(cx);
+        cx.notify();
+    }
+
+    /// 没事做了，过一阵就结束进程。
+    fn rest(&mut self, cx: &mut Context<Self>) {
         self.idle = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(IDLE_LIMIT).await;
             let _ = this.update(cx, |this, cx| {
@@ -691,7 +1199,6 @@ impl AgentView {
                 cx.notify();
             });
         }));
-        cx.notify();
     }
 
     fn notice(&mut self, text: String, error: bool, cx: &mut Context<Self>) {
@@ -708,24 +1215,28 @@ impl AgentView {
     /// 第 `index` 项是新的或有变化，更新显示并等待写盘。
     fn changed(&mut self, index: usize, cx: &mut Context<Self>) {
         self.unsaved.insert(index);
-        let (shown, count) = (self.rendered.len(), self.log.entries().len());
-        if count > shown {
+        let (known, count) = (self.rendered.len(), self.log.entries().len());
+        if count > known {
             self.rendered.resize(count, None);
             self.scroller
-                .update(cx, |scroller, cx| scroller.append(count - shown, cx));
+                .update(cx, |scroller, cx| scroller.append(count - known, cx));
         }
-        if let (Some(state), Entry::Text { text }) =
-            (&self.rendered[index], &self.log.entries()[index])
-        {
-            state.update(cx, |state, cx| state.set_text(text, cx));
+        let text = match &self.log.entries()[index] {
+            Entry::Text { text } => Some(shown(text).into_owned()),
+            Entry::Thought { text } => Some(steps::thought(text)),
+            _ => None,
+        };
+        if let (Some(state), Some(text)) = (&self.rendered[index], text) {
+            state.update(cx, |state, cx| state.set_text(&text, cx));
         }
         self.remeasure(index, cx);
     }
 
+    /// 步骤合在一组的第一项里显示，所以整组都要重新量高度。
     fn remeasure(&self, index: usize, cx: &mut Context<Self>) {
-        self.scroller.update(cx, |scroller, cx| {
-            scroller.remeasure_items(index..index + 1, cx);
-        });
+        let range = steps::group(self.log.entries(), index).unwrap_or(index..index + 1);
+        self.scroller
+            .update(cx, |scroller, cx| scroller.remeasure_items(range, cx));
     }
 
     // ---- 保存 ----
@@ -741,7 +1252,7 @@ impl AgentView {
             .filter_map(|index| {
                 let entry = &self.log.entries()[index];
                 let text = match entry {
-                    Entry::User { text } | Entry::Text { text } => text.clone(),
+                    Entry::User { text, .. } | Entry::Text { text } => text.clone(),
                     _ => String::new(),
                 };
                 let data = serde_json::to_string(entry).ok()?;
@@ -846,6 +1357,7 @@ impl AgentView {
     fn load_preview(&mut self, cx: &mut Context<Self>) {
         let Some(request) = self.permissions.front() else {
             self.preview = None;
+            self.plan_text = None;
             return;
         };
         let key = request.key;
@@ -853,6 +1365,20 @@ impl AgentView {
             return;
         }
         self.preview = None;
+        if self
+            .plan_text
+            .as_ref()
+            .is_none_or(|(shown, _)| *shown != key)
+        {
+            self.plan_text = self
+                .log
+                .tool(&request.tool.id)
+                .filter(|tool| tool.kind == ToolKind::SwitchMode && !tool.output.is_empty())
+                .map(|tool| {
+                    let text = shown(&tool.output).into_owned();
+                    (key, cx.new(|cx| TextViewState::markdown(&text, cx)))
+                });
+        }
         // 审批消息可能不带修改内容，完整的在之前的工具调用里。
         let changes = self
             .log
@@ -864,20 +1390,25 @@ impl AgentView {
         }
         let cwd = self.cwd.clone().unwrap_or_default();
         cx.spawn(async move |this, cx| {
-            let files = cx
+            let (lines, files) = cx
                 .background_spawn(async move {
                     changes
                         .iter()
                         .filter_map(|change| file_patch(&preview_change(change), &cwd))
-                        .filter_map(|patch| DiffFile::parse(&patch).ok())
-                        .flatten()
-                        .collect::<Vec<_>>()
+                        .filter_map(|patch| {
+                            let files = DiffFile::parse(&patch).ok()?;
+                            Some((patch.lines().count(), files))
+                        })
+                        .fold((0, Vec::new()), |(lines, mut all), (count, files)| {
+                            all.extend(files);
+                            (lines + count, all)
+                        })
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if this.permissions.front().is_some_and(|r| r.key == key) {
                     let diff = cx.new(|cx| DiffState::new(files, cx));
-                    this.preview = Some(Preview { key, diff });
+                    this.preview = Some(Preview { key, diff, lines });
                     cx.notify();
                 }
             });
@@ -899,36 +1430,150 @@ impl AgentView {
         cx.notify();
     }
 
-    fn clear_permissions(&mut self, cx: &mut Context<Self>) {
-        if !self.permissions.is_empty() {
+    /// 作废所有等用户处理的审批和提问。
+    fn clear_requests(&mut self, cx: &mut Context<Self>) {
+        if self.needs_approval() {
             self.permissions.clear();
+            self.questions.clear();
             cx.emit(AgentEventKind::Approval);
         }
+        self.question = None;
+        self.plan_text = None;
         self.preview = None;
     }
 
-    fn set_option(&mut self, option: String, value: String, cx: &mut Context<Self>) {
-        if let Some(agent) = &self.agent {
-            agent.set_option(option, value);
+    /// 为最前面的提问准备好卡片。
+    fn prepare_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.questions.front().map(|request| request.key);
+        let shown = self.question.as_ref().map(|(card, _)| card.read(cx).key());
+        if wanted == shown {
+            return;
         }
+        self.question = self.questions.front().cloned().map(|request| {
+            let card = cx.new(|cx| QuestionCard::new(request, window, cx));
+            let subscription = cx.subscribe(&card, |this, _, Answered(key, answers), cx| {
+                if this
+                    .questions
+                    .front()
+                    .is_none_or(|request| request.key != *key)
+                {
+                    return;
+                }
+                if let Some(request) = this.questions.pop_front() {
+                    // 卡片会消失，问了什么、怎么答的留在对话里。
+                    this.notice(Self::answered(&request, answers.as_deref()), false, cx);
+                }
+                if let Some(agent) = &this.agent {
+                    agent.reply(*key, answers.clone());
+                }
+                cx.emit(AgentEventKind::Approval);
+                cx.notify();
+            });
+            (card, subscription)
+        });
+    }
+
+    fn answered(request: &QuestionRequest, answers: Option<&[FieldAnswer]>) -> String {
+        let answer = match answers {
+            None => tr("跳过，由它决定", "Skipped").to_string(),
+            Some(answers) => request
+                .fields
+                .iter()
+                .zip(answers)
+                .flat_map(|(field, answer)| {
+                    let chosen = field
+                        .choices
+                        .iter()
+                        .filter(|choice| answer.selected.contains(&choice.value))
+                        .map(|choice| choice.label.clone());
+                    let typed = Some(answer.text.trim().to_string());
+                    chosen.chain(typed.filter(|text| !text.is_empty()))
+                })
+                .collect::<Vec<_>>()
+                .join(tr("，", ", ")),
+        };
+        let question = if request.message.is_empty() {
+            &request.fields[0].title
+        } else {
+            &request.message
+        };
+        let question = question.replace('\n', " ");
+        format!("{question} {}{answer}", tr("你的回答：", "You answered: "))
+    }
+
+    /// `key` 见 [`option_key`]。会话开始后、正在工作时也能换。
+    fn set_option(&mut self, key: &str, value: String, cx: &mut Context<Self>) {
+        let Some(option) = self.options.iter_mut().find(|o| option_key(o) == key) else {
+            return;
+        };
+        let id = option.id.clone();
+        self.chosen.retain(|(known, _)| known != key);
+        // 完全放行只对这次连接有效，不在重新连接时自动恢复。
+        if key != "mode" || !is_unrestricted(self.kind, &value) {
+            self.chosen.push((key.into(), value.clone()));
+        }
+        match &self.agent {
+            // 连接时会按选过的设置，先显示新的选择。
+            None => option.current = value,
+            Some(agent) => agent.set_option(id, value),
+        }
+        self.save_options();
+        cx.notify();
+    }
+
+    fn plan_switch(&self) -> Option<PlanSwitch> {
+        let find = |category: &'static str, off: &str| {
+            let option = self.options.iter().find(|o| o.category == category)?;
+            let available = option.choices.iter().any(|choice| choice.value == "plan");
+            available.then(|| PlanSwitch {
+                category,
+                off: off.into(),
+                on: option.current == "plan",
+            })
+        };
+        find(PLAN_SWITCH, "default").or_else(|| find("mode", self.kind.ask_mode()))
+    }
+
+    fn toggle_plan(&mut self, cx: &mut Context<Self>) {
+        if let Some(plan) = self.plan_switch() {
+            let value = if plan.on { plan.off } else { "plan".into() };
+            self.set_option(plan.category, value, cx);
+        }
+    }
+
+    /// 把命令写在输入框最前面，已经写的内容跟在后面。
+    fn insert_command(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            let written = input.value().to_string();
+            // 正在打的半个命令换成完整的。
+            let rest = if commands::typing(&written) {
+                ""
+            } else {
+                &written
+            };
+            let text = format!("{prefix} {rest}");
+            let end = text.len();
+            input.set_value(text, window, cx);
+            input.set_selected_range(end..end, cx);
+            input.focus(window, cx);
+        });
         cx.notify();
     }
 
     fn confirm_unrestricted(
         this: &WeakEntity<Self>,
-        option: String,
         value: String,
         window: &mut Window,
         cx: &mut App,
     ) {
         let this = this.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, option, value) = (this.clone(), option.clone(), value.clone());
+            let (this, value) = (this.clone(), value.clone());
             alert
                 .title(tr("完全放行？", "Give full access?"))
                 .description(tr(
-                    "智能体可以不经询问修改和删除电脑上的任何文件、运行任何命令、访问网络。只对当前这次连接有效。",
-                    "The agent can change or delete any file on this computer, run any command and use the network without asking. This lasts only for the current connection.",
+                    "它可以不经询问修改和删除电脑上的任何文件、运行任何命令、访问网络。只对当前这次连接有效。",
+                    "It can change or delete any file on this computer, run any command and use the network without asking. This lasts only for the current connection.",
                 ))
                 .show_cancel(true)
                 .cancel_text(tr("取消", "Cancel"))
@@ -936,7 +1581,7 @@ impl AgentView {
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        this.set_option(option.clone(), value.clone(), cx)
+                        this.set_option("mode", value.clone(), cx)
                     });
                     true
                 })
@@ -952,56 +1597,20 @@ impl AgentView {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let options: Vec<_> = self
-            .options
-            .iter()
-            .filter(|o| matches!(o.category.as_str(), "mode" | "model" | "thought_level"))
-            .enumerate()
-            .map(|(index, option)| {
-                let current = option
-                    .choices
-                    .iter()
-                    .find(|choice| choice.value == option.current)
-                    .map_or_else(|| option.current.clone(), |c| choice_label(option, c));
-                let (this, option) = (cx.weak_entity(), option.clone());
-                let risky = option.category == "mode" && is_unrestricted(&option.current);
-                Button::new(("option", index))
-                    .ghost()
-                    .small()
-                    .label(format!("{}: {current}", option_label(&option)))
-                    .when(risky, |button| button.danger())
-                    .dropdown_caret(true)
-                    .dropdown_menu(move |menu, _, _| {
-                        option.choices.iter().fold(menu, |menu, choice| {
-                            let (this, id, value) =
-                                (this.clone(), option.id.clone(), choice.value.clone());
-                            let confirm = option.category == "mode" && is_unrestricted(&value);
-                            menu.item(
-                                PopupMenuItem::new(choice_label(&option, choice))
-                                    .checked(choice.value == option.current)
-                                    .on_click(move |_, window, cx| {
-                                        let (id, value) = (id.clone(), value.clone());
-                                        if confirm {
-                                            Self::confirm_unrestricted(
-                                                &this, id, value, window, cx,
-                                            );
-                                            return;
-                                        }
-                                        let _ = this
-                                            .update(cx, |this, cx| this.set_option(id, value, cx));
-                                    }),
-                            )
-                        })
-                    })
-            })
-            .collect();
         let count = self.changes.read(cx).file_count(cx);
-        let title = self.cwd.as_deref().map(Self::folder_name);
+        let folder = self.cwd.clone().map(|cwd| {
+            Button::new("open-folder")
+                .ghost()
+                .small()
+                .icon(IconName::FolderOpen)
+                .label(Self::folder_name(&cwd))
+                .tooltip(tr("打开工作文件夹", "Open the working folder"))
+                .on_click(move |_, _, cx| cx.open_with_system(&cwd))
+        });
         div()
             .px_3()
             .py_2()
             .flex()
-            .flex_wrap()
             .items_center()
             .gap_1()
             .border_b_1()
@@ -1014,14 +1623,9 @@ impl AgentView {
                     .px_1()
                     .text_sm()
                     .child(brand_icon(self.kind).small())
-                    .child(self.kind.label())
-                    .children(
-                        title.map(|title| {
-                            div().text_color(cx.theme().muted_foreground).child(title)
-                        }),
-                    ),
+                    .child(self.kind.label()),
             )
-            .children(options)
+            .children(folder)
             .child(div().flex_1())
             .child(
                 Button::new("toggle-changes")
@@ -1039,15 +1643,396 @@ impl AgentView {
             )
     }
 
-    /// 发第一条消息之前：选智能体和文件夹。
-    fn render_start(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let kinds = AgentKind::ALL.into_iter().enumerate().map(|(index, kind)| {
-            Button::new(("agent", index))
-                .icon(brand_icon(kind))
-                .label(kind.label())
-                .selected(self.kind == kind)
-                .on_click(cx.listener(move |this, _, _, cx| this.select(kind, cx)))
+    /// 权限、模型或思考强度的选择按钮。
+    fn render_option(&self, category: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let option = self
+            .options
+            .iter()
+            .find(|o| o.category == category)?
+            .clone();
+        if option.choices.is_empty() {
+            return None;
+        }
+        let current = option
+            .choices
+            .iter()
+            .find(|choice| choice.value == option.current)
+            .map_or_else(
+                || option.current.clone(),
+                |c| choice_label(self.kind, &option, c),
+            );
+        let is_mode = category == "mode";
+        let kind = self.kind;
+        let risky = is_mode && is_unrestricted(kind, &option.current);
+        let this = cx.weak_entity();
+        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            // 计划模式在“+”菜单里开关。
+            let choices = option
+                .choices
+                .iter()
+                .filter(|c| !is_mode || c.value != "plan");
+            let menu = menu.scrollable(true).max_h(px(420.));
+            choices.fold(menu, |menu, choice| {
+                let (this, value) = (this.clone(), choice.value.clone());
+                let label = choice_label(kind, &option, choice);
+                let hint = if is_mode {
+                    mode_hint(kind, choice)
+                } else {
+                    choice.description.clone()
+                };
+                let item = commands::menu_item(label, hint);
+                menu.item(item.checked(choice.value == option.current).on_click(
+                    move |_, window, cx| {
+                        if is_mode && is_unrestricted(kind, &value) {
+                            Self::confirm_unrestricted(&this, value.clone(), window, cx);
+                            return;
+                        }
+                        let _ = this
+                            .update(cx, |this, cx| this.set_option(category, value.clone(), cx));
+                    },
+                ))
+            })
+        };
+        let button = Button::new(SharedString::from(format!("option-{category}")))
+            .ghost()
+            .small()
+            .label(current)
+            .tooltip(option_label(category))
+            .when(risky, |button| button.danger())
+            .dropdown_caret(true);
+        let anchor = if is_mode {
+            Anchor::BottomLeft
+        } else {
+            Anchor::BottomRight
+        };
+        Some(
+            button
+                .dropdown_menu_with_anchor(anchor, menu)
+                .into_any_element(),
+        )
+    }
+
+    fn render_composer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut left = Vec::new();
+        left.push(self.render_add_menu(cx));
+        let this = cx.weak_entity();
+        let picker = worker_picker(Worker::Agent(self.kind), move |worker, window, cx| {
+            let _ = this.update(cx, |this, cx| this.choose_worker(worker, window, cx));
         });
+        left.push(picker.into_any_element());
+        left.extend(self.render_option("mode", cx));
+        // Claude Code 的计划模式已经显示在权限按钮上。
+        if self
+            .plan_switch()
+            .is_some_and(|plan| plan.on && plan.category == PLAN_SWITCH)
+        {
+            left.push(
+                Button::new("plan-on")
+                    .small()
+                    .label(tr("计划模式", "Plan mode"))
+                    .icon(IconName::Close)
+                    .tooltip(tr("关掉计划模式", "Turn plan mode off"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_plan(cx)))
+                    .into_any_element(),
+            );
+        }
+        let mut right: Vec<_> = self.render_usage(cx).into_iter().collect();
+        right.extend(self.render_option("model", cx));
+        right.extend(self.render_option("thought_level", cx));
+        let empty = self.input.read(cx).value().trim().is_empty() && self.attached.is_empty();
+        if self.running {
+            right.push(
+                stop_button("stop-agent")
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                    .into_any_element(),
+            );
+        }
+        if !self.running || !empty {
+            right.push(
+                send_button("send-agent")
+                    .disabled(empty || !self.can_submit())
+                    .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
+                    .into_any_element(),
+            );
+        }
+        let attached = self.render_attached(cx);
+        let view = cx.entity();
+        let input = Textarea::new(&self.input)
+            .appearance(false)
+            .aria_label(tr("任务", "Task"))
+            .on_paste(move |item, _, cx| {
+                let Some(sources) = from_clipboard(item) else {
+                    return false;
+                };
+                view.update(cx, |this, cx| this.attach(sources, cx));
+                true
+            });
+        div()
+            .id("agent-composer")
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.warm_up(cx);
+                }
+            }))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(self.render_suggestions(cx))
+            .child(composer(attached, input, left, right, cx))
+    }
+
+    /// “+”菜单。只列出它现在真能用的。
+    fn render_add_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        let plan = self.plan_switch().map(|plan| plan.on);
+        let goal = self.commands.iter().any(|command| command.name == "goal");
+        let (skills, others): (Vec<_>, Vec<_>) = self
+            .commands
+            .iter()
+            .filter(|command| commands::is_listed(command))
+            .cloned()
+            .partition(SlashCommand::is_skill);
+        let extras: Vec<_> = self
+            .options
+            .iter()
+            .filter(|o| !PLACED.contains(&o.category.as_str()) && !o.choices.is_empty())
+            .cloned()
+            .collect();
+        let kind = self.kind;
+        let menu = move |mut menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
+            for (directories, icon, label) in [
+                (
+                    false,
+                    IconName::File,
+                    tr("添加文件或图片", "Add files or images"),
+                ),
+                (true, IconName::Folder, tr("添加文件夹", "Add a folder")),
+            ] {
+                let this = this.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(icon)
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.pick_files(directories, cx));
+                        }),
+                );
+            }
+            if plan.is_some() || goal {
+                menu = menu.separator();
+            }
+            if let Some(on) = plan {
+                let this = this.clone();
+                let item = commands::menu_item(
+                    tr("计划模式", "Plan mode").into(),
+                    tr(
+                        "先写计划，你同意了再动手",
+                        "Write a plan first and wait for your approval",
+                    )
+                    .into(),
+                );
+                menu = menu.item(item.checked(on).on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.toggle_plan(cx));
+                }));
+            }
+            if goal {
+                let this = this.clone();
+                let item = commands::menu_item(
+                    tr("目标", "Goal").into(),
+                    tr(
+                        "定一个目标，它会一直做到完成",
+                        "Set a goal and it keeps working until it is done",
+                    )
+                    .into(),
+                );
+                menu = menu.item(item.on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.insert_command("/goal", window, cx));
+                }));
+            }
+            if !(extras.is_empty() && skills.is_empty() && others.is_empty()) {
+                menu = menu.separator();
+            }
+            for option in &extras {
+                let (this, option) = (this.clone(), option.clone());
+                menu = menu.submenu(extra_label(&option), window, cx, move |menu, _, _| {
+                    option.choices.iter().fold(menu, |menu, choice| {
+                        let (this, id) = (this.clone(), option.id.clone());
+                        let value = choice.value.clone();
+                        let label = choice_label(kind, &option, choice);
+                        let item = commands::menu_item(label, choice.description.clone());
+                        menu.item(item.checked(choice.value == option.current).on_click(
+                            move |_, _, cx| {
+                                let _ = this
+                                    .update(cx, |this, cx| this.set_option(&id, value.clone(), cx));
+                            },
+                        ))
+                    })
+                });
+            }
+            let both = if skills.is_empty() {
+                tr("命令和技能", "Commands and skills")
+            } else {
+                tr("命令", "Commands")
+            };
+            for (label, list) in [(tr("技能", "Skills"), &skills), (both, &others)] {
+                if list.is_empty() {
+                    continue;
+                }
+                let (this, list) = (this.clone(), list.clone());
+                menu = menu.submenu(label, window, cx, move |menu, _, _| {
+                    let menu = menu.scrollable(true).max_h(px(360.));
+                    list.iter().fold(menu, |menu, command| {
+                        let (this, prefix) = (this.clone(), command.prefix());
+                        let item = commands::menu_item(prefix.clone(), commands::describe(command));
+                        menu.item(item.on_click(move |_, window, cx| {
+                            let _ = this
+                                .update(cx, |this, cx| this.insert_command(&prefix, window, cx));
+                        }))
+                    })
+                });
+            }
+            menu
+        };
+        Button::new("attach-agent")
+            .ghost()
+            .small()
+            .icon(IconName::Plus)
+            .tooltip(tr(
+                "添加文件、计划模式、技能和命令",
+                "Files, plan mode, skills and commands",
+            ))
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, menu)
+            .into_any_element()
+    }
+
+    /// 打了“/”或“$”之后，列出对得上的命令和技能。
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let typed = self.input.read(cx).value();
+        if !commands::typing(&typed) {
+            return None;
+        }
+        let found = commands::matching(&self.commands, &typed);
+        if found.is_empty() {
+            return None;
+        }
+        let rows =
+            found.into_iter().enumerate().map(|(index, command)| {
+                let prefix = command.prefix();
+                let name = SharedString::from(prefix.clone());
+                div()
+                    .id(("suggestion", index))
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().accent))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.insert_command(&prefix, window, cx)
+                    }))
+                    .child(div().flex_none().child(name))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(commands::describe(command))),
+                    )
+            });
+        Some(
+            div()
+                .p_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_sm()
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
+    /// 对话占了多少，快满时提醒。
+    fn render_usage(&self, cx: &App) -> Option<AnyElement> {
+        let (used, size) = self.usage?;
+        let percent = (used * 100 / size).min(100);
+        // 平时不需要关心。
+        if percent < 50 {
+            return None;
+        }
+        let color = if percent >= 80 {
+            cx.theme().warning
+        } else {
+            cx.theme().muted_foreground
+        };
+        Some(
+            div()
+                .id("context-usage")
+                .text_xs()
+                .text_color(color)
+                .child(format!("{} {percent}%", tr("对话长度", "Context")))
+                .into_any_element(),
+        )
+    }
+
+    fn render_attached(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.attached.is_empty() && self.attach_error.is_none() {
+            return None;
+        }
+        let items: Vec<_> = self
+            .attached
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let preview = match item {
+                    Attached::Content(attachment) => self.images.preview(attachment, true, cx),
+                    Attached::File(_) => Self::file_chip(item.name(), cx),
+                };
+                div().flex().items_center().child(preview).child(
+                    Button::new(("remove-attached", index))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip(tr("移除", "Remove"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.attached.remove(index);
+                            cx.notify();
+                        })),
+                )
+            })
+            .collect();
+        let error = self.attach_error.clone();
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(items)
+                .children(
+                    error.map(|error| div().text_sm().text_color(cx.theme().danger).child(error)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn file_chip(name: String, cx: &App) -> Div {
+        div()
+            .max_w(px(240.))
+            .px_2()
+            .py_1()
+            .flex()
+            .items_center()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .child(Icon::new(IconName::File).small())
+            .child(div().min_w_0().truncate().child(SharedString::from(name)))
+    }
+
+    /// 发第一条消息之前：选文件夹。
+    fn render_start(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let recent = self
             .recent
             .iter()
@@ -1085,8 +2070,19 @@ impl AgentView {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(heading(tr("智能体", "Agent"), cx))
-                    .child(div().flex().gap_2().children(kinds))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_lg()
+                            .child(brand_icon(self.kind))
+                            .child(format!(
+                                "{}{}",
+                                self.kind.label(),
+                                tr(" 会在你选的文件夹里干活", " works in the folder you choose")
+                            )),
+                    )
                     .child(heading(tr("工作文件夹", "Working folder"), cx))
                     .child(
                         div()
@@ -1114,8 +2110,8 @@ impl AgentView {
                     })
                     .child(heading(
                         tr(
-                            "默认每次修改文件、运行命令前都会问你。智能体会以你的身份运行，请只选信任的文件夹。",
-                            "By default it asks before every file change and command. The agent runs as you, so choose only folders you trust.",
+                            "默认每次修改文件、运行命令前都会问你，改错了也能撤销。它用你的身份运行，请只选信任的文件夹。",
+                            "By default it asks before every file change and command, and you can undo its edits. It runs as you, so choose only folders you trust.",
                         ),
                         cx,
                     )),
@@ -1136,69 +2132,60 @@ impl AgentView {
                 tr("正在检查运行环境…", "Checking your setup…").into(),
                 vec![Spinner::new().small().into_any_element()],
             ),
-            SetupState::Installing => (
-                tr(
-                    "正在下载，可能需要几分钟…",
-                    "Downloading. This can take a few minutes…",
-                )
-                .into(),
+            SetupState::Installing(step) => (
+                match step {
+                    InstallStep::Runtime(percent) => format!(
+                        "{} {percent}%",
+                        tr(
+                            "第 1 步，共 2 步：正在下载运行环境",
+                            "Step 1 of 2: downloading the runtime"
+                        )
+                    ),
+                    InstallStep::Connector => format!(
+                        "{} {}{}",
+                        tr("正在下载", "Downloading"),
+                        self.kind.label(),
+                        tr(" 的组件，可能需要几分钟…", ". This can take a few minutes…")
+                    ),
+                },
                 vec![Spinner::new().small().into_any_element()],
             ),
             SetupState::Failed(error) => (error.clone(), vec![recheck(cx).into_any_element()]),
-            SetupState::Done(Setup::NodeMissing | Setup::NodeTooOld(_)) => {
-                let text = match &self.setup {
-                    SetupState::Done(Setup::NodeTooOld(version)) => format!(
-                        "{} {version}",
-                        tr(
-                            "需要 Node.js 22 或更新的版本，现在是",
-                            "Node.js 22 or newer is required. Found"
-                        )
-                    ),
-                    _ => tr(
-                        "需要先安装 Node.js 22 或更新的版本。",
-                        "Node.js 22 or newer must be installed first.",
-                    )
-                    .into(),
-                };
+            SetupState::Done(Setup::NodeMissing) => {
+                let text = tr(
+                    "需要先安装 Node.js 22 或更新的版本，装好后点“重新检查”。",
+                    "Install Node.js 22 or newer first, then check again.",
+                );
                 let open = Button::new("open-node")
                     .primary()
                     .small()
                     .label(tr("打开下载页", "Open the download page"))
                     .on_click(|_, _, cx| cx.open_url(NODE_URL));
                 (
-                    text,
+                    text.into(),
                     vec![open.into_any_element(), recheck(cx).into_any_element()],
                 )
             }
-            SetupState::Done(Setup::NeedsInstall { reuse }) => {
+            SetupState::Done(Setup::NeedsInstall { reuse, node }) => {
                 let reuse = *reuse;
-                let size = match (reuse, self.kind) {
-                    (true, AgentKind::Claude) => "90 MB",
-                    (true, AgentKind::Codex) => "20 MB",
-                    (false, _) => "500 MB",
-                };
-                let source = if reuse {
-                    tr(
-                        "会使用电脑上已有的命令行程序。",
-                        " It uses the command-line program already on this computer.",
-                    )
-                } else {
-                    tr(
-                        "其中包含命令行程序。",
-                        " This includes the command-line program.",
-                    )
-                };
+                let size = self.kind.download_size(reuse) + if *node { 100 } else { 0 };
                 let text = format!(
-                    "{} {} {}{size}{}{source}",
-                    tr("第一次使用要从 npm 下载", "First use downloads the"),
+                    "{} {} {} {size} MB{}",
+                    tr("第一次用", "The first time you use"),
                     self.kind.label(),
-                    tr("的连接组件，约占 ", "connector from npm, about "),
-                    tr("。", "."),
+                    tr(
+                        "要先下载它的组件，大约占",
+                        "it needs to download its components, about"
+                    ),
+                    tr(
+                        "。点一下就行，不用自己装别的东西。",
+                        ". One click is enough; nothing else to install."
+                    ),
                 );
                 let install = Button::new("install-agent")
                     .primary()
                     .small()
-                    .label(tr("下载", "Download"))
+                    .label(tr("下载并开始使用", "Download and start"))
                     .on_click(cx.listener(move |this, _, _, cx| this.install(reuse, cx)));
                 (text, vec![install.into_any_element()])
             }
@@ -1273,16 +2260,27 @@ impl AgentView {
         let tool = self.log.tool(&request.tool.id)?;
         let waiting = self.permissions.len() - 1;
         let question = match tool.kind {
+            ToolKind::SwitchMode => tr("计划写好了，开始做吗？", "The plan is ready. Start?"),
             _ if tool.command.is_some() => tr("运行这个命令？", "Run this command?"),
             ToolKind::Edit => tr("修改这些文件？", "Change these files?"),
             ToolKind::Delete => tr("删除？", "Delete?"),
             ToolKind::Fetch => tr("访问网络？", "Use the network?"),
             _ => tr("允许这个操作？", "Allow this action?"),
         };
-        let buttons = request.choices.iter().enumerate().map(|(index, choice)| {
+        let planned = tool.kind == ToolKind::SwitchMode;
+        // 完全放行只能从权限选择里打开，那里会再确认一次。
+        let choices = request
+            .choices
+            .iter()
+            .enumerate()
+            .filter(|(_, choice)| !(planned && choice.name.contains("bypass")));
+        let buttons = choices.map(|(index, choice)| {
             let id = choice.id.clone();
             let button = Button::new(("permission", index)).small();
             match choice.kind {
+                kind if planned => button
+                    .when(kind == ChoiceKind::AllowOnce, |button| button.primary())
+                    .label(plan_choice_label(&choice.name, kind)),
                 ChoiceKind::AllowOnce => button.primary().label(tr("允许这一次", "Allow once")),
                 ChoiceKind::AllowAlways => button.label(tr("始终允许", "Always allow")),
                 ChoiceKind::RejectOnce => button.label(tr("拒绝", "Reject")),
@@ -1291,11 +2289,13 @@ impl AgentView {
             .on_click(cx.listener(move |this, _, _, cx| this.answer(key, id.clone(), cx)))
         });
         let buttons: Vec<_> = buttons.collect();
-        // “始终允许”的范围由智能体决定，必须让用户看到原文。
+        // “始终允许”的范围由对方决定，必须让用户看到原文。
         let scopes = request
             .choices
             .iter()
-            .filter(|c| matches!(c.kind, ChoiceKind::AllowAlways | ChoiceKind::RejectAlways))
+            .filter(|c| {
+                !planned && matches!(c.kind, ChoiceKind::AllowAlways | ChoiceKind::RejectAlways)
+            })
             .map(|choice| {
                 let label = match choice.kind {
                     ChoiceKind::AllowAlways => tr("始终允许", "Always allow"),
@@ -1304,9 +2304,20 @@ impl AgentView {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("{label}: {}", choice.name))
+                    .child(format!(
+                        "{label}{}{}",
+                        tr("：", ": "),
+                        scope_label(&choice.name)
+                    ))
             });
-        let detail = tool.command.clone().unwrap_or_else(|| tool.title.clone());
+        let cwd = self.cwd.as_deref().unwrap_or(Path::new(""));
+        let detail = match &tool.command {
+            Some(command) => command.clone(),
+            None if tool.kind == ToolKind::Fetch => tool.title.clone(),
+            None => steps::describe(tool, cwd, false),
+        };
+        let note = tool.note.clone().filter(|_| tool.command.is_some());
+        let plan = self.plan_text.as_ref().filter(|(shown, _)| *shown == key);
         let preview = self.preview.as_ref().filter(|preview| preview.key == key);
         Some(
             div()
@@ -1330,7 +2341,20 @@ impl AgentView {
                                 .child(format!("{} {waiting}", tr("还有", "More:")))
                         })),
                 )
-                .child(
+                .children(note.map(|note| {
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(note))
+                }))
+                .children(plan.map(|(_, text)| {
+                    div()
+                        .id("plan-detail")
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .child(TextView::new(text).selectable(true))
+                }))
+                .children((!planned).then(|| {
                     div()
                         .id("permission-detail")
                         .max_h(px(160.))
@@ -1340,11 +2364,11 @@ impl AgentView {
                         .bg(cx.theme().secondary)
                         .font_family(cx.theme().mono_font_family.clone())
                         .text_sm()
-                        .child(SharedString::from(detail)),
-                )
+                        .child(SharedString::from(detail))
+                }))
                 .children(preview.map(|preview| {
                     div()
-                        .h(px(240.))
+                        .h(px((16. + 21. * preview.lines as f32).min(240.)))
                         .border_1()
                         .border_color(cx.theme().border)
                         .child(Diff::new(&preview.diff).size_full())
@@ -1364,94 +2388,362 @@ impl AgentView {
     }
 
     fn render_entry(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(group) = steps::group(self.log.entries(), index) {
+            // 整组在第一项的位置显示。
+            return if group.start == index {
+                self.render_steps(group, cx)
+            } else {
+                div().into_any_element()
+            };
+        }
         let Some(entry) = self.log.entries().get(index) else {
             return div().into_any_element();
         };
-        let row = div()
-            .w_full()
-            .max_w(px(760.))
-            .mx_auto()
-            .px_4()
-            .py_1()
-            .flex()
-            .flex_col();
+        let row = Self::row();
         let muted = cx.theme().muted_foreground;
         match entry {
-            Entry::User { text } => row
-                .py_2()
-                .items_end()
-                .child(
-                    div()
-                        .max_w(relative(0.8))
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(cx.theme().secondary)
-                        .child(SharedString::from(text.clone())),
-                )
-                .into_any_element(),
+            Entry::User { text, files, added } => {
+                let images = self.sent_images.get(&index);
+                let names: Vec<_> = match images {
+                    // 已经显示了缩略图的不再写名字。
+                    Some(images) => files.iter().skip(images.len()).cloned().collect(),
+                    None => files.clone(),
+                };
+                let previews: Vec<_> = images
+                    .into_iter()
+                    .flatten()
+                    .map(|image| self.images.preview(image, false, cx))
+                    .collect();
+                row.pt_2()
+                    .items_end()
+                    .gap_1()
+                    .children(added.then(|| {
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(tr("中途补充", "Added while working"))
+                    }))
+                    .children(previews)
+                    .children(names.into_iter().map(|name| Self::file_chip(name, cx)))
+                    .when(!text.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .max_w(relative(0.8))
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(cx.theme().secondary)
+                                .child(SharedString::from(text.clone())),
+                        )
+                    })
+                    .into_any_element()
+            }
             Entry::Text { text } => {
-                let state = self.rendered[index]
-                    .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(text, cx)));
+                let state = self.rendered[index].get_or_insert_with(|| {
+                    let text = shown(text).into_owned();
+                    cx.new(|cx| TextViewState::markdown(&text, cx))
+                });
                 row.child(TextView::new(state).selectable(true).code_block_actions(
                     |block, _, _| Clipboard::new("copy-code").value(block.code()),
                 ))
                 .into_any_element()
             }
-            Entry::Thought { text } => {
-                let expanded = self.expanded.contains(&index);
-                let label = if expanded {
-                    tr("收起思考过程", "Hide reasoning")
-                } else {
-                    tr("查看思考过程", "Show reasoning")
-                };
-                row.items_start()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(
-                        Button::new(("thought", index))
-                            .ghost()
-                            .small()
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))),
-                    )
-                    .when(expanded, |row| row.child(SharedString::from(text.clone())))
+            Entry::Notice { text, error } => {
+                // 第一行是说明，后面是原文。
+                let (reason, detail) = text.split_once('\n').unwrap_or((text, ""));
+                row.text_sm()
+                    .text_color(if *error { cx.theme().danger } else { muted })
+                    .child(SharedString::from(reason.to_string()))
+                    .when(!detail.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(SharedString::from(detail.to_string())),
+                        )
+                    })
                     .into_any_element()
             }
-            Entry::Tool(tool) => row
-                .child(self.render_tool(index, tool, cx))
-                .into_any_element(),
-            Entry::Plan { steps } => row
-                .text_sm()
+            Entry::Thought { .. } | Entry::Tool(_) | Entry::Plan { .. } => {
+                unreachable!("步骤已经合在一组里显示")
+            }
+        }
+    }
+
+    fn row() -> Div {
+        div()
+            .w_full()
+            .max_w(px(760.))
+            .mx_auto()
+            .px_4()
+            .pb_4()
+            .flex()
+            .flex_col()
+    }
+
+    /// 连续的步骤：平时只有一行概括，点开看每一步。
+    fn render_steps(&mut self, group: Range<usize>, cx: &mut Context<Self>) -> AnyElement {
+        let start = group.start;
+        let live = self.running && group.end == self.log.entries().len();
+        let entries = &self.log.entries()[group.clone()];
+        let tools = entries.iter().filter(|e| matches!(e, Entry::Tool(_)));
+        let single = tools.count() == 1 && entries.len() == 1;
+        let open = single || self.open_groups.contains(&start);
+        let cwd = self.cwd.as_deref().unwrap_or(Path::new(""));
+        let muted = cx.theme().muted_foreground;
+        let mut title = steps::summary(entries);
+        if title.is_empty() {
+            title = if live {
+                steps::activity(entries, cwd)
+            } else {
+                tr("思考过程", "Reasoning").into()
+            };
+        }
+        let failed = entries
+            .iter()
+            .filter(|e| matches!(e, Entry::Tool(tool) if tool.status == ToolStatus::Failed))
+            .count();
+        let header = (!single).then(|| {
+            div()
+                .id(("steps", start))
+                .flex()
+                .items_center()
                 .gap_1()
-                .children(steps.iter().map(|step| {
-                    let icon = match step.status {
-                        PlanStepStatus::Completed => IconName::CircleCheck,
-                        PlanStepStatus::InProgress => IconName::LoaderCircle,
-                        PlanStepStatus::Pending => IconName::Minus,
-                    };
+                .text_sm()
+                .text_color(muted)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.open_groups.remove(&start) {
+                        this.open_groups.insert(start);
+                    }
+                    this.remeasure(start, cx);
+                    cx.notify();
+                }))
+                .child(
+                    Icon::new(if open {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .small(),
+                )
+                .child(title)
+                .children((failed > 0).then(|| {
+                    format!(
+                        "{}{failed}{}",
+                        tr("（", "("),
+                        tr(" 步没成功）", " did not succeed)")
+                    )
+                }))
+        });
+        // 收起时也能看到改了哪些文件。
+        let mut edited: Vec<&str> = Vec::new();
+        for entry in entries {
+            if let Entry::Tool(tool) = entry
+                && tool.status == ToolStatus::Completed
+            {
+                for change in &tool.changes {
+                    if !edited.contains(&change.path.as_str()) {
+                        edited.push(&change.path);
+                    }
+                }
+            }
+        }
+        let files: Vec<_> = edited
+            .iter()
+            .filter(|_| !open)
+            .enumerate()
+            .map(|(file, path)| {
+                self.file_link(
+                    format!("group-{start}-{file}"),
+                    relative_path(path, cwd),
+                    cx,
+                )
+            })
+            .collect();
+        // 只有思考时，点开就直接看全文。
+        let only_thoughts = entries.iter().all(|e| matches!(e, Entry::Thought { .. }));
+        let mut rows = Vec::new();
+        for index in group.filter(|_| open) {
+            rows.extend(match &self.log.entries()[index] {
+                Entry::Tool(tool) => Some(self.render_tool(index, tool, cx).into_any_element()),
+                Entry::Plan { steps } => {
+                    Some(Self::render_plan_steps(steps, cx).into_any_element())
+                }
+                _ => self.render_thought(index, only_thoughts, cx),
+            });
+        }
+        Self::row()
+            .children(header)
+            .when(!files.is_empty(), |row| {
+                row.child(
                     div()
+                        .pl_4()
+                        .pt_1()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(files),
+                )
+            })
+            .when(!rows.is_empty(), |row| {
+                row.child(
+                    div()
+                        .when(!single, |this| this.pl_4().pt_1())
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(rows),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// 点了在改动里显示这个文件。
+    fn file_link(&self, id: String, path: String, cx: &mut Context<Self>) -> Button {
+        let target = path.clone();
+        Button::new(SharedString::from(id))
+            .link()
+            .small()
+            .label(path)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.show_changes = true;
+                this.changes
+                    .update(cx, |changes, cx| changes.show_file(&target, cx));
+                cx.notify();
+            }))
+    }
+
+    fn render_thought(
+        &mut self,
+        index: usize,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Entry::Thought { text } = &self.log.entries()[index] else {
+            return None;
+        };
+        let text = steps::thought(text);
+        let open = open || self.expanded.contains(&index);
+        let content = if open {
+            let state = self.rendered[index]
+                .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&text, cx)));
+            TextView::new(state).selectable(true).into_any_element()
+        } else {
+            let line = text.lines().next().unwrap_or_default().replace("**", "");
+            div().truncate().child(line).into_any_element()
+        };
+        Some(
+            div()
+                .id(("thought", index))
+                .px_2()
+                .flex()
+                .gap_2()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .when(!open, |this| {
+                    this.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
+                })
+                .child(Icon::new(IconName::Bot).small())
+                .child(div().flex_1().min_w_0().child(content))
+                .into_any_element(),
+        )
+    }
+
+    fn render_plan_steps(plan: &[PlanStep], cx: &App) -> Div {
+        let muted = cx.theme().muted_foreground;
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_sm()
+            .children(plan.iter().map(|step| {
+                let icon = match step.status {
+                    PlanStepStatus::Completed => IconName::CircleCheck,
+                    PlanStepStatus::InProgress => IconName::LoaderCircle,
+                    PlanStepStatus::Pending => IconName::Minus,
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(step.status == PlanStepStatus::Completed, |this| {
+                        this.text_color(muted)
+                    })
+                    .child(Icon::new(icon).small())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(SharedString::from(step.content.clone())),
+                    )
+            }))
+    }
+
+    /// 工作期间一直显示的计划进度。
+    fn render_plan(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.running {
+            return None;
+        }
+        let turn = &self.log.entries()[self.log.turn_start()..];
+        let plan = turn.iter().find_map(|entry| match entry {
+            Entry::Plan { steps } if !steps.is_empty() => Some(steps),
+            _ => None,
+        })?;
+        let (done, total, current) = steps::progress(plan);
+        let current = current.unwrap_or(tr("全部完成", "All done")).to_string();
+        Some(
+            div()
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_sm()
+                .child(
+                    div()
+                        .id("plan-progress")
                         .flex()
                         .items_center()
                         .gap_2()
-                        .when(step.status == PlanStepStatus::Completed, |this| {
-                            this.text_color(muted)
-                        })
-                        .child(Icon::new(icon).small())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.plan_open = !this.plan_open;
+                            cx.notify();
+                        }))
+                        .child(format!("{} {done}/{total}", tr("计划", "Plan")))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(SharedString::from(step.content.clone())),
+                                .truncate()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(current),
                         )
-                }))
+                        .child(
+                            Icon::new(if self.plan_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronUp
+                            })
+                            .small(),
+                        ),
+                )
+                .when(self.plan_open, |this| {
+                    this.child(
+                        div()
+                            .id("plan-steps")
+                            .max_h(px(200.))
+                            .overflow_y_scroll()
+                            .child(Self::render_plan_steps(plan, cx)),
+                    )
+                })
                 .into_any_element(),
-            Entry::Notice { text, error } => row
-                .text_sm()
-                .text_color(if *error { cx.theme().danger } else { muted })
-                .child(SharedString::from(text.clone()))
-                .into_any_element(),
-        }
+        )
     }
 
     fn render_tool(
@@ -1462,9 +2754,9 @@ impl AgentView {
     ) -> impl IntoElement {
         let waiting = self.permissions.iter().any(|r| r.tool.id == tool.id);
         let (status, color) = match tool.status {
-            _ if waiting => (tr("待批准", "Waiting"), cx.theme().warning),
+            _ if waiting => (tr("等你批准", "Waiting for you"), cx.theme().warning),
             ToolStatus::Completed => ("", cx.theme().muted_foreground),
-            ToolStatus::Failed => (tr("未完成", "Not completed"), cx.theme().danger),
+            ToolStatus::Failed => (tr("没成功", "Did not succeed"), cx.theme().danger),
             _ => (tr("进行中", "Running"), cx.theme().muted_foreground),
         };
         let detailed = !tool.output.is_empty() || tool.command.is_some();
@@ -1473,24 +2765,21 @@ impl AgentView {
         let files: Vec<_> = tool
             .changes
             .iter()
+            // 没做完时还没有改动可看。
+            .filter(|_| tool.status == ToolStatus::Completed)
             .enumerate()
             .map(|(file, change)| {
                 let path = relative_path(&change.path, cwd);
-                let target = path.clone();
-                Button::new(SharedString::from(format!("tool-{index}-file-{file}")))
-                    .link()
-                    .small()
-                    .label(path)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.show_changes = true;
-                        this.changes
-                            .update(cx, |changes, cx| changes.show_file(&target, cx));
-                        cx.notify();
-                    }))
+                let link = self.file_link(format!("tool-{index}-file-{file}"), path, cx);
+                // 只有一个文件时，标题里已经写了名字。
+                if tool.changes.len() == 1 {
+                    link.label(tr("查看改动", "View changes"))
+                } else {
+                    link
+                }
             })
             .collect();
-        // 有的智能体给出的标题就是命令，可能很长，只显示一行。
-        let title = tool.title.lines().next().unwrap_or_default().to_string();
+        let title = steps::describe(tool, cwd, !tool.is_finished() && !waiting);
         div()
             .rounded_md()
             .border_1()
@@ -1551,31 +2840,89 @@ impl AgentView {
             })
     }
 
-    fn render_conversation(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// 正在做什么、用了多久；做完后是这一轮的结果。
+    fn render_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let muted = cx.theme().muted_foreground;
+        let line = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_sm()
+            .text_color(muted);
+        if self.running {
+            let text = if self.needs_approval() {
+                tr("等你决定后继续", "Waiting for your decision").to_string()
+            } else {
+                let cwd = self.cwd.as_deref().unwrap_or(Path::new(""));
+                let turn = &self.log.entries()[self.log.turn_start()..];
+                steps::activity(turn, cwd)
+            };
+            let seconds = self.started_at.map_or(0, |at| at.elapsed().as_secs());
+            return Some(
+                line.child(Spinner::new().small())
+                    .child(div().min_w_0().truncate().child(text))
+                    .child(
+                        div()
+                            .flex_none()
+                            .child(format!("· {}", steps::duration(seconds))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let count = self.changes.read(cx).file_count(cx);
+        if count == 0 && self.took.is_none() && !self.failed {
+            return None;
+        }
+        let took = self
+            .took
+            .map(|took| format!("{} {}", tr("用时", "Took"), steps::duration(took.as_secs())));
+        let retry = self.failed.then(|| {
+            Button::new("retry")
+                .primary()
+                .small()
+                .label(resume_text())
+                .disabled(!self.can_submit())
+                .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
+        });
+        let review = (count > 0 && !self.show_changes).then(|| {
+            let (added, removed) = self.changes.read(cx).line_count(cx);
+            Button::new("review-changes")
+                .small()
+                .label(format!(
+                    "{}{count} {}  +{added} −{removed}",
+                    tr("查看改动：", "Review changes: "),
+                    tr("个文件", "files")
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_changes = true;
+                    this.refresh_changes(cx);
+                    cx.notify();
+                }))
+        });
+        Some(
+            line.children(retry)
+                .children(took)
+                .child(div().flex_1())
+                .children(review)
+                .into_any_element(),
+        )
+    }
+
+    fn render_conversation(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity();
         let body = if self.started() {
             MessageScroller::new("agent-log", self.scroller.clone(), move |index, _, cx| {
                 view.update(cx, |this, cx| this.render_entry(index, cx))
             })
             .with_jump_button_label(tr("回到最新", "Jump to latest"))
+            // 间距由每一项自己留，合进步骤组的项才能不占地方。
+            .with_row_style(StyleRefinement::default().pb_0())
             .size_full()
             .into_any_element()
         } else {
             self.render_start(cx).into_any_element()
         };
-        let action = if self.running {
-            Button::new("stop-agent")
-                .label(tr("停止", "Stop"))
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-        } else {
-            Button::new("send-agent")
-                .primary()
-                .label(tr("发送", "Send"))
-                .disabled(!self.can_submit() || self.input.read(cx).value().trim().is_empty())
-                .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
-        };
-        let working = self.running && self.permissions.is_empty();
-        let git = matches!(self.changes_error, Some(SnapshotError::GitMissing));
+        let question = self.question.as_ref().map(|(card, _)| card.clone());
         let cards: Vec<_> = [
             self.render_setup(cx),
             self.render_login(cx),
@@ -1600,38 +2947,10 @@ impl AgentView {
                     .flex_col()
                     .gap_2()
                     .children(cards)
-                    .children(working.then(|| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(Spinner::new().small())
-                            .child(tr("正在工作…", "Working…"))
-                    }))
-                    .children(git.then(|| {
-                        Button::new("open-git")
-                            .link()
-                            .small()
-                            .label(tr(
-                                "安装 Git 后可以审阅和撤销全部改动",
-                                "Install Git to review and undo every change",
-                            ))
-                            .on_click(|_, _, cx| cx.open_url(GIT_URL))
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap_2()
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Textarea::new(&self.input).aria_label(tr("任务", "Task")),
-                                ),
-                            )
-                            .child(action),
-                    ),
+                    .children(question)
+                    .children(self.render_plan(cx))
+                    .children(self.render_status(cx))
+                    .child(self.render_composer(cx)),
             )
             .into_any_element()
     }
@@ -1639,6 +2958,13 @@ impl AgentView {
 
 impl Render for AgentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_question(window, cx);
+        if self.hinted != self.running {
+            self.hinted = self.running;
+            self.input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder(self.running), window, cx)
+            });
+        }
         let wide = window.viewport_size().width >= SIDE_BY_SIDE;
         let content = match (self.show_changes, wide) {
             (false, _) => self.render_conversation(cx),
@@ -1654,6 +2980,11 @@ impl Render for AgentView {
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
+            .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
+                let paths = files.paths().iter().cloned();
+                this.attach(paths.map(Source::File).collect(), cx)
+            }))
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().child(content))
     }
@@ -1673,24 +3004,24 @@ mod tests {
         AppContext as _, Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _,
     };
     use nova_agents::{
-        AgentCommand, AgentEvent, AgentHandle, AgentKind, AgentRequest, ChoiceKind, Entry,
-        FileChange, Gateway, LoginMethod, PermissionChoice, PermissionRequest, Setup, ToolKind,
-        ToolStatus, ToolUpdate, TurnEnd,
+        AgentCommand, AgentEvent, AgentHandle, AgentKind, AgentRequest, ChoiceKind, ConfigChoice,
+        ConfigOption, Entry, FileChange, Gateway, InstallStep, LoginMethod, PermissionChoice,
+        PermissionRequest, SessionStart, Setup, ToolKind, ToolStatus, ToolUpdate, TurnEnd,
+        question_request,
     };
     use nova_store::Store;
     use tokio::sync::mpsc;
 
-    use super::{AgentHost, AgentView, FRAME, Services};
+    use super::{AgentEventKind, AgentHost, AgentView, Attached, FRAME, Services, Source, Worker};
     use crate::model::SharedModels;
 
     type Connection = (
         mpsc::UnboundedReceiver<AgentRequest>,
         UnboundedSender<AgentEvent>,
-        Option<String>,
-        Option<Gateway>,
+        SessionStart,
     );
 
-    /// 由测试扮演智能体。
+    /// 由测试扮演 Claude Code 或 Codex。
     struct FakeHost {
         snapshots: PathBuf,
         connections: Mutex<Vec<Connection>>,
@@ -1705,7 +3036,7 @@ mod tests {
             })
         }
 
-        fn install(&self, _: AgentKind, _: bool) -> Result<(), String> {
+        fn install(&self, _: AgentKind, _: bool, _: &dyn Fn(InstallStep)) -> Result<(), String> {
             Ok(())
         }
 
@@ -1714,15 +3045,14 @@ mod tests {
             _: AgentKind,
             _: AgentCommand,
             _: PathBuf,
-            resume: Option<String>,
-            gateway: Option<Gateway>,
+            start: SessionStart,
         ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
             let (handle, inbox) = AgentHandle::channel();
             let (events, stream) = unbounded();
             self.connections
                 .lock()
                 .unwrap()
-                .push((inbox, events, resume, gateway));
+                .push((inbox, events, start));
             (handle, stream)
         }
 
@@ -1855,7 +3185,7 @@ mod tests {
         fs::write(f.dir.join("a.txt"), "old\n").unwrap();
         f.emit(ready(), cx);
         assert!(f.submit("改一下", cx));
-        assert!(matches!(f.request(cx), AgentRequest::Prompt(text) if text == "改一下"));
+        assert!(matches!(f.request(cx), AgentRequest::Prompt(prompt) if prompt.text == "改一下"));
 
         let path = f.dir.join("a.txt");
         f.emit(
@@ -1951,7 +3281,7 @@ mod tests {
 
         f.emit(AgentEvent::LoggedIn, cx);
         f.wait(cx, |f, _| f.host.connections.lock().unwrap().len() == 2);
-        assert!(matches!(f.request(cx), AgentRequest::Prompt(text) if text == "任务"));
+        assert!(matches!(f.request(cx), AgentRequest::Prompt(prompt) if prompt.text == "任务"));
         // 重发的是同一条消息，对话里不重复。
         f.view
             .read_with(cx, |view, _| assert_eq!(view.log.entries().len(), 1));
@@ -1973,14 +3303,298 @@ mod tests {
         assert!(f.submit("继续", cx));
         f.request(cx);
         let resumed = f.host.connections.lock().unwrap().last().unwrap().2.clone();
-        assert_eq!(resumed.as_deref(), Some("remote"));
+        assert_eq!(resumed.resume.as_deref(), Some("remote"));
     }
 
-    /// 填好服务密钥后，空闲的会话改用它重新连接；开工前连不上时可以改设置再试。
+    fn option(category: &str, current: &str, values: &[&str]) -> ConfigOption {
+        ConfigOption {
+            id: format!("{category}-id"),
+            name: category.into(),
+            category: category.into(),
+            current: current.into(),
+            choices: values
+                .iter()
+                .map(|value| ConfigChoice {
+                    value: (*value).into(),
+                    name: (*value).into(),
+                    description: String::new(),
+                })
+                .collect(),
+        }
+    }
+
+    fn step(id: &str, kind: ToolKind) -> AgentEvent {
+        AgentEvent::Tool(ToolUpdate {
+            id: id.into(),
+            kind: Some(kind),
+            title: Some(id.into()),
+            status: Some(ToolStatus::Completed),
+            output: Some("out".into()),
+            ..Default::default()
+        })
+    }
+
     #[gpui_kit::test]
-    fn switches_to_the_service_key(cx: &mut TestAppContext) {
+    fn adds_requirements_while_working(cx: &mut TestAppContext) {
+        let f = Fixture::new("steer", cx);
+        f.emit(ready(), cx);
+        assert!(f.submit("开始", cx));
+        // 还在准备时补充的话，准备好后跟着发出去。
+        assert!(f.submit("早", cx));
+        for expected in ["开始", "早"] {
+            assert!(matches!(f.request(cx), AgentRequest::Prompt(p) if p.text == expected));
+        }
+        assert!(f.submit("晚", cx));
+        assert!(matches!(f.request(cx), AgentRequest::Prompt(p) if p.text == "晚"));
+        f.view.read_with(cx, |view, _| {
+            let added = view.log.entries().iter().map(|entry| match entry {
+                Entry::User { added, .. } => *added,
+                _ => panic!("多出了别的内容"),
+            });
+            assert_eq!(added.collect::<Vec<_>>(), [false, true, true]);
+        });
+        // 一点没做就失败时，继续要把补充的话一起重发。
+        f.emit(AgentEvent::TurnEnded(TurnEnd::Failed), cx);
+        f.click("retry", cx);
+        assert!(matches!(
+            f.request(cx),
+            AgentRequest::Prompt(p) if p.text == "开始\n\n早\n\n晚"
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn continues_after_a_failure_halfway(cx: &mut TestAppContext) {
+        let f = Fixture::new("retry", cx);
+        f.emit(ready(), cx);
+        f.submit("开始", cx);
+        f.request(cx);
+        f.emit(step("a", ToolKind::Read), cx);
+        f.emit(AgentEvent::TurnEnded(TurnEnd::Failed), cx);
+        f.click("retry", cx);
+        assert!(matches!(f.request(cx), AgentRequest::Prompt(p) if p.text == "继续"));
+    }
+
+    #[gpui_kit::test]
+    fn answers_a_question(cx: &mut TestAppContext) {
+        let f = Fixture::new("question", cx);
+        f.emit(ready(), cx);
+        f.submit("开始", cx);
+        f.request(cx);
+        let form = serde_json::json!({
+            "mode": "form",
+            "message": "用哪种？",
+            "requestedSchema": {"properties": {"q": {"type": "string", "enum": ["红", "蓝"]}}},
+        });
+        let ask = |key| question_request(key, &form).unwrap();
+        f.emit(AgentEvent::Question(ask(3)), cx);
+        f.emit(AgentEvent::Question(ask(4)), cx);
+        assert!(f.view.read_with(cx, |view, _| view.needs_approval()));
+        f.click("answer-0-1", cx);
+        let AgentRequest::Reply { key: 3, answers } = f.request(cx) else {
+            panic!("没有回答第一个问题");
+        };
+        assert_eq!(answers.unwrap()[0].selected, ["蓝"]);
+        // 第二个问题被撤回，不用再答。
+        f.emit(AgentEvent::Withdrawn(4), cx);
+        assert!(!f.view.read_with(cx, |view, _| view.needs_approval()));
+    }
+
+    #[gpui_kit::test]
+    fn remembers_the_model_but_never_the_permissions(cx: &mut TestAppContext) {
+        let f = Fixture::new("options", cx);
+        let options = vec![
+            option("mode", "default", &["default", "acceptEdits"]),
+            option("model", "a", &["a", "b"]),
+        ];
+        f.emit(
+            AgentEvent::Ready {
+                id: "remote".into(),
+                options,
+                context_lost: false,
+            },
+            cx,
+        );
+        f.view.update(cx, |view, cx| {
+            view.set_option("model", "b".into(), cx);
+            view.set_option("mode", "acceptEdits".into(), cx);
+            // 重新连接同一个任务时两样都保留。
+            view.disconnect();
+            assert_eq!(view.options[0].current, "acceptEdits");
+            view.connect(cx);
+        });
+        let chosen = f.host.connections.lock().unwrap()[1].2.options.clone();
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(chosen, [pair("model", "b"), pair("mode", "acceptEdits")]);
+
+        // 新任务只沿用模型。
+        f.view.update(cx, |view, cx| {
+            view.set_kind(AgentKind::Codex, cx);
+            view.set_kind(AgentKind::Claude, cx);
+        });
+        f.wait(cx, |f, _| f.host.connections.lock().unwrap().len() == 3);
+        let chosen = f.host.connections.lock().unwrap()[2].2.options.clone();
+        assert_eq!(chosen, [pair("model", "b")]);
+        f.view.read_with(cx, |view, _| {
+            assert_eq!(view.options[0].current, "default");
+            assert_eq!(view.options[1].current, "b");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_group_still_links_to_edited_files(cx: &mut TestAppContext) {
+        let f = Fixture::new("steps", cx);
+        f.emit(ready(), cx);
+        f.submit("开始", cx);
+        f.request(cx);
+        f.emit(step("a", ToolKind::Read), cx);
+        let AgentEvent::Tool(mut edit) = step("b", ToolKind::Edit) else {
+            unreachable!()
+        };
+        edit.changes = Some(vec![FileChange {
+            path: f.dir.join("b.txt").to_string_lossy().into_owned(),
+            old: None,
+            new: "x".into(),
+        }]);
+        f.emit(AgentEvent::Tool(edit), cx);
+        f.emit(AgentEvent::TurnEnded(TurnEnd::Done), cx);
+        f.click("group-1-0", cx);
+        f.view.read_with(cx, |view, _| {
+            assert!(view.show_changes);
+            assert!(view.took.is_some());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sends_files_and_keeps_the_draft_when_switching(cx: &mut TestAppContext) {
+        let f = Fixture::new("files", cx);
+        let file = f.dir.join("表.xlsx");
+        fs::write(&file, [0u8, 159, 146, 150]).unwrap();
+        f.emit(ready(), cx);
+        f.view.update(cx, |view, cx| {
+            view.attach(vec![Source::File(file.clone())], cx)
+        });
+        f.wait(cx, |f, cx| {
+            f.view.read_with(cx, |view, _| view.attached.len() == 1)
+        });
+        // 只有附件也能发。
+        f.click("send-agent", cx);
+        let AgentRequest::Prompt(prompt) = f.request(cx) else {
+            panic!("没有发出去");
+        };
+        assert_eq!(prompt.files, [file]);
+        f.view.read_with(cx, |view, _| {
+            assert!(view.attached.is_empty());
+            assert!(
+                matches!(&view.log.entries()[0], Entry::User { files, .. } if files == &["表.xlsx"])
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn switches_plan_mode_and_inserts_commands(cx: &mut TestAppContext) {
+        let f = Fixture::new("menu", cx);
+        f.emit(
+            AgentEvent::Ready {
+                id: "remote".into(),
+                options: vec![
+                    option("mode", "read-only", &["read-only", "agent"]),
+                    option("collaboration_mode", "default", &["default", "plan"]),
+                ],
+                context_lost: false,
+            },
+            cx,
+        );
+        f.view.update(cx, |view, cx| view.toggle_plan(cx));
+        assert!(matches!(
+            f.request(cx),
+            AgentRequest::SetOption { id, value } if id == "collaboration_mode-id" && value == "plan"
+        ));
+        cx.update_window(f.window.into(), |_, window, cx| {
+            f.view.update(cx, |view, cx| {
+                view.set_draft("/go".into(), Vec::new(), window, cx);
+                view.insert_command("/goal", window, cx);
+                assert_eq!(view.input.read(cx).value(), "/goal ");
+                view.set_draft("做完它".into(), Vec::new(), window, cx);
+                view.insert_command("/goal", window, cx);
+                assert_eq!(view.input.read(cx).value(), "/goal 做完它");
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hands_over_to_another_tool(cx: &mut TestAppContext) {
+        let f = Fixture::new("hand-off", cx);
+        f.emit(ready(), cx);
+        f.submit("写个网页", cx);
+        f.request(cx);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = sent.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&f.view, move |_, event, _| {
+                if let AgentEventKind::HandOff { kind, folder, text } = event {
+                    *seen.borrow_mut() = Some((*kind, folder.clone(), text.clone()));
+                }
+            })
+        });
+        cx.update_window(f.window.into(), |_, window, cx| {
+            f.view.update(cx, |view, cx| {
+                // 选了自己不算换。
+                view.choose_worker(Worker::Agent(AgentKind::Claude), window, cx);
+                view.choose_worker(Worker::Agent(AgentKind::Codex), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (kind, folder, text) = sent.take().unwrap();
+        assert_eq!((kind, folder), (AgentKind::Codex, Some(f.dir.clone())));
+        assert!(text.contains("写个网页"));
+        f.view
+            .read_with(cx, |view, _| assert_eq!(view.kind, AgentKind::Claude));
+    }
+
+    #[gpui_kit::test]
+    fn hands_the_draft_to_chat(cx: &mut TestAppContext) {
+        let f = Fixture::new("to-chat", cx);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = sent.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&f.view, move |_, event, _| {
+                if let AgentEventKind::SwitchToChat { text, attachments } = event {
+                    *seen.borrow_mut() = Some((text.clone(), attachments.len()));
+                }
+            })
+        });
+        let note = f.dir.join("a.txt");
+        fs::write(&note, "x").unwrap();
+        cx.update_window(f.window.into(), |_, window, cx| {
+            f.view.update(cx, |view, cx| {
+                view.set_draft("写一半".into(), Vec::new(), window, cx);
+                view.attached.push(Attached::File(note));
+                view.choose_worker(Worker::Chat, window, cx);
+                assert!(!view.has_draft(cx));
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(*sent.borrow(), Some(("写一半".to_string(), 1)));
+    }
+
+    /// 登录 Nova 后，空闲的会话改用它重新连接；开工前连不上时可以改设置再试。
+    #[gpui_kit::test]
+    fn switches_to_the_nova_account(cx: &mut TestAppContext) {
         let f = Fixture::new("service", cx);
-        let gateway = |f: &Fixture| f.host.connections.lock().unwrap().last().unwrap().3.clone();
+        let gateway = |f: &Fixture| {
+            f.host
+                .connections
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .2
+                .gateway
+                .clone()
+        };
         assert_eq!(gateway(&f), None);
 
         let service = Gateway {
@@ -2002,7 +3616,7 @@ mod tests {
             assert!(!view.started(), "还能换智能体");
             assert!(!view.can_submit());
         });
-        f.models.borrow_mut().service_for_agents = false;
+        f.models.borrow_mut().own_agent_login = true;
         f.view.update(cx, |view, cx| view.settings_changed(cx));
         f.wait(cx, |f, _| f.host.connections.lock().unwrap().len() == 3);
         assert_eq!(gateway(&f), None);

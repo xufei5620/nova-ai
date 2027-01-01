@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use gpui_kit::{
     component::{
@@ -11,15 +14,15 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use nova_agents::Gateway;
 use nova_core::tr;
-use nova_providers::{ConfigError, ProviderConfig, Quota, list_models, remaining_quota};
+use nova_providers::{ConfigError, ProviderConfig, RequestError, list_models};
 use nova_store::{Store, load_api_key, save_api_key};
 
 use crate::{
+    account,
     hotkey::{HotkeyChoice, Hotkeys},
     language::LanguageChoice,
-    model::{Provider, SharedModels, service_root},
+    model::{Provider, SharedModels},
     theme::ThemeChoice,
 };
 
@@ -27,21 +30,21 @@ const PROVIDER: &str = "provider";
 const THEME: &str = "theme";
 const LANGUAGE: &str = "language";
 const HOTKEY: &str = "hotkey";
-/// 编程不走自有服务时存为 `off`。
-const SERVICE_FOR_AGENTS: &str = "nova.agents";
+/// Claude Code 和 Codex 不用 Nova 账号时存为 `off`。
+const AGENTS: &str = "nova.agents";
 /// 只支持一个接口时用的设置名，只读不写。
 const OLD_BASE_URL: &str = "base_url";
 const OLD_MODEL: &str = "model";
 
 pub enum SettingsEvent {
-    /// 启动时读完了已存的设置，`true` 表示可以直接使用。
-    Loaded(bool),
+    /// 启动时读完了已存的设置。
+    Loaded,
     Saved,
     LanguageChanged,
     /// 查到了某个提供商可用的模型。
     ModelsListed,
-    /// 编程改用或不再用自有服务。
-    AgentServiceChanged,
+    /// Claude Code 和 Codex 改用或不再用 Nova 账号。
+    AgentLoginChanged,
 }
 
 /// 表单里的接口和密钥可以使用哪些模型。
@@ -50,7 +53,7 @@ enum Listing {
     Idle,
     Loading,
     Ready(Vec<String>),
-    Failed(String),
+    Failed(RequestError),
 }
 
 /// 密钥输入停顿这么久后开始查询。
@@ -70,14 +73,14 @@ pub struct SettingsView {
     /// 表单正在编辑的提供商，不一定是正在使用的。
     provider: Provider,
     saved: BTreeMap<Provider, Saved>,
+    /// 用户选择了直连、不走系统代理的提供商。
+    direct: BTreeSet<Provider>,
     base_url: Entity<InputState>,
     model: Entity<InputState>,
     api_key: Entity<InputState>,
     /// 可用模型的下拉框。选中后写入 `model`，保存时只看 `model`。
     model_select: Entity<ModelSelect>,
     listing: Listing,
-    /// 自有服务上，表单里的密钥还剩多少额度。
-    quota: Option<Quota>,
     /// 有列表时也手动填写模型名称。
     manual: bool,
     /// 正在进行的查询，换成新的会取消旧的。
@@ -93,6 +96,22 @@ pub struct SettingsView {
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
+pub fn direct_key(provider: Provider) -> String {
+    format!("{}.direct", provider.key())
+}
+
+pub fn model_key(provider: Provider) -> String {
+    format!("{}.model", provider.key())
+}
+
+/// 直连之前要让用户知道的事。
+pub fn direct_warning() -> &'static str {
+    tr(
+        "直连不经过 VPN 或代理，模型服务会看到你的真实网络地址。",
+        "A direct connection skips your VPN or proxy, so the service sees your real network address.",
+    )
+}
+
 fn key_placeholder() -> &'static str {
     tr("已保存过的可以留空", "Leave blank to keep the saved key")
 }
@@ -104,7 +123,7 @@ fn key_unreadable(error: impl std::fmt::Display) -> String {
     )
 }
 
-async fn read(store: &Store, key: &str) -> Option<String> {
+pub async fn read(store: &Store, key: &str) -> Option<String> {
     store.setting(key).await.ok().and_then(Result::ok).flatten()
 }
 
@@ -121,6 +140,7 @@ impl SettingsView {
             models,
             provider,
             saved: BTreeMap::new(),
+            direct: BTreeSet::new(),
             base_url: cx
                 .new(|cx| InputState::new(window, cx).default_value(provider.default_url())),
             model: cx.new(|cx| InputState::new(window, cx).default_value(provider.default_model())),
@@ -133,7 +153,6 @@ impl SettingsView {
                 SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
             }),
             listing: Listing::Idle,
-            quota: None,
             manual: false,
             lookup: None,
             theme: ThemeChoice::default(),
@@ -146,6 +165,9 @@ impl SettingsView {
         };
         this.watch_form(window, cx);
         this.load(window, cx);
+        if let Some(account) = account::get(cx) {
+            cx.observe(&account, |_, _, cx| cx.notify()).detach();
+        }
         cx.observe_window_appearance(window, |this, window, cx| this.theme.apply(window, cx))
             .detach();
         this
@@ -198,10 +220,7 @@ impl SettingsView {
 
     fn form_url(&self, cx: &App) -> String {
         let url = self.base_url.read(cx).value();
-        match self.provider {
-            Provider::Nova => service_root(&url).to_string(),
-            _ => url.trim().trim_end_matches('/').to_string(),
-        }
+        url.trim().trim_end_matches('/').to_string()
     }
 
     /// 用表单里的接口和密钥查询可用的模型。没有新填密钥时用已存的。
@@ -228,11 +247,12 @@ impl SettingsView {
             };
             let _ = this.update(cx, |this, cx| {
                 this.listing = Listing::Loading;
-                this.quota = None;
                 cx.notify();
             });
-            let result = list_models(provider.protocol(), &provider.api_url(&url), &key).await;
-            let listed = result.is_ok();
+            let Ok(direct) = this.read_with(cx, |this, _| this.direct.contains(&provider)) else {
+                return;
+            };
+            let result = list_models(provider.protocol(), &url, &key, direct).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(models) => {
@@ -245,13 +265,6 @@ impl SettingsView {
                 }
                 cx.notify();
             });
-            if listed && provider == Provider::Nova {
-                let quota = remaining_quota(&url, &key).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.quota = quota;
-                    cx.notify();
-                });
-            }
         }));
     }
 
@@ -303,21 +316,19 @@ impl SettingsView {
                 this.hotkey_taken = !this.hotkeys.set(hotkey);
             });
 
-            let mut saved = BTreeMap::new();
+            let (mut saved, mut direct) = (BTreeMap::new(), BTreeSet::new());
             for provider in Provider::ALL {
+                if read(&store, &direct_key(provider)).await.as_deref() == Some("true") {
+                    direct.insert(provider);
+                }
                 if let (Some(url), Some(model)) = (
                     read(&store, &format!("{}.url", provider.key())).await,
-                    read(&store, &format!("{}.model", provider.key())).await,
+                    read(&store, &model_key(provider)).await,
                 ) {
-                    let url = match provider.has_fixed_url() {
-                        true => provider.default_url().into(),
-                        false => url,
-                    };
                     saved.insert(provider, Saved { url, model });
                 }
             }
-            let service_for_agents =
-                read(&store, SERVICE_FOR_AGENTS).await.as_deref() != Some("off");
+            let own_agent_login = read(&store, AGENTS).await.as_deref() == Some("off");
             let mut active = read(&store, PROVIDER)
                 .await
                 .and_then(|key| Provider::from_key(&key));
@@ -349,21 +360,15 @@ impl SettingsView {
                 {
                     let mut models = this.models.borrow_mut();
                     models.active = active;
-                    models.service_for_agents = service_for_agents;
+                    models.own_agent_login = own_agent_login;
                     for (provider, key) in keys {
                         let Saved { url, model } = &saved[&provider];
                         match key {
                             Ok(Some(key)) => {
-                                if let Ok(config) = ProviderConfig::new(
-                                    provider.protocol(),
-                                    &provider.api_url(url),
-                                    model,
-                                    &key,
-                                ) {
-                                    if provider == Provider::Nova {
-                                        let url = url.clone();
-                                        models.service = Some(Gateway { url, key });
-                                    }
+                                if let Ok(config) =
+                                    ProviderConfig::new(provider.protocol(), url, model, &key)
+                                {
+                                    let config = config.with_direct(direct.contains(&provider));
                                     models.ready.insert(provider, config);
                                 }
                             }
@@ -373,10 +378,10 @@ impl SettingsView {
                     }
                 }
                 this.saved = saved;
+                this.direct = direct;
                 this.show_provider(active, window, cx);
                 this.list_others(active, cx);
-                let ready = this.models.borrow().ready.contains_key(&active);
-                cx.emit(SettingsEvent::Loaded(ready));
+                cx.emit(SettingsEvent::Loaded);
             });
         })
         .detach();
@@ -386,13 +391,16 @@ impl SettingsView {
     fn list_others(&self, active: Provider, cx: &mut Context<Self>) {
         let ready: Vec<_> = self.models.borrow().ready.keys().copied().collect();
         for provider in ready.into_iter().filter(|p| *p != active) {
-            let url = self.saved[&provider].url.clone();
+            // Nova 账号的模型由账号自己查询。
+            let Some(url) = self.saved.get(&provider).map(|saved| saved.url.clone()) else {
+                continue;
+            };
+            let direct = self.direct.contains(&provider);
             cx.spawn(async move |this, cx| {
                 let key_url = url.clone();
                 let key = cx.background_spawn(async move { load_api_key(&key_url).ok().flatten() });
                 let Some(key) = key.await else { return };
-                let api_url = provider.api_url(&url);
-                let Ok(models) = list_models(provider.protocol(), &api_url, &key).await else {
+                let Ok(models) = list_models(provider.protocol(), &url, &key, direct).await else {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
@@ -407,6 +415,11 @@ impl SettingsView {
 
     /// 在表单里显示一个提供商，不影响正在使用的模型。
     fn show_provider(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
+        // Nova 账号不用填地址和密钥。
+        let provider = match provider {
+            Provider::Nova => self.provider,
+            provider => provider,
+        };
         self.provider = provider;
         let (url, model) = match self.saved.get(&provider) {
             Some(saved) => (saved.url.clone(), saved.model.clone()),
@@ -423,13 +436,11 @@ impl SettingsView {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
         self.manual = false;
-        self.quota = None;
         self.lookup = None;
         let known = self.models.borrow().available.get(&provider).cloned();
         match known {
-            // 自有服务每次都重新查询，额度才是新的。
-            Some(models) if provider != Provider::Nova => self.show_models(models, window, cx),
-            _ => {
+            Some(models) => self.show_models(models, window, cx),
+            None => {
                 self.listing = Listing::Idle;
                 self.look_up(Duration::ZERO, window, cx);
             }
@@ -464,18 +475,39 @@ impl SettingsView {
         drop(self.store.set_setting(LANGUAGE, language.key().into()));
     }
 
-    fn set_service_for_agents(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.models.borrow_mut().service_for_agents = on;
-        let value = if on { "on" } else { "off" };
-        drop(self.store.set_setting(SERVICE_FOR_AGENTS, value.into()));
-        cx.emit(SettingsEvent::AgentServiceChanged);
-        cx.notify();
-    }
-
     fn set_hotkey(&mut self, hotkey: HotkeyChoice, cx: &mut Context<Self>) {
         self.hotkey = hotkey;
         self.hotkey_taken = !self.hotkeys.set(hotkey);
         drop(self.store.set_setting(HOTKEY, hotkey.key().into()));
+        cx.notify();
+    }
+
+    /// 某个提供商改为直连，或改回跟随系统代理。立即生效。
+    pub fn set_direct(
+        &mut self,
+        provider: Provider,
+        direct: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Provider::Nova, Some(account)) = (provider, account::get(cx)) {
+            return account.update(cx, |account, cx| account.set_direct(direct, cx));
+        }
+        if direct {
+            self.direct.insert(provider);
+        } else {
+            self.direct.remove(&provider);
+        }
+        if let Some(config) = self.models.borrow_mut().ready.get_mut(&provider) {
+            *config = config.clone().with_direct(direct);
+        }
+        drop(
+            self.store
+                .set_setting(&direct_key(provider), direct.to_string()),
+        );
+        if provider == self.provider {
+            self.look_up(Duration::ZERO, window, cx);
+        }
         cx.notify();
     }
 
@@ -500,8 +532,7 @@ impl SettingsView {
         if let Some(saved) = self.saved.get_mut(&provider) {
             saved.model = model.into();
         }
-        let key = format!("{}.model", provider.key());
-        drop(self.store.set_setting(&key, model.into()));
+        drop(self.store.set_setting(&model_key(provider), model.into()));
         self.activate(provider, window, cx);
     }
 
@@ -512,6 +543,7 @@ impl SettingsView {
         let typed = self.api_key.read(cx).value().trim().to_string();
         (self.saving, self.error) = (true, None);
         cx.notify();
+        let direct = self.direct.contains(&provider);
         cx.spawn_in(window, async move |this, cx| {
             let (key_url, key_model) = (url.clone(), model.clone());
             let result = cx
@@ -522,33 +554,22 @@ impl SettingsView {
                         Some(typed.clone())
                     };
                     let key = key.ok_or_else(|| ConfigError::EmptyKey.to_string())?;
-                    let config = ProviderConfig::new(
-                        provider.protocol(),
-                        &provider.api_url(&key_url),
-                        &key_model,
-                        &key,
-                    )
-                    .map_err(|e| e.to_string())?;
+                    let config =
+                        ProviderConfig::new(provider.protocol(), &key_url, &key_model, &key)
+                            .map_err(|e| e.to_string())?;
                     if !typed.is_empty() {
                         save_api_key(&key_url, &typed).map_err(|e| {
                             format!("{}: {e}", tr("密钥没有存上", "The key was not saved"))
                         })?;
                     }
-                    Ok::<_, String>((config, key))
+                    Ok::<_, String>(config.with_direct(direct))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.saving = false;
                 match result {
-                    Ok((config, key)) => {
-                        {
-                            let mut models = this.models.borrow_mut();
-                            models.ready.insert(provider, config);
-                            if provider == Provider::Nova {
-                                let url = url.clone();
-                                models.service = Some(Gateway { url, key });
-                            }
-                        }
+                    Ok(config) => {
+                        this.models.borrow_mut().ready.insert(provider, config);
                         for (name, value) in [("url", &url), ("model", &model)] {
                             let key = format!("{}.{name}", provider.key());
                             drop(this.store.set_setting(&key, value.clone()));
@@ -577,47 +598,97 @@ impl SettingsView {
 }
 
 impl SettingsView {
-    /// 自有服务特有的内容：剩余额度，以及编程是否也用它。
-    fn service_fields(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let quota = self.quota.as_ref().map(|quota| match quota {
-            Quota::Unlimited => tr(
-                "这个密钥不限额度，以账户余额为准。",
-                "This key has no limit of its own; your account balance applies.",
-            )
-            .to_string(),
-            Quota::Left { amount, unit } => {
-                let amount = if unit.is_empty() {
-                    format!("{amount:.0} tokens")
-                } else {
-                    format!("{unit}{amount:.2}")
-                };
-                format!("{}: {amount}", tr("剩余额度", "Remaining credit"))
-            }
-        });
+    /// 登录后才有：Claude Code 和 Codex 用不用这个账号，以及怎么联网。
+    fn account_section(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let account = account::get(cx)?;
+        let email = account.read(cx).email()?.to_string();
+        let own_login = self.models.borrow().own_agent_login;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(div().text_xl().child(tr("Nova 账号", "Nova account")))
+                .child(email)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            Checkbox::new("nova-for-agents")
+                                .label(tr(
+                                    "Claude Code 和 Codex 也用这个账号",
+                                    "Use this account for Claude Code and Codex too",
+                                ))
+                                .checked(!own_login)
+                                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    this.set_own_agent_login(!*on, cx)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(tr(
+                                    "关掉后，它们改用各自登录的 Claude 或 ChatGPT 账号。两种方式都不会改动它们原有的设置。",
+                                    "When off, they use the Claude or ChatGPT accounts they are signed in to. Their own settings stay as they are either way.",
+                                )),
+                        ),
+                )
+                .child(self.network_field(Provider::Nova, cx)),
+        )
+    }
+
+    fn set_own_agent_login(&mut self, own_login: bool, cx: &mut Context<Self>) {
+        self.models.borrow_mut().own_agent_login = own_login;
+        let value = if own_login { "off" } else { "on" };
+        drop(self.store.set_setting(AGENTS, value.into()));
+        cx.emit(SettingsEvent::AgentLoginChanged);
+        cx.notify();
+    }
+
+    /// 走系统代理还是直连。代理用不了时给出一键切换。
+    fn network_field(&self, provider: Provider, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = match (provider, account::get(cx)) {
+            (Provider::Nova, Some(account)) => account.read(cx).is_direct(),
+            _ => self.direct.contains(&provider),
+        };
+        let options = [
+            (false, tr("跟随系统代理", "Use the system proxy")),
+            (true, tr("直连", "Connect directly")),
+        ];
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .children(quota)
+            .gap_1()
+            .child(tr("网络", "Network"))
             .child(
-                Checkbox::new("service-for-agents")
-                    .label(tr(
-                        "Claude Code 和 Codex 也用这个密钥",
-                        "Use this key for Claude Code and Codex too",
-                    ))
-                    .checked(self.models.borrow().service_for_agents)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| {
-                        this.set_service_for_agents(*on, cx)
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(options.map(|(direct, label)| {
+                        Button::new(SharedString::from(format!("{}-direct-{direct}", provider.key())))
+                            .label(label)
+                            .selected(direct == current)
+                            .disabled(self.saving)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_direct(provider, direct, window, cx)
+                            }))
                     })),
             )
             .child(
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(tr(
-                        "开启后不用另外登录 Claude 或 ChatGPT 账号，也不会改动它们原有的设置。",
-                        "When on, you do not need to sign in to Claude or ChatGPT, and their own settings stay as they are.",
-                    )),
+                    .child(if current {
+                        direct_warning()
+                    } else {
+                        tr(
+                            "开着 VPN 或代理软件时通过它连接，没开就直接连接。",
+                            "Goes through your VPN or proxy when one is on, and connects directly otherwise.",
+                        )
+                    }),
             )
     }
 
@@ -640,8 +711,21 @@ impl SettingsView {
                 "Looking up the models this key can use…",
             )
             .into(),
+            Listing::Failed(error) if error.proxy => {
+                warn = true;
+                format!(
+                    "{}。{}",
+                    error.reason,
+                    tr(
+                        "可以打开它再试，或者在上面改为直连",
+                        "Turn it on and retry, or switch to a direct connection above"
+                    )
+                )
+                .into()
+            }
             Listing::Failed(error) => {
                 warn = true;
+                let error = &error.reason;
                 format!(
                     "{}: {error}",
                     tr(
@@ -753,9 +837,13 @@ impl Render for SettingsView {
             .flex_col()
             .gap_4()
             .max_w(px(560.))
-            .child(heading(tr("模型", "Model")))
+            .children(self.account_section(cx))
+            .child(heading(match account::get(cx) {
+                Some(_) => tr("用自己的 API 密钥", "Use your own API key"),
+                None => tr("模型", "Model"),
+            }))
             .child(
-                choices().children(Provider::ALL.into_iter().map(|provider| {
+                choices().children(Provider::OWN_KEY.into_iter().map(|provider| {
                     Button::new(provider.key())
                         .icon(provider.icon())
                         .label(provider.label())
@@ -767,13 +855,10 @@ impl Render for SettingsView {
                         }))
                 })),
             )
-            .children((!self.provider.has_fixed_url()).then(|| {
-                let label = match self.provider {
-                    Provider::Nova => tr("服务地址", "Service address"),
-                    _ => tr("接口地址", "API address"),
-                };
-                field(label, Input::new(&self.base_url))
-            }))
+            .child(field(
+                tr("接口地址", "API address"),
+                Input::new(&self.base_url),
+            ))
             .child(field(tr("API 密钥", "API key"), Input::new(&self.api_key)))
             .child(
                 div()
@@ -791,8 +876,8 @@ impl Render for SettingsView {
                         )
                     }),
             )
+            .child(self.network_field(self.provider, cx))
             .child(self.model_field(cx))
-            .children((self.provider == Provider::Nova).then(|| self.service_fields(cx)))
             .children(
                 self.error
                     .clone()

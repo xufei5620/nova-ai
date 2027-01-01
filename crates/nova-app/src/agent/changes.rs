@@ -81,7 +81,15 @@ impl ChangesView {
         self.diff.read(cx).files().len()
     }
 
-    /// 没有 Git 时，退而显示智能体报告过的修改。
+    /// 增加和删除的行数。
+    pub fn line_count(&self, cx: &App) -> (usize, usize) {
+        let files = self.diff.read(cx).files();
+        files.iter().fold((0, 0), |(added, removed), file| {
+            (added + file.additions(), removed + file.deletions())
+        })
+    }
+
+    /// 没能记录文件夹时，退而显示它自己报告过的修改。
     pub fn show_reported(
         &mut self,
         reason: &SnapshotError,
@@ -105,8 +113,8 @@ impl ChangesView {
             format!(
                 "{reason}{}",
                 tr(
-                    "。下面只有智能体报告的文件修改，不含命令造成的改动，也不能撤销。",
-                    ". Only edits reported by the agent are listed. Changes made by commands are missing, and edits cannot be undone here."
+                    "。下面只有它自己报告的文件修改，不含命令造成的改动，也不能撤销。",
+                    ". Only the edits it reported are listed. Changes made by commands are missing, and edits cannot be undone here."
                 )
             )
             .into(),
@@ -127,7 +135,7 @@ impl ChangesView {
                     let current = snapshot.take()?;
                     let patch = snapshot.diff(&baseline, &current)?;
                     let files = DiffFile::parse(&patch)
-                        .map_err(|error| SnapshotError::Failed(error.to_string()))?;
+                        .map_err(|error| SnapshotError(error.to_string()))?;
                     Ok::<_, SnapshotError>((current, files))
                 })
                 .await;
@@ -395,9 +403,7 @@ impl ChangesView {
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let files = self.diff.read(cx).files();
-        let (added, removed) = files.iter().fold((0, 0), |(added, removed), file| {
-            (added + file.additions(), removed + file.deletions())
-        });
+        let (added, removed) = self.line_count(cx);
         let paths: Vec<_> = files.iter().map(|file| file.path().to_string()).collect();
         let locked = self.busy || self.partial || paths.is_empty();
         let split = self.mode == DiffMode::Split;

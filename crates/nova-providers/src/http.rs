@@ -4,15 +4,16 @@ use nova_core::{
     AttachmentContent, Backend, EventSender, EventStream, ImageKind, Message, Role, SessionEvent,
     event_channel, tr,
 };
-use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
+use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
 use tokio::runtime::Runtime;
 
-use crate::{anthropic, openai, sse::SseDecoder};
+use crate::{
+    anthropic, openai,
+    route::{RequestError, Route},
+    sse::SseDecoder,
+};
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// 两段数据之间的最长等待。思考型模型首字较慢，所以留得宽。
-const READ_TIMEOUT: Duration = Duration::from_secs(180);
 const CANCEL_POLL: Duration = Duration::from_millis(100);
 
 /// 请求和回复的格式。
@@ -72,6 +73,8 @@ pub struct ProviderConfig {
     endpoint: Url,
     model: String,
     api_key: String,
+    /// 不走系统代理。
+    direct: bool,
 }
 
 /// 密钥不进入调试输出。
@@ -108,7 +111,13 @@ impl ProviderConfig {
             endpoint,
             model: model.into(),
             api_key: api_key.into(),
+            direct: false,
         })
+    }
+
+    /// 改为直连，或改回跟随系统代理。
+    pub fn with_direct(self, direct: bool) -> Self {
+        Self { direct, ..self }
     }
 
     pub fn model(&self) -> &str {
@@ -145,7 +154,8 @@ impl Backend for HttpBackend {
                 result = run(&config, &history, &tx) => {
                     let event = match result {
                         Ok(()) => SessionEvent::Completed,
-                        Err(reason) => SessionEvent::Failed(reason),
+                        Err(error) if error.proxy => SessionEvent::ProxyFailed(error.reason),
+                        Err(error) => SessionEvent::Failed(error.reason),
                     };
                     let _ = tx.unbounded_send(event);
                 }
@@ -167,21 +177,6 @@ pub fn runtime() -> &'static Runtime {
             .build()
             .expect("无法启动网络线程")
     })
-}
-
-/// 共用一个客户端以复用连接。
-pub fn client() -> Result<&'static Client, String> {
-    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            Client::builder()
-                .connect_timeout(CONNECT_TIMEOUT)
-                .read_timeout(READ_TIMEOUT)
-                .build()
-                .map_err(|e| format!("{}: {e}", tr("无法初始化网络", "Cannot set up networking")))
-        })
-        .as_ref()
-        .map_err(Clone::clone)
 }
 
 async fn cancelled(tx: &EventSender) {
@@ -249,8 +244,13 @@ struct ErrorBody {
     error: ApiError,
 }
 
-async fn run(config: &ProviderConfig, history: &[Message], tx: &EventSender) -> Result<(), String> {
-    let request = client()?.post(config.endpoint.clone());
+async fn run(
+    config: &ProviderConfig,
+    history: &[Message],
+    tx: &EventSender,
+) -> Result<(), RequestError> {
+    let route = Route::to(&config.endpoint, config.direct)?;
+    let request = route.client.post(config.endpoint.clone());
     let (request, parse): (RequestBuilder, Parse) = match config.protocol {
         Protocol::OpenAi => (
             request
@@ -266,13 +266,21 @@ async fn run(config: &ProviderConfig, history: &[Message], tx: &EventSender) -> 
             anthropic::parse,
         ),
     };
-    let mut response = request.send().await.map_err(describe_network)?;
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => return Err(route.explain(error).await),
+    };
     if !response.status().is_success() {
-        return Err(describe_status(response).await);
+        return Err(describe_status(response).await.into());
     }
     let mut decoder = SseDecoder::default();
     let mut finished = false;
-    while let Some(bytes) = response.chunk().await.map_err(describe_network)? {
+    loop {
+        let bytes = match response.chunk().await {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(error) => return Err(route.explain(error).await),
+        };
         for data in decoder.push(&bytes) {
             let progress = parse(&data)?;
             for event in progress.events {
@@ -296,24 +304,6 @@ async fn run(config: &ProviderConfig, history: &[Message], tx: &EventSender) -> 
             "Connection lost; the reply is incomplete",
         )
         .into())
-    }
-}
-
-pub fn describe_network(error: reqwest::Error) -> String {
-    if error.is_timeout() {
-        tr(
-            "连接超时，请检查网络或代理",
-            "Timed out. Check your network or proxy",
-        )
-        .into()
-    } else if error.is_connect() {
-        tr(
-            "连不上接口，请检查网络、代理和接口地址",
-            "Cannot reach the service. Check your network, proxy and API address",
-        )
-        .into()
-    } else {
-        tr("网络连接中断", "The network connection was lost").into()
     }
 }
 
@@ -409,22 +399,7 @@ pub mod tests {
         (url, rx)
     }
 
-    /// 依次用给定的内容应答每个请求，返回根地址和收到的请求。
-    pub fn serve(bodies: Vec<&'static str>) -> (String, mpsc::Receiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let root = format!("http://{}", listener.local_addr().unwrap());
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            for body in bodies {
-                let (mut stream, _) = listener.accept().unwrap();
-                let _ = tx.send(read_request(&mut stream));
-                write!(stream, "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}").unwrap();
-            }
-        });
-        (root, rx)
-    }
-
-    fn serve_chat(
+    fn serve(
         protocol: Protocol,
         status: &str,
         body: &str,
@@ -442,7 +417,7 @@ pub mod tests {
 
     #[test]
     fn streams_reasoning_and_text() {
-        let (config, requests) = serve_chat(
+        let (config, requests) = serve(
             Protocol::OpenAi,
             "200 OK",
             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\",\"content\":null},\"finish_reason\":null}]}\n\n\
@@ -480,7 +455,7 @@ pub mod tests {
 
     #[test]
     fn streams_from_anthropic() {
-        let (config, requests) = serve_chat(
+        let (config, requests) = serve(
             Protocol::Anthropic,
             "200 OK",
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n\
@@ -506,7 +481,7 @@ pub mod tests {
 
     #[test]
     fn truncated_stream_is_a_failure() {
-        let (config, _rx) = serve_chat(
+        let (config, _rx) = serve(
             Protocol::OpenAi,
             "200 OK",
             "data: {\"choices\":[{\"delta\":{\"content\":\"半\"}}]}\n\n",
@@ -518,7 +493,7 @@ pub mod tests {
 
     #[test]
     fn explains_http_errors() {
-        let (config, _rx) = serve_chat(
+        let (config, _rx) = serve(
             Protocol::OpenAi,
             "401 Unauthorized",
             "{\"error\":{\"message\":\"bad sk-123\"}}",
@@ -527,7 +502,7 @@ pub mod tests {
             collect(config, &[Message::user("一")]),
             [SessionEvent::Failed("API 密钥无效".into())]
         );
-        let (config, _rx) = serve_chat(
+        let (config, _rx) = serve(
             Protocol::OpenAi,
             "400 Bad Request",
             "{\"error\":{\"message\":\"no model\"}}",

@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/nova-agents", "crates/nova-core", "crates/nova-providers", "crates/nova-store", "crates/nova-update", "crates/nova-app"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 

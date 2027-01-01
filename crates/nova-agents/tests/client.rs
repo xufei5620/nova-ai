@@ -8,8 +8,8 @@ use std::{
 use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::StreamExt as _;
 use nova_agents::{
-    AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, Gateway, ToolStatus, TurnEnd,
-    connect,
+    AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, FieldAnswer, Gateway,
+    SessionStart, ToolStatus, TurnEnd, connect,
 };
 use serde_json::{Value, json};
 
@@ -34,8 +34,13 @@ fn fake_agent() {
     };
     let mode = |current: &str| {
         json!([{"id": "mode", "name": "Mode", "category": "mode", "type": "select",
-            "currentValue": current, "options": [{"value": "default", "name": "Manual"}]}])
+            "currentValue": if current == "auto" { "auto" } else { "default" },
+            "options": [{"value": "default", "name": "Manual"}]},
+            {"id": "model", "name": "Model", "category": "model", "type": "select",
+            "currentValue": if current == "big" { "big" } else { "small" },
+            "options": [{"value": "small", "name": "S"}, {"value": "big", "name": "B"}]}])
     };
+    let mut steering = Value::Null;
     let mut prompt = Value::Null;
     let mut routed = false;
     for line in std::io::stdin().lock().lines() {
@@ -53,6 +58,7 @@ fn fake_agent() {
                     "providers": if scenario == "old" { Value::Null } else { json!({}) },
                 },
                 "authMethods": [{"id": "browser", "name": "浏览器"}],
+                "_meta": {"steering": {"supported": true}},
             })),
             Some("providers/set") => {
                 assert_eq!(message["params"]["baseUrl"], "https://service.invalid");
@@ -75,8 +81,34 @@ fn fake_agent() {
             }
             Some("session/set_config_option") if scenario == "locked" => fail(-32602, "不允许"),
             Some("session/set_config_option") => {
-                assert_eq!(message["params"]["value"], "default");
-                reply(json!({"configOptions": mode("default")}));
+                let value = message["params"]["value"].as_str().unwrap();
+                assert!(["default", "big"].contains(&value));
+                reply(json!({"configOptions": mode(value)}));
+            }
+            Some("session/prompt") if scenario == "steer" && prompt.is_null() => {
+                prompt = id.clone();
+                send(
+                    json!({"jsonrpc": "2.0", "id": "ask", "method": "elicitation/create",
+                    "params": {"mode": "form", "message": "？", "requestedSchema": {
+                        "properties": {"a": {"type": "string"}}}}}),
+                );
+            }
+            _ if id == "ask" => assert_eq!(message["result"]["content"]["a"], "答"),
+            Some("_session/steering") if steering.is_null() => {
+                steering = id.clone();
+                reply(json!({"outcome": "injected"}));
+                send(
+                    json!({"jsonrpc": "2.0", "id": "late", "method": "elicitation/create",
+                    "params": {"mode": "form", "requestedSchema": {
+                        "properties": {"a": {"type": "string"}}}}}),
+                );
+                send(json!({"jsonrpc": "2.0", "method": "$/cancel_request",
+                    "params": {"requestId": "late"}}));
+            }
+            // 第二次补充时刚好做完。
+            Some("_session/steering") => {
+                send(json!({"jsonrpc": "2.0", "id": prompt, "result": {"stopReason": "end_turn"}}));
+                reply(json!({"outcome": "promptRequired"}));
             }
             Some("session/prompt") if scenario == "stubborn" => {}
             Some("session/prompt") if scenario == "routed" => {
@@ -136,13 +168,14 @@ fn start_with(
             .to_vec(),
         env: vec![(SCENARIO.into(), scenario.into())],
     };
-    connect(
-        AgentKind::Claude,
-        command,
-        std::env::temp_dir(),
-        resume.map(Into::into),
+    let start = SessionStart {
+        resume: resume.map(Into::into),
+        options: [("model", "big"), ("mode", "acceptEdits"), ("model", "没有")]
+            .map(|(category, value)| (category.into(), value.into()))
+            .to_vec(),
         gateway,
-    )
+    };
+    connect(AgentKind::Claude, command, std::env::temp_dir(), start)
 }
 
 fn next(events: &mut UnboundedReceiver<AgentEvent>) -> AgentEvent {
@@ -152,7 +185,7 @@ fn next(events: &mut UnboundedReceiver<AgentEvent>) -> AgentEvent {
 #[test]
 fn asks_before_acting_and_reports_the_turn() {
     let (agent, mut events) = start("ok", None);
-    agent.prompt("你好".into());
+    agent.prompt("你好".to_string());
     let AgentEvent::Ready {
         id,
         options,
@@ -166,6 +199,7 @@ fn asks_before_acting_and_reports_the_turn() {
         options[0].current, "default",
         "默认的自动模式要改成逐项审批"
     );
+    assert_eq!(next(&mut events), AgentEvent::TurnStarted);
     assert_eq!(
         next(&mut events),
         AgentEvent::Text {
@@ -186,9 +220,43 @@ fn asks_before_acting_and_reports_the_turn() {
 }
 
 #[test]
+fn additions_reach_the_running_turn_or_start_the_next() {
+    let (agent, mut events) = start("steer", None);
+    agent.prompt("一".to_string());
+    assert!(
+        matches!(next(&mut events), AgentEvent::Ready { options, .. }
+        if options[1].current == "big")
+    );
+    assert_eq!(next(&mut events), AgentEvent::TurnStarted);
+    let AgentEvent::Question(question) = next(&mut events) else {
+        panic!("应提问");
+    };
+    let answer = FieldAnswer {
+        text: "答".into(),
+        ..Default::default()
+    };
+    agent.reply(question.key, Some(vec![answer]));
+    agent.prompt("二".to_string());
+    let AgentEvent::Question(late) = next(&mut events) else {
+        panic!("应再次提问");
+    };
+    assert_eq!(next(&mut events), AgentEvent::Withdrawn(late.key));
+    agent.prompt("三".to_string());
+    assert_eq!(next(&mut events), AgentEvent::TurnEnded(TurnEnd::Done));
+    assert_eq!(next(&mut events), AgentEvent::TurnStarted);
+    assert_eq!(
+        next(&mut events),
+        AgentEvent::Text {
+            message: None,
+            text: "三".into()
+        }
+    );
+}
+
+#[test]
 fn cancel_rejects_waiting_approvals() {
     let (agent, mut events) = start("ok", None);
-    agent.prompt("一".into());
+    agent.prompt("一".to_string());
     while !matches!(next(&mut events), AgentEvent::Permission(_)) {}
     agent.cancel();
     assert!(
@@ -212,7 +280,7 @@ fn lost_sessions_start_over_and_say_so() {
 #[test]
 fn stops_when_approval_mode_is_refused() {
     let (agent, mut events) = start("locked", None);
-    agent.prompt("一".into());
+    agent.prompt("一".to_string());
     let AgentEvent::Closed(reason) = next(&mut events) else {
         panic!("不能继续");
     };
@@ -230,20 +298,21 @@ fn asks_to_log_in() {
     assert_eq!(next(&mut events), AgentEvent::LoggedIn);
 }
 
-/// 用设置里的密钥时先设好服务再开会话；密钥被拒绝时说明原因，不叫用户登录。
+/// 用 Nova 账号时先设好服务再开会话；被拒绝时说明原因，不叫用户登录。
 #[test]
 fn uses_the_gateway_instead_of_an_account() {
     let (agent, mut events) = start_routed("routed");
-    agent.prompt("一".into());
+    agent.prompt("一".to_string());
     assert!(matches!(next(&mut events), AgentEvent::Ready { .. }));
+    assert_eq!(next(&mut events), AgentEvent::TurnStarted);
     let AgentEvent::Error(reason) = next(&mut events) else {
-        panic!("应说明密钥无效");
+        panic!("应说明账号失效");
     };
-    assert!(reason.contains("密钥"), "{reason}");
+    assert!(reason.contains("Nova 账号"), "{reason}");
     assert_eq!(next(&mut events), AgentEvent::TurnEnded(TurnEnd::Failed));
 
     let (_agent, mut events) = start_routed("login");
-    assert!(matches!(next(&mut events), AgentEvent::Closed(r) if r.contains("密钥")));
+    assert!(matches!(next(&mut events), AgentEvent::Closed(r) if r.contains("Nova 账号")));
 }
 
 /// 适配器不支持换服务时停下，不能转而使用用户自己的账号。
@@ -265,8 +334,8 @@ fn explains_a_crash() {
 #[test]
 fn ends_an_agent_that_ignores_stop() {
     let (agent, mut events) = start("stubborn", None);
-    agent.prompt("一".into());
-    next(&mut events);
+    agent.prompt("一".to_string());
+    while next(&mut events) != AgentEvent::TurnStarted {}
     std::thread::sleep(Duration::from_millis(200));
     agent.cancel();
     assert!(matches!(next(&mut events), AgentEvent::Closed(_)));

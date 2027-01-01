@@ -1,30 +1,45 @@
+mod sidebar;
+
 use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
-        button::{Button, ButtonVariant, ButtonVariants as _},
-        dialog::{DialogAction, DialogFooter},
-        input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
+        ActiveTheme as _, WindowExt as _,
+        button::ButtonVariant,
+        input::{InputEvent, InputState},
     },
     prelude::*,
     *,
 };
 use nova_agents::AgentKind;
-use nova_core::{Backend, Message, tr};
+use nova_core::{Attachment, Backend, Message, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
 
+use self::sidebar::Sidebar;
 use crate::{
-    agent::{AgentEventKind, AgentHost, AgentView, Restored, Services, brand_icon},
+    account::{self, AccountEvent},
+    account_view::{AccountView, AccountViewEvent},
+    agent::{AgentEventKind, AgentHost, AgentView, Restored, Services},
     chat_view::{ChatEvent, ChatView},
-    model::SharedModels,
+    messages_view::MessagesView,
+    model::{Provider, SharedModels},
+    model_menu::ModelMenu,
     settings_view::{SettingsEvent, SettingsView},
     update::{self, UpdatesEvent},
 };
 
 fn search_label() -> &'static str {
     tr("搜索对话", "Search chats")
+}
+
+/// 右边显示什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// 当前会话。
+    Session,
+    Settings,
+    Account,
+    Messages,
 }
 
 pub struct Workspace {
@@ -44,7 +59,15 @@ pub struct Workspace {
     active: String,
     settings: Entity<SettingsView>,
     models: SharedModels,
-    show_settings: bool,
+    /// 这个版本没有账号功能时是空的。
+    account: Option<(Entity<AccountView>, Entity<MessagesView>)>,
+    page: Page,
+    /// 启动时读完设置和账号、选好第一页之后是 `true`。
+    opened: bool,
+    settings_loaded: bool,
+    sidebar: Sidebar,
+    /// 从项目里新建、还没发过消息的会话，和它们的项目。
+    planned: HashMap<String, String>,
     notice: Option<SharedString>,
 }
 
@@ -59,21 +82,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = cx.new(|cx| SettingsView::new(store.clone(), models.clone(), window, cx));
-        cx.subscribe_in(&settings, window, |this, _, event, window, cx| {
-            match event {
-                SettingsEvent::LanguageChanged => return this.language_changed(window, cx),
-                SettingsEvent::ModelsListed => return cx.notify(),
-                SettingsEvent::AgentServiceChanged => return this.refresh_agents(cx),
-                SettingsEvent::Loaded(_) | SettingsEvent::Saved => this.refresh_agents(cx),
-            }
-            // 智能体任务不需要 API 密钥，已经打开时不跳到设置页。
-            this.show_settings = matches!(event, SettingsEvent::Loaded(false))
-                && !this.agents.contains_key(&this.active);
-            if !this.show_settings {
-                this.focus_chat(window, cx);
-            }
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &settings,
+            window,
+            |this, _, event, window, cx| match event {
+                SettingsEvent::LanguageChanged => this.language_changed(window, cx),
+                SettingsEvent::ModelsListed => cx.notify(),
+                SettingsEvent::AgentLoginChanged => this.refresh_agents(cx),
+                SettingsEvent::Loaded => {
+                    this.settings_loaded = true;
+                    this.choose_first_page(window, cx);
+                }
+                SettingsEvent::Saved => this.show_session(window, cx),
+            },
+        )
         .detach();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(search_label()));
         cx.subscribe(&search, |this, _, event, cx| {
@@ -87,13 +109,14 @@ impl Workspace {
             cx.subscribe_in(&updates, window, |this, _, event, window, cx| match event {
                 UpdatesEvent::RestartRequested => this.restart_to_update(window, cx),
                 UpdatesEvent::Failed => {
-                    this.show_settings = true;
+                    this.page = Page::Settings;
                     cx.notify();
                 }
                 UpdatesEvent::Idle => this.update_while_idle(window, cx),
             })
             .detach();
         }
+        let account = Self::watch_account(window, cx);
         let mut this = Self {
             search,
             found: None,
@@ -107,7 +130,12 @@ impl Workspace {
             active: String::new(),
             settings,
             models,
-            show_settings: false,
+            account,
+            page: Page::Session,
+            opened: false,
+            settings_loaded: false,
+            sidebar: Sidebar::default(),
+            planned: HashMap::new(),
             notice: notice.map(Into::into),
         };
         this.new_chat(window, cx);
@@ -169,7 +197,7 @@ impl Workspace {
     fn update_while_idle(&self, window: &mut Window, cx: &mut Context<Self>) {
         let unfinished = self.is_busy(cx)
             || self.has_draft(cx)
-            || self.show_settings
+            || self.page != Page::Session
             || window.has_active_dialog(cx);
         if !unfinished {
             Self::restart(!window.is_window_active(), cx);
@@ -182,6 +210,87 @@ impl Workspace {
         }
     }
 
+    // ---- 账号 ----
+
+    fn watch_account(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<AccountView>, Entity<MessagesView>)> {
+        let account = account::get(cx)?;
+        cx.observe(&account, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&account, window, |this, _, event, window, cx| {
+            match event {
+                AccountEvent::Loaded => this.choose_first_page(window, cx),
+                AccountEvent::SignedIn => {
+                    this.notice = None;
+                    this.settings.update(cx, |settings, cx| {
+                        settings.activate(Provider::Nova, window, cx)
+                    });
+                }
+                AccountEvent::SignedOut(reason) => this.notice = reason.clone(),
+                AccountEvent::Models => {}
+            }
+            this.refresh_agents(cx);
+            cx.notify();
+        })
+        .detach();
+        let view = cx.new(|cx| AccountView::new(account.clone(), window, cx));
+        cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            AccountViewEvent::Done => this.show_session(window, cx),
+            AccountViewEvent::UseOwnKey => this.show(Page::Settings, cx),
+        })
+        .detach();
+        Some((view, cx.new(|cx| MessagesView::new(account, cx))))
+    }
+
+    /// 启动后该看哪一页：能直接用就是聊天，否则先登录或填密钥。
+    fn choose_first_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let account = account::get(cx);
+        let loading = account.as_ref().is_some_and(|a| a.read(cx).is_loading());
+        if self.opened || !self.settings_loaded || loading {
+            return;
+        }
+        self.opened = true;
+        let signed_in = account.is_some_and(|a| a.read(cx).email().is_some());
+        let ready = {
+            let models = self.models.borrow();
+            models.ready.contains_key(&models.active)
+        };
+        // Claude Code 和 Codex 可以用自己的账号，已经打开时不跳走。
+        if ready || signed_in || self.agents.contains_key(&self.active) {
+            self.show_session(window, cx);
+        } else if self.account.is_some() {
+            self.open_account(false, window, cx);
+        } else {
+            self.show(Page::Settings, cx);
+        }
+    }
+
+    fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        cx.notify();
+    }
+
+    fn show_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Page::Session, cx);
+        self.focus_chat(window, cx);
+    }
+
+    /// `link` 表示直接打开关联已有账号的表单。
+    fn open_account(&mut self, link: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((view, _)) = &self.account {
+            view.update(cx, |view, cx| view.open(link, window, cx));
+            self.show(Page::Account, cx);
+        }
+    }
+
+    fn open_messages(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, view)) = &self.account {
+            view.update(cx, |view, cx| view.open(cx));
+            self.show(Page::Messages, cx);
+        }
+    }
+
     fn refresh_agents(&self, cx: &mut Context<Self>) {
         for agent in self.agents.values() {
             agent.update(cx, |agent, cx| agent.settings_changed(cx));
@@ -189,6 +298,11 @@ impl Workspace {
     }
 
     fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // 消息是服务按语言给的，要重新取。
+        if let (Some((view, _)), Some(account)) = (&self.account, account::get(cx)) {
+            view.update(cx, |view, cx| view.language_changed(window, cx));
+            account.update(cx, |account, cx| account.poll(cx));
+        }
         self.search.update(cx, |input, cx| {
             input.set_placeholder(search_label(), window, cx)
         });
@@ -201,85 +315,45 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 当前模型，点开可以换成其他已配置的提供商和它们的模型。
-    fn model_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let models = self.models.borrow();
-        let active = models.active;
-        let current = models.ready.get(&active);
-        let label = match current {
-            Some(config) => format!("{} · {}", active.label(), config.model()),
-            None => tr("还没有配置模型", "No model set up").to_string(),
-        };
-        let choices: Vec<_> = models
-            .ready
-            .iter()
-            .map(|(provider, config)| {
-                let mut names = models.available.get(provider).cloned().unwrap_or_default();
-                let chosen = config.model().to_string();
-                if !names.contains(&chosen) {
-                    names.insert(0, chosen.clone());
-                }
-                (*provider, chosen, Rc::new(names))
-            })
-            .collect();
-        let this = cx.weak_entity();
-        Button::new("model")
-            .ghost()
-            .when(current.is_some(), |button| button.icon(active.icon()))
-            .label(label)
-            .dropdown_caret(true)
-            .dropdown_menu(move |menu, window, cx| {
-                let mut menu = menu;
-                for (provider, chosen, names) in &choices {
-                    let (provider, names) = (*provider, names.clone());
-                    let checked = (provider == active).then(|| chosen.clone());
-                    let choose = this.clone();
-                    let list = move |menu: PopupMenu| {
-                        names.iter().fold(menu, |menu, name| {
-                            let (this, model) = (choose.clone(), name.clone());
-                            menu.item(
-                                PopupMenuItem::new(name.clone())
-                                    .checked(checked.as_ref() == Some(name))
-                                    .on_click(move |_, window, cx| {
-                                        let _ = this.update(cx, |this, cx| {
-                                            this.settings.update(cx, |settings, cx| {
-                                                settings.choose(provider, &model, window, cx)
-                                            });
-                                            cx.notify();
-                                        });
-                                    }),
-                            )
-                        })
-                    };
-                    menu = menu.submenu_with_icon(
-                        Some(provider.icon()),
-                        provider.label(),
-                        window,
-                        cx,
-                        move |menu, _, _| list(menu.scrollable(true).max_h(px(360.))),
-                    );
-                }
-                let this = this.clone();
-                menu.item(
-                    PopupMenuItem::new(tr("设置模型…", "Model settings…")).on_click(
-                        move |_, _, cx| {
-                            let _ = this.update(cx, |this, cx| {
-                                this.show_settings = true;
-                                cx.notify();
-                            });
-                        },
-                    ),
-                )
-            })
+    /// 聊天输入框里的模型选择。选中后所有会话都换过去。
+    fn model_menu(&self, cx: &mut Context<Self>) -> ModelMenu {
+        let (choose, settings) = (cx.weak_entity(), cx.weak_entity());
+        ModelMenu {
+            models: self.models.clone(),
+            choose: Rc::new(move |provider, model, window, cx| {
+                let _ = choose.update(cx, |this, cx| {
+                    this.settings.update(cx, |settings, cx| {
+                        settings.choose(provider, model, window, cx)
+                    });
+                    cx.notify();
+                });
+            }),
+            open_settings: Rc::new(move |_, cx| {
+                let _ = settings.update(cx, |this, cx| {
+                    this.page = Page::Settings;
+                    cx.notify();
+                });
+            }),
+        }
     }
 
     fn load_sessions(&self, cx: &mut Context<Self>) {
         let records = self.store.agent_records();
         let sessions = self.store.sessions();
+        let (places, projects) = (self.store.places(), self.store.projects());
+        let collapsed = self.store.setting(sidebar::COLLAPSED);
         cx.spawn(async move |this, cx| {
             let records = records.await;
+            let places = places.await.ok().and_then(Result::ok);
+            let projects = projects.await.ok().and_then(Result::ok);
+            let collapsed = collapsed.await.ok().and_then(Result::ok).flatten();
             let Ok(result) = sessions.await else { return };
             let _ = this.update(cx, |this, cx| {
+                for (id, place) in places.unwrap_or_default() {
+                    this.sidebar.places.entry(id).or_insert(place);
+                }
+                this.sidebar.projects = projects.unwrap_or_default();
+                this.sidebar.collapsed = collapsed.as_deref() == Some("true");
                 // 先认出智能体会话，否则点开时会被当成普通聊天。
                 let result = match records {
                     Ok(Ok(records)) => {
@@ -390,38 +464,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let title = session.title.clone();
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         let (this, id) = (this.clone(), session.id.clone());
-        let focus = input.clone();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let (this, id, value) = (this.clone(), id.clone(), input.clone());
-            dialog
-                .title(tr("重命名对话", "Rename chat"))
-                .child(
-                    Input::new(&input)
-                        .id("title")
-                        .aria_label(tr("对话名称", "Chat name")),
-                )
-                .footer(
-                    DialogFooter::new().child(
-                        DialogAction::new().child(
-                            Button::new("confirm-rename")
-                                .primary()
-                                .label(tr("保存", "Save")),
-                        ),
-                    ),
-                )
-                .on_ok(move |_, _, cx| {
-                    let title = value.read(cx).value().trim().to_string();
-                    if title.is_empty() {
-                        return false;
-                    }
-                    let _ = this.update(cx, |this, cx| this.rename(&id, title, cx));
-                    true
-                })
+        let title = tr("重命名对话", "Rename chat");
+        Self::ask_name(title, session.title.clone(), window, cx, move |name, cx| {
+            let _ = this.update(cx, |this, cx| this.rename(&id, name, cx));
         });
-        focus.update(cx, |input, cx| input.focus(window, cx));
     }
 
     fn open_delete_dialog(
@@ -460,6 +507,78 @@ impl Workspace {
         self.show_chat(uuid::Uuid::new_v4().to_string(), Vec::new(), window, cx);
     }
 
+    /// 项目是文件夹时，用上次在那里的 Claude Code 或 Codex；否则新建聊天。
+    fn new_in_project(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let records = self.sessions.iter();
+        let last = records
+            .filter_map(|session| self.agent_records.get(&session.id))
+            .find(|record| record.cwd == key)
+            .and_then(|record| AgentKind::from_key(&record.agent));
+        match last {
+            Some(kind) => {
+                // 文件夹在创建时确定，所以不用之前开着的空任务。
+                let empty = self.unused(self.agents.keys());
+                if let Some(id) = empty.filter(|id| !self.agents[id].read(cx).has_draft(cx)) {
+                    self.agents.remove(&id);
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                self.show_agent(id, None, Some(key.into()), window, cx);
+                self.agents[&self.active].update(cx, |agent, cx| agent.set_kind(kind, cx));
+            }
+            None => self.new_chat(window, cx),
+        }
+        self.planned.insert(self.active.clone(), key.into());
+    }
+
+    /// 改由 Claude Code 或 Codex 来做，带上已经输入的内容。
+    fn switch_to_agent(
+        &mut self,
+        kind: AgentKind,
+        text: String,
+        attachments: Vec<Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self
+            .planned
+            .remove(&self.active)
+            .or_else(|| self.project_of(&self.active));
+        // 项目是用过的文件夹时，直接在那里开始。
+        let folder = project
+            .as_ref()
+            .filter(|key| self.agent_records.values().any(|r| r.cwd == **key));
+        // 之前开着的空任务可能有没发的内容，不要盖掉。
+        let unused = self.unused(self.agents.keys());
+        if folder.is_some() || unused.is_some_and(|id| self.agents[&id].read(cx).has_draft(cx)) {
+            let id = uuid::Uuid::new_v4().to_string();
+            self.show_agent(id, None, folder.map(PathBuf::from), window, cx);
+        } else {
+            self.new_agent(window, cx);
+        }
+        self.agents[&self.active].update(cx, |agent, cx| {
+            agent.set_kind(kind, cx);
+            agent.set_draft(text, attachments, window, cx);
+        });
+        self.planned
+            .extend(project.map(|key| (self.active.clone(), key)));
+    }
+
+    /// 改回普通聊天。
+    fn switch_to_chat(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self.planned.remove(&self.active);
+        self.new_chat(window, cx);
+        self.chats[&self.active]
+            .update(cx, |chat, cx| chat.set_draft(text, attachments, window, cx));
+        self.planned
+            .extend(project.map(|key| (self.active.clone(), key)));
+    }
+
     /// 还没发过消息的会话。
     fn unused<'a>(&self, mut open: impl Iterator<Item = &'a String>) -> Option<String> {
         open.find(|id| self.sessions.iter().all(|s| s.id != **id))
@@ -471,17 +590,19 @@ impl Workspace {
             self.activate(id, window, cx);
             return;
         }
-        self.show_agent(uuid::Uuid::new_v4().to_string(), None, window, cx);
+        self.show_agent(uuid::Uuid::new_v4().to_string(), None, None, window, cx);
     }
 
     fn show_agent(
         &mut self,
         id: String,
         restored: Option<Restored>,
+        folder: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut recent: Vec<PathBuf> = Vec::new();
+        // 第一个是默认的工作文件夹。
+        let mut recent: Vec<PathBuf> = folder.into_iter().collect();
         let records = self.sessions.iter();
         for record in records.filter_map(|session| self.agent_records.get(&session.id)) {
             let path = PathBuf::from(&record.cwd);
@@ -496,17 +617,39 @@ impl Workspace {
         };
         let agent = cx.new(|cx| AgentView::new(id.clone(), services, recent, restored, window, cx));
         let key = id.clone();
-        cx.subscribe(&agent, move |this, _, event, cx| {
-            this.on_agent_event(&key, event, cx)
+        cx.subscribe_in(&agent, window, move |this, _, event, window, cx| {
+            this.on_agent_event(&key, event, window, cx)
         })
         .detach();
         self.agents.insert(id.clone(), agent);
         self.activate(id, window, cx);
     }
 
-    fn on_agent_event(&mut self, id: &str, event: &AgentEventKind, cx: &mut Context<Self>) {
+    fn on_agent_event(
+        &mut self,
+        id: &str,
+        event: &AgentEventKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
-            AgentEventKind::Sent(session) => self.move_to_top(session),
+            AgentEventKind::Sent(session) => self.move_to_top(session, cx),
+            AgentEventKind::SwitchToChat { text, attachments } => {
+                self.switch_to_chat(text.clone(), attachments.clone(), window, cx)
+            }
+            AgentEventKind::HandOff { kind, folder, text } => {
+                // 原来的会话不动，在同一个文件夹里开新的。
+                let empty = self.unused(self.agents.keys());
+                if let Some(id) = empty.filter(|id| !self.agents[id].read(cx).has_draft(cx)) {
+                    self.agents.remove(&id);
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                self.show_agent(id, None, folder.clone(), window, cx);
+                self.agents[&self.active].update(cx, |agent, cx| {
+                    agent.set_kind(*kind, cx);
+                    agent.set_draft(text.clone(), Vec::new(), window, cx);
+                });
+            }
             AgentEventKind::Record(record) => {
                 self.agent_records.insert(id.into(), record.clone());
             }
@@ -524,15 +667,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let (backend, store) = (self.backend.clone(), self.store.clone());
-        let chat = cx.new(|cx| ChatView::new(id.clone(), messages, backend, store, window, cx));
-        cx.subscribe(&chat, Self::on_chat_event).detach();
+        let models = self.model_menu(cx);
+        let chat = cx.new(|cx| {
+            ChatView::new(id.clone(), messages, backend, store, window, cx).with_models(models)
+        });
+        cx.subscribe_in(&chat, window, Self::on_chat_event).detach();
         self.chats.insert(id.clone(), chat);
         self.activate(id, window, cx);
     }
 
     fn activate(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.active = id;
-        self.show_settings = false;
+        self.page = Page::Session;
         self.focus_chat(window, cx);
         cx.notify();
     }
@@ -609,7 +755,7 @@ impl Workspace {
                             record,
                             entries,
                         };
-                        this.show_agent(id, Some(restored), window, cx);
+                        this.show_agent(id, Some(restored), None, window, cx);
                     }
                     Err(error) => this.open_failed(&error, cx),
                 }
@@ -619,11 +765,23 @@ impl Workspace {
     }
 
     /// 已有的会话只移到最前，保留用户改过的名字。
-    fn move_to_top(&mut self, session: &SessionSummary) {
+    fn move_to_top(&mut self, session: &SessionSummary, cx: &mut Context<Self>) {
         let known = self.sessions.iter().position(|s| s.id == session.id);
         let entry = known.map(|index| self.sessions.remove(index));
         self.sessions
             .insert(0, entry.unwrap_or_else(|| session.clone()));
+        if let Some(key) = self.planned.remove(&session.id) {
+            self.change_place(&session.id, |place| place.project = Some(key), cx);
+        }
+        // 归档的对话又用起来了，放回列表。
+        if self
+            .sidebar
+            .places
+            .get(&session.id)
+            .is_some_and(|p| p.archived)
+        {
+            self.change_place(&session.id, |place| place.archived = false, cx);
+        }
     }
 
     fn save_failed(&mut self, error: &str) {
@@ -631,9 +789,37 @@ impl Workspace {
         self.notice = Some(format!("{title}: {error}").into());
     }
 
-    fn on_chat_event(&mut self, _: Entity<ChatView>, event: &ChatEvent, cx: &mut Context<Self>) {
+    fn on_chat_event(
+        &mut self,
+        chat: &Entity<ChatView>,
+        event: &ChatEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
-            ChatEvent::Sent(session) => self.move_to_top(session),
+            ChatEvent::Sent(session) => self.move_to_top(session, cx),
+            ChatEvent::UseDirect => {
+                let provider = self.models.borrow().active;
+                self.settings.update(cx, |settings, cx| {
+                    settings.set_direct(provider, true, window, cx)
+                });
+                chat.update(cx, |chat, cx| chat.regenerate(cx));
+            }
+            ChatEvent::Titled { id, from, to } => {
+                // 等标题时用户可能已经自己改过名字。
+                if self
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == *id && s.title == *from)
+                {
+                    self.rename(id, to.clone(), cx);
+                }
+            }
+            ChatEvent::SwitchToAgent {
+                kind,
+                text,
+                attachments,
+            } => self.switch_to_agent(*kind, text.clone(), attachments.clone(), window, cx),
             ChatEvent::SaveFailed(error) => self.save_failed(error),
         }
         cx.notify();
@@ -642,158 +828,16 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let listed = self.found.as_ref().unwrap_or(&self.sessions);
-        let empty = self.found.is_some() && listed.is_empty();
-        let sessions: Vec<_> = listed
-            .iter()
-            .enumerate()
-            .map(|(index, session)| {
-                let id = session.id.clone();
-                let (this, menu_session) = (cx.weak_entity(), session.clone());
-                let record = self.agent_records.get(&id);
-                let agent_icon = record.map(|record| {
-                    AgentKind::from_key(&record.agent)
-                        .map_or_else(|| Icon::new(IconName::Bot), brand_icon)
-                        .small()
-                });
-                let waiting = self
-                    .agents
-                    .get(&id)
-                    .is_some_and(|agent| agent.read(cx).needs_approval());
-                div()
-                    .flex()
-                    .items_center()
-                    .child(
-                        Button::new(("session", index))
-                            .ghost()
-                            .flex_1()
-                            .min_w_0()
-                            .justify_start()
-                            .selected(!self.show_settings && session.id == self.active)
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .children(agent_icon)
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .child(SharedString::from(session.title.clone())),
-                                    )
-                                    .children(waiting.then(|| {
-                                        div()
-                                            .flex_none()
-                                            .text_xs()
-                                            .text_color(cx.theme().warning)
-                                            .child(tr("待批准", "Waiting"))
-                                    })),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_session(id.clone(), window, cx)
-                            })),
-                    )
-                    .child(
-                        Button::new(("session-menu", index))
-                            .ghost()
-                            .icon(IconName::Ellipsis)
-                            .tooltip(tr("更多操作", "More"))
-                            .dropdown_menu(move |menu, _, _| {
-                                let (rename, delete) = (this.clone(), this.clone());
-                                let (to_rename, to_delete) =
-                                    (menu_session.clone(), menu_session.clone());
-                                menu.item(PopupMenuItem::new(tr("重命名", "Rename")).on_click(
-                                    move |_, window, cx| {
-                                        Self::open_rename_dialog(&rename, &to_rename, window, cx)
-                                    },
-                                ))
-                                .item(
-                                    PopupMenuItem::new(tr("删除", "Delete")).on_click(
-                                        move |_, window, cx| {
-                                            Self::open_delete_dialog(
-                                                &delete, &to_delete, window, cx,
-                                            )
-                                        },
-                                    ),
-                                )
-                            }),
-                    )
-            })
-            .collect();
-        let sidebar = div()
-            .w(px(240.))
-            .flex_none()
-            .h_full()
-            .p_2()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .bg(cx.theme().sidebar)
-            .border_r_1()
-            .border_color(cx.theme().border)
-            .child(
-                Button::new("new-chat")
-                    .w_full()
-                    .label(tr("新对话", "New chat"))
-                    .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx))),
-            )
-            .child(
-                Button::new("new-agent")
-                    .w_full()
-                    .label(tr("新智能体任务", "New agent task"))
-                    .on_click(cx.listener(|this, _, window, cx| this.new_agent(window, cx))),
-            )
-            .child(
-                Input::new(&self.search)
-                    .id("search")
-                    .cleanable(true)
-                    .aria_label(search_label()),
-            )
-            .children(empty.then(|| {
-                div()
-                    .px_3()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr("没有找到", "Nothing found"))
-            }))
-            .child(
-                div()
-                    .id("sessions")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(sessions),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        Button::new("settings")
-                            .ghost()
-                            .flex_1()
-                            .label(tr("设置", "Settings"))
-                            .selected(self.show_settings)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_settings = true;
-                                cx.notify();
-                            })),
-                    )
-                    .children(update::sidebar_button(cx)),
-            );
-        let content = match (self.chats.get(&self.active), self.agents.get(&self.active)) {
-            _ if self.show_settings => self.settings.clone().into_any_element(),
-            (Some(chat), _) => chat.clone().into_any_element(),
-            (None, Some(agent)) => agent.clone().into_any_element(),
-            (None, None) => self.settings.clone().into_any_element(),
+        let sidebar = self.render_sidebar(cx);
+        let chat = self.chats.get(&self.active);
+        let agent = self.agents.get(&self.active);
+        let content = match (self.page, chat, agent, &self.account) {
+            (Page::Session, Some(chat), ..) => chat.clone().into_any_element(),
+            (Page::Session, _, Some(agent), _) => agent.clone().into_any_element(),
+            (Page::Account, .., Some((account, _))) => account.clone().into_any_element(),
+            (Page::Messages, .., Some((_, messages))) => messages.clone().into_any_element(),
+            _ => self.settings.clone().into_any_element(),
         };
-        let show_models = !self.show_settings && self.chats.contains_key(&self.active);
         div()
             .size_full()
             .flex()
@@ -826,9 +870,6 @@ impl Render for Workspace {
                             .text_color(cx.theme().danger)
                             .child(notice)
                     }))
-                    .children(
-                        show_models.then(|| div().px_2().pt_2().flex().child(self.model_menu(cx))),
-                    )
                     .child(div().flex_1().min_h_0().child(content)),
             )
     }
@@ -838,15 +879,27 @@ impl Render for Workspace {
 mod tests {
     use std::{rc::Rc, time::Duration};
 
-    use gpui_kit::{AnyWindowHandle, AppContext as _, component::WindowExt as _};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, SharedString, component::WindowExt as _};
     use gpui_kit::{Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _};
     use nova_core::{DemoBackend, Message};
     use nova_store::{AgentRecord, SessionSummary, Store};
 
-    use super::Workspace;
-    use crate::agent::{AgentView, DemoHost};
+    use super::{Page, Workspace};
+    use crate::{
+        account::{self, tests::FakeService},
+        agent::{AgentView, DemoHost},
+        model::{Provider, SharedModels},
+    };
 
     fn open(store: Store, cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Workspace>) {
+        open_with(store, Default::default(), cx)
+    }
+
+    fn open_with(
+        store: Store,
+        models: SharedModels,
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<Root>, Entity<Workspace>) {
         cx.update(gpui_kit::init);
         let backend = Rc::new(DemoBackend {
             sections: 0,
@@ -857,7 +910,7 @@ mod tests {
         let window = cx.add_window(|window, cx| {
             let workspace = cx.new(|cx| {
                 let host = DemoHost::shared(&std::env::temp_dir().join("nova-workspace"));
-                Workspace::new(backend, Default::default(), host, store, None, window, cx)
+                Workspace::new(backend, models, host, store, None, window, cx)
             });
             view = Some(workspace.clone());
             Root::new(workspace, window, cx)
@@ -896,12 +949,14 @@ mod tests {
         drop(store.save_message("a", 0, &Message::user("你好")));
         let (window, view) = open(store, cx);
         wait(cx, |cx| {
-            view.read_with(cx, |view, _| view.sessions.len() == 1)
+            view.read_with(cx, |view, _| {
+                view.page == Page::Settings && view.sessions.len() == 1
+            })
         });
 
-        click(window.into(), ("session", 0usize), cx);
+        click(window.into(), "session-a", cx);
         wait(cx, |cx| view.read_with(cx, |view, _| view.active == "a"));
-        view.read_with(cx, |view, _| assert!(!view.show_settings));
+        view.read_with(cx, |view, _| assert!(view.page == Page::Session));
 
         click(window.into(), "new-chat", cx);
         let fresh = view.read_with(cx, |view, _| view.active.clone());
@@ -911,6 +966,56 @@ mod tests {
             assert_eq!(view.active, fresh, "空会话不重复新建")
         });
     }
+
+    /// 设置收在左下角的菜单里，侧边栏收起后也能打开，键盘也能用。
+    #[gpui_kit::test]
+    fn opens_settings_from_the_account_menu(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (window, view) = open(Store::in_memory().unwrap(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.page == Page::Settings)
+        });
+        for collapsed in [false, true] {
+            view.update(cx, |view, cx| {
+                view.sidebar.collapsed = collapsed;
+                view.page = Page::Session;
+                cx.notify();
+            });
+            click(window.into(), "account", cx);
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| assert!(view.page == Page::Session));
+            cx.simulate_keystrokes(window.into(), "down enter");
+            view.read_with(cx, |view, _| assert!(view.page == Page::Settings));
+        }
+    }
+
+    /// 没登录时先看到登录页；登录后模型换成 Nova 的，铃铛里能看消息。
+    #[gpui_kit::test]
+    fn signs_in_and_reads_messages(cx: &mut TestAppContext) {
+        let service = FakeService::start();
+        let models = SharedModels::default();
+        let store = Store::in_memory().unwrap();
+        let account = account::tests::start(&service, store.clone(), models.clone(), cx);
+        let (window, view) = open_with(store, models.clone(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.page == Page::Account)
+        });
+        account::tests::sign_in(&account, cx);
+        assert_eq!(models.borrow().active, Provider::Nova);
+
+        click(window.into(), "messages", cx);
+        view.read_with(cx, |view, _| assert_eq!(view.page, Page::Messages));
+        wait(cx, |_| service.received("GET /api/inbox"));
+        click(window.into(), "read-all", cx);
+        account.read_with(cx, |account, _| assert_eq!(account.unread(), 0));
+
+        account.update(cx, |account, cx| account.sign_out(cx));
+        click(window.into(), "account", cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "down enter");
+        view.read_with(cx, |view, _| assert_eq!(view.page, Page::Account));
+    }
+
     /// 有回复在生成时不重启，结束后才真的去更新。
     #[gpui_kit::test]
     fn does_not_restart_to_update_while_replying(cx: &mut TestAppContext) {
@@ -918,7 +1023,9 @@ mod tests {
         let store = Store::in_memory().unwrap();
         cx.update(|cx| crate::update::tests::init_ready(store.clone(), cx));
         let (window, view) = open(store, cx);
-        wait(cx, |cx| view.read_with(cx, |view, _| view.show_settings));
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.page == Page::Settings)
+        });
         let chat = view.read_with(cx, |view, _| view.chats[&view.active].clone());
 
         cx.update_window(window.into(), |_, window, cx| {
@@ -980,7 +1087,7 @@ mod tests {
         search("", cx);
         view.read_with(cx, |view, _| assert!(view.found.is_none()));
 
-        click(window.into(), ("session", 1usize), cx);
+        click(window.into(), "session-a", cx);
         wait(cx, |cx| view.read_with(cx, |view, _| view.active == "a"));
         cx.update_window(window.into(), |_, window, cx| {
             view.update(cx, |view, cx| view.delete("a", window, cx));
@@ -1022,7 +1129,21 @@ mod tests {
             view.read_with(cx, |view, _| view.sessions.len() == 1)
         });
 
-        click(window.into(), "new-agent", cx);
+        let chat = view.read_with(cx, |view, _| view.chats[&view.active].clone());
+        chat.update(cx, |_, cx| {
+            cx.emit(crate::chat_view::ChatEvent::SwitchToAgent {
+                kind: nova_agents::AgentKind::Codex,
+                text: "草稿".into(),
+                attachments: Vec::new(),
+            })
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            assert!(
+                view.agents[&view.active].read(cx).has_draft(cx),
+                "输入的内容要带过来"
+            )
+        });
         let id = view.read_with(cx, |view, _| view.active.clone());
         let agent = view.read_with(cx, |view, _| view.agents[&id].clone());
         let tick = |cx: &mut TestAppContext| {
@@ -1057,7 +1178,11 @@ mod tests {
         wait(cx, |cx| {
             view.read_with(cx, |view, _| view.sessions.len() == 2)
         });
-        click(window.into(), ("session", 0usize), cx);
+        click(
+            window.into(),
+            SharedString::from(format!("session-{id}")),
+            cx,
+        );
         wait(cx, |cx| {
             view.read_with(cx, |view, _| view.agents.contains_key(&id))
         });
@@ -1068,5 +1193,82 @@ mod tests {
         assert_eq!(count(&reopened, cx), count(&agent, cx));
         // 后台可能还在对比文件夹，Windows 上这时删不掉。
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[gpui_kit::test]
+    fn sorts_sessions_into_projects(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let store = Store::in_memory().unwrap();
+        for id in ["chat", "other", "task"] {
+            drop(store.create_session(SessionSummary {
+                id: id.into(),
+                title: id.into(),
+            }));
+        }
+        drop(store.save_agent_record(
+            "task",
+            AgentRecord {
+                agent: "codex".into(),
+                cwd: "/work/site".into(),
+                remote: None,
+                baseline: None,
+            },
+        ));
+        let (window, view) = open(store.clone(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 3)
+        });
+        // 项目名，里面的会话；最近；置顶；归档。
+        let layout = |view: &Entity<Workspace>, cx: &mut TestAppContext| {
+            view.read_with(cx, |view, cx| {
+                let s = view.sections(cx);
+                let projects: Vec<_> = s
+                    .projects
+                    .into_iter()
+                    .map(|(p, ids)| (p.name, ids))
+                    .collect();
+                (projects, s.recent, s.pinned, s.archived)
+            })
+        };
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            layout(&view, cx),
+            (
+                vec![("site".into(), ids(&["task"]))],
+                ids(&["other", "chat"]),
+                ids(&[]),
+                ids(&[])
+            )
+        );
+        view.update(cx, |view, cx| {
+            view.change_place(
+                "chat",
+                |place| place.project = Some("/work/site".into()),
+                cx,
+            );
+            view.change_place("other", |place| place.archived = true, cx);
+            view.change_place("task", |place| place.pinned = true, cx);
+        });
+        let expected = (
+            vec![("site".to_string(), ids(&["chat"]))],
+            ids(&[]),
+            ids(&["task"]),
+            ids(&["other"]),
+        );
+        assert_eq!(layout(&view, cx), expected);
+        click(window.into(), "collapse-sidebar", cx);
+        // 重新打开后还在原来的位置，侧边栏也还是收起的。
+        let (window, view) = open(store, cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 3)
+        });
+        assert_eq!(layout(&view, cx), expected);
+        click(window.into(), "expand-sidebar", cx);
+
+        view.update(cx, |view, cx| view.remove_project("/work/site", cx));
+        assert_eq!(
+            layout(&view, cx),
+            (vec![], ids(&["chat"]), ids(&["task"]), ids(&["other"]))
+        );
     }
 }

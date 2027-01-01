@@ -19,6 +19,13 @@ pub fn save_api_key(base_url: &str, key: &str) -> Result<()> {
     entry(base_url)?.set_password(key)
 }
 
+pub fn delete_api_key(base_url: &str) -> Result<()> {
+    match entry(base_url)?.delete_credential() {
+        Err(Error::NoEntry) => Ok(()),
+        result => result,
+    }
+}
+
 // Linux 的自动测试环境没有密钥服务，所以只在 Windows 上测真实的凭据管理器。
 #[cfg(all(test, windows))]
 mod tests {
@@ -30,7 +37,8 @@ mod tests {
         save_api_key(a, "test-key").unwrap();
         assert_eq!(load_api_key(a).unwrap().as_deref(), Some("test-key"));
         assert_eq!(load_api_key(b).unwrap(), None);
-        entry(a).unwrap().delete_credential().unwrap();
+        delete_api_key(a).unwrap();
+        delete_api_key(a).unwrap();
         assert_eq!(load_api_key(a).unwrap(), None);
     }
 }

@@ -1,12 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
+mod account_view;
 mod agent;
 mod attachments;
 mod brand;
 mod chat_view;
+mod composer;
+mod handoff;
 mod hotkey;
 mod language;
+mod messages_view;
 mod model;
+mod model_menu;
+mod reply_text;
 mod settings_view;
 mod theme;
 mod update;
@@ -69,7 +76,8 @@ fn main() {
     };
     let minimized = std::env::args().any(|arg| arg == update::MINIMIZED);
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        // 默认只带组件自己用的图标，用到别的图标会显示空白，所以带上全部。
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             LanguageChoice::default().apply(cx);
@@ -77,6 +85,7 @@ fn main() {
                 update::init(updater, instances, store.clone(), cx);
             }
             let models = SharedModels::default();
+            account::init(store.clone(), models.clone(), cx);
             // 设置 NOVA_DEMO 后使用本地演示模型和演示智能体，方便不联网调试界面。
             let demo = std::env::var_os("NOVA_DEMO").is_some();
             let backend: Rc<dyn Backend> = if demo {
@@ -128,7 +137,11 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{Bounds, point, px, size};
+    use gpui_kit::{
+        AssetSource as _, Bounds,
+        assets::{AllAssets, IconName},
+        point, px, size,
+    };
 
     use super::initial_bounds;
 
@@ -140,5 +153,11 @@ mod tests {
         let window = initial_bounds(Some(small));
         assert_eq!(window.size, size(px(976.), px(680.)));
         assert_eq!(window.origin, point(px(124.), px(24.)));
+    }
+
+    #[test]
+    fn bundles_icons_beyond_the_defaults() {
+        let icon = AllAssets.load(&IconName::Download.path());
+        assert!(icon.unwrap().is_some());
     }
 }
