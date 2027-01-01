@@ -8,6 +8,7 @@ mod composer;
 mod hotkey;
 mod language;
 mod model;
+mod model_menu;
 mod reply_text;
 mod settings_view;
 mod theme;

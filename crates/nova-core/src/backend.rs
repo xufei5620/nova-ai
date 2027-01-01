@@ -27,4 +27,9 @@ pub trait Backend: 'static {
     fn model(&self) -> Option<String> {
         None
     }
+
+    /// 给对话起一个简短的标题。不支持时返回 `None`。
+    fn title(&self, _history: &[Message]) -> Option<EventStream> {
+        None
+    }
 }

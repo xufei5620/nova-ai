@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
@@ -13,15 +13,22 @@ use gpui_kit::{
         clipboard::Clipboard,
         input::{InputEvent, Textarea, TextareaState},
         message_scroller::{MessageScroller, MessageScrollerState},
+        spinner::Spinner,
         text::{TextView, TextViewState},
     },
     prelude::*,
     *,
 };
+use nova_agents::AgentKind;
 use nova_core::{Attachment, Backend, ChatSession, Message, MessageStatus, Role, SessionEvent, tr};
 use nova_store::{SessionSummary, Store};
 
-use crate::attachments::{ImageCache, Source, from_clipboard};
+use crate::{
+    attachments::{ImageCache, Source, from_clipboard},
+    composer::{Worker, composer, send_button, stop_button, worker_picker},
+    model_menu::ModelMenu,
+    reply_text::shown,
+};
 
 /// 两次界面刷新的最小间隔。期间到达的文字片段合并成一次更新。
 const FRAME: Duration = Duration::from_millis(16);
@@ -40,6 +47,18 @@ pub enum ChatEvent {
     /// 用户发出了一条消息。第一条消息决定标题。
     Sent(SessionSummary),
     SaveFailed(String),
+    /// 第一次问答后起好了标题。`from` 是之前自动取的标题。
+    Titled {
+        id: String,
+        from: String,
+        to: String,
+    },
+    /// 还没发消息就改由 Claude Code 或 Codex 来做，带上已经输入的内容。
+    SwitchToAgent {
+        kind: AgentKind,
+        text: String,
+        attachments: Vec<Attachment>,
+    },
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -51,7 +70,11 @@ pub struct ChatView {
     session: ChatSession,
     /// 与消息一一对应，滚动到时才创建。
     rendered: Vec<Option<Entity<TextViewState>>>,
-    expanded_reasoning: HashSet<usize>,
+    /// 用户点开或收起过的思考过程。没点过的，只在还没写出正文时展开。
+    reasoning_shown: HashMap<usize, bool>,
+    /// 这条回复开始生成的时间。
+    started: Instant,
+    models: Option<ModelMenu>,
     last_saved: Instant,
     /// 正在编辑的用户消息。发送后替换它和后面的全部内容。
     editing: Option<usize>,
@@ -93,7 +116,9 @@ impl ChatView {
             backend,
             session: ChatSession::with_history(messages),
             rendered: vec![None; count],
-            expanded_reasoning: HashSet::new(),
+            reasoning_shown: HashMap::new(),
+            started: Instant::now(),
+            models: None,
             last_saved: Instant::now(),
             editing: None,
             attachments: Vec::new(),
@@ -108,6 +133,41 @@ impl ChatView {
             reply: None,
             _subscription: subscription,
         }
+    }
+
+    /// 在输入框里显示模型选择。
+    pub fn with_models(mut self, models: ModelMenu) -> Self {
+        self.models = Some(models);
+        self
+    }
+
+    /// 填入还没发送的内容。
+    pub fn set_draft(
+        &mut self,
+        text: String,
+        attachments: Vec<Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.attachments = attachments;
+        self.input.update(cx, |input, cx| {
+            let end = text.len();
+            input.set_value(text, window, cx);
+            input.set_selected_range(end..end, cx);
+        });
+        cx.notify();
+    }
+
+    fn switch_to(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().to_string();
+        let attachments = std::mem::take(&mut self.attachments);
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.emit(ChatEvent::SwitchToAgent {
+            kind,
+            text,
+            attachments,
+        });
     }
 
     pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -213,6 +273,7 @@ impl ChatView {
         if !self.session.submit_with(&text, attachments) {
             return;
         }
+        self.session.set_model(self.backend.model());
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.rendered.resize(self.session.messages().len(), None);
@@ -250,7 +311,7 @@ impl ChatView {
             return;
         }
         self.rendered.truncate(len);
-        self.expanded_reasoning.retain(|index| *index < len);
+        self.reasoning_shown.retain(|index, _| *index < len);
         self.scroller
             .update(cx, |scroller, cx| scroller.splice(len..old, 0, cx));
         drop(self.store.truncate_messages(&self.id, len));
@@ -262,7 +323,8 @@ impl ChatView {
         }
         let index = self.session.messages().len() - 1;
         self.rendered[index] = None;
-        self.expanded_reasoning.remove(&index);
+        self.reasoning_shown.remove(&index);
+        self.session.set_model(self.backend.model());
         self.save(index, cx);
         self.remeasure(index, cx);
         self.start_reply(cx);
@@ -299,7 +361,18 @@ impl ChatView {
     fn start_reply(&mut self, cx: &mut Context<Self>) {
         let history = self.session.messages();
         let mut events = self.backend.start(&history[..history.len() - 1]);
+        self.started = Instant::now();
+        // 没有新内容时也要让用时继续走，看得出没有卡住。
+        let ticking = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        });
         self.reply = Some(cx.spawn(async move |this, cx| {
+            let _ticking = ticking;
             while let Some(first) = events.next().await {
                 let mut batch = vec![first];
                 while let Some(Some(event)) = events.next().now_or_never() {
@@ -336,13 +409,39 @@ impl ChatView {
         };
         if let Some(state) = &self.rendered[index] {
             let text = &self.session.messages()[index].text;
-            state.update(cx, |state, cx| state.set_text(text, cx));
+            state.update(cx, |state, cx| state.set_text(&shown(text), cx));
         }
         if !self.session.is_streaming() || self.last_saved.elapsed() >= SAVE_INTERVAL {
             self.save(index, cx);
         }
+        if self.session.messages()[index].status == MessageStatus::Done && index == 1 {
+            self.make_title(cx);
+        }
         self.remeasure(index, cx);
         cx.notify();
+    }
+
+    /// 让模型给对话起个看得懂的标题。起不出来就保留原来的。
+    fn make_title(&mut self, cx: &mut Context<Self>) {
+        let Some(mut events) = self.backend.title(self.session.messages()) else {
+            return;
+        };
+        let (id, from) = (self.id.clone(), self.title());
+        cx.spawn(async move |this, cx| {
+            let mut text = String::new();
+            while let Some(event) = events.next().await {
+                match event {
+                    SessionEvent::TextDelta(delta) => text.push_str(&delta),
+                    SessionEvent::ReasoningDelta(_) => {}
+                    SessionEvent::Completed => break,
+                    SessionEvent::Failed(_) => return,
+                }
+            }
+            if let Some(to) = clean_title(&text) {
+                let _ = this.update(cx, |_, cx| cx.emit(ChatEvent::Titled { id, from, to }));
+            }
+        })
+        .detach();
     }
 
     fn title(&self) -> String {
@@ -368,10 +467,18 @@ impl ChatView {
         cx.notify();
     }
 
+    fn shows_reasoning(&self, index: usize) -> bool {
+        let message = &self.session.messages()[index];
+        let thinking = message.status == MessageStatus::Streaming && message.text.is_empty();
+        self.reasoning_shown
+            .get(&index)
+            .copied()
+            .unwrap_or(thinking)
+    }
+
     fn toggle_reasoning(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.expanded_reasoning.remove(&index) {
-            self.expanded_reasoning.insert(index);
-        }
+        let shown = self.shows_reasoning(index);
+        self.reasoning_shown.insert(index, !shown);
         self.remeasure(index, cx);
         cx.notify();
     }
@@ -437,16 +544,36 @@ impl ChatView {
                 )
                 .into_any_element();
         }
-        let note = match &message.status {
-            MessageStatus::Streaming if message.text.is_empty() => {
-                Some(tr("正在思考…", "Thinking…").into())
+        // 生成中说明进行到哪一步，出错、停止或没有内容时说明原因。
+        let (note, working) = match &message.status {
+            MessageStatus::Streaming => {
+                let step = match (message.text.is_empty(), message.reasoning.is_empty()) {
+                    (true, true) => tr("等待回复", "Waiting for a reply"),
+                    (true, false) => tr("正在思考", "Thinking"),
+                    (false, _) => tr("正在写", "Writing"),
+                };
+                let seconds = self.started.elapsed().as_secs();
+                let seconds = format!("{step}… {seconds} {}", tr("秒", "s"));
+                (Some(seconds), true)
             }
-            MessageStatus::Stopped => Some(tr("已停止", "Stopped").into()),
-            MessageStatus::Failed(reason) => Some(format!("{}: {reason}", tr("出错", "Error"))),
-            _ => None,
+            MessageStatus::Stopped => (Some(tr("已停止", "Stopped").into()), false),
+            MessageStatus::Failed(reason) => {
+                (Some(format!("{}: {reason}", tr("出错", "Error"))), false)
+            }
+            MessageStatus::Done if message.text.trim().is_empty() => (
+                Some(
+                    tr(
+                        "模型没有返回内容，可以重新生成",
+                        "The model returned nothing. Try regenerating.",
+                    )
+                    .into(),
+                ),
+                false,
+            ),
+            MessageStatus::Done => (None, false),
         };
         let reasoning = (!message.reasoning.is_empty()).then(|| {
-            let expanded = self.expanded_reasoning.contains(&index);
+            let expanded = self.shows_reasoning(index);
             let label = if expanded {
                 tr("收起思考过程", "Hide reasoning")
             } else {
@@ -462,6 +589,7 @@ impl ChatView {
                 .child(
                     Button::new(("reasoning", index))
                         .ghost()
+                        .small()
                         .label(label)
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.toggle_reasoning(index, cx)),
@@ -490,25 +618,57 @@ impl ChatView {
                     )
                 })
         });
-        let text = self.rendered[index]
-            .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&message.text, cx)));
-        row.children(reasoning)
+        let author = message.model.clone().map(|model| {
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(SharedString::from(model))
+        });
+        let state = self.rendered[index]
+            .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&shown(&message.text), cx)));
+        // 万一渲染出来什么都没有，直接显示原文，不能让回答看起来是空的。
+        let rendered = state.read(cx);
+        let invisible = !message.text.trim().is_empty()
+            && !message.text.contains("![")
+            && !rendered.is_parsing()
+            && rendered.rendered_text().as_str().trim().is_empty();
+        let text = state.clone();
+        row.gap_1()
+            .children(author)
+            .children(reasoning)
             .child(
-                TextView::new(text)
+                TextView::new(&text)
                     .selectable(true)
                     .code_block_actions(|block, _, _| {
                         Clipboard::new("copy-code").value(block.code())
                     }),
             )
+            .children(invisible.then(|| SharedString::from(message.text.clone())))
             .children(note.map(|note| {
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
+                    .children(working.then(|| Spinner::new().small()))
                     .child(note)
             }))
             .children(actions)
             .into_any_element()
     }
+}
+
+/// 去掉模型爱加的引号、句号和“标题：”。
+fn clean_title(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let line = line.trim_start_matches(['#', ' ', '*']);
+    let line = ["标题：", "标题:", "Title:"]
+        .iter()
+        .find_map(|prefix| line.strip_prefix(prefix))
+        .unwrap_or(line);
+    let line = line.trim_matches(|c: char| c.is_whitespace() || "\"'“”‘’《》「」。.*`".contains(c));
+    (!line.is_empty()).then(|| line.chars().take(TITLE_CHARS).collect())
 }
 
 impl Render for ChatView {
@@ -537,19 +697,52 @@ impl Render for ChatView {
                     )
             })
             .collect();
+        let empty = self.input.read(cx).value().trim().is_empty() && self.attachments.is_empty();
         let action = if streaming {
-            Button::new("stop")
-                .label(tr("停止", "Stop"))
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+            stop_button("stop").on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         } else {
-            Button::new("send")
-                .primary()
-                .label(tr("发送", "Send"))
-                .disabled(
-                    self.input.read(cx).value().trim().is_empty() && self.attachments.is_empty(),
-                )
+            send_button("send")
+                .disabled(empty)
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
+        let attach = Button::new("attach")
+            .ghost()
+            .small()
+            .icon(IconName::Plus)
+            .tooltip(tr("添加图片或文本文件", "Add images or text files"))
+            .on_click(cx.listener(|this, _, window, cx| this.pick_files(window, cx)));
+        let mut left = vec![attach.into_any_element()];
+        let fresh = self.session.messages().is_empty();
+        if fresh {
+            let this = cx.weak_entity();
+            let picker = worker_picker(Worker::Chat, move |worker, window, cx| {
+                if let Worker::Agent(kind) = worker {
+                    let _ = this.update(cx, |this, cx| this.switch_to(kind, window, cx));
+                }
+            });
+            left.push(picker.into_any_element());
+        }
+        let models = self.models.as_ref().map(ModelMenu::button);
+        let right = models.into_iter().chain([action.into_any_element()]);
+        let attached = (!pending.is_empty() || self.attachment_error.is_some()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .children(pending)
+                .children(
+                    self.attachment_error
+                        .clone()
+                        .map(|error| div().text_sm().text_color(cx.theme().danger).child(error)),
+                )
+                .into_any_element()
+        });
+        let input = Textarea::new(&self.input)
+            .appearance(false)
+            .aria_label(tr("消息", "Message"))
+            .on_paste(move |item, _, cx| paste_view.update(cx, |this, cx| this.paste(item, cx)));
+        let input = composer(attached, input, left, right.collect(), cx);
         div()
             .size_full()
             .flex()
@@ -560,15 +753,23 @@ impl Render for ChatView {
             .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
                 this.add_files(files.paths().to_vec(), cx)
             }))
-            .child(
+            .when(fresh, |this| {
+                this.justify_center().child(
+                    div()
+                        .text_center()
+                        .text_2xl()
+                        .child(tr("今天想做点什么？", "What would you like to do today?")),
+                )
+            })
+            .children((!fresh).then(|| {
                 div().flex_1().min_h_0().child(
                     MessageScroller::new("messages", self.scroller.clone(), move |index, _, cx| {
                         view.update(cx, |this, cx| this.render_message(index, cx))
                     })
                     .with_jump_button_label(tr("回到最新", "Jump to latest"))
                     .size_full(),
-                ),
-            )
+                )
+            }))
             .children(self.editing.map(|_| {
                 div()
                     .w_full()
@@ -594,56 +795,7 @@ impl Render for ChatView {
                             ),
                     )
             }))
-            .when(
-                !pending.is_empty() || self.attachment_error.is_some(),
-                |this| {
-                    this.child(
-                        div()
-                            .w_full()
-                            .max_w(px(760.))
-                            .mx_auto()
-                            .px_4()
-                            .pt_2()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .children(pending)
-                            .children(self.attachment_error.clone().map(|error| {
-                                div().text_sm().text_color(cx.theme().danger).child(error)
-                            })),
-                    )
-                },
-            )
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(760.))
-                    .mx_auto()
-                    .p_4()
-                    .flex()
-                    .items_end()
-                    .gap_2()
-                    .child(
-                        Button::new("attach")
-                            .ghost()
-                            .icon(IconName::Plus)
-                            .tooltip(tr("添加图片或文本文件", "Add images or text files"))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.pick_files(window, cx)),
-                            ),
-                    )
-                    .child(
-                        div().flex_1().child(
-                            Textarea::new(&self.input)
-                                .aria_label(tr("消息", "Message"))
-                                .on_paste(move |item, _, cx| {
-                                    paste_view.update(cx, |this, cx| this.paste(item, cx))
-                                }),
-                        ),
-                    )
-                    .child(action),
-            )
+            .child(div().w_full().max_w(px(760.)).mx_auto().p_4().child(input))
     }
 }
 
@@ -667,6 +819,10 @@ mod tests {
     struct ManualBackend(RefCell<Vec<(Vec<Message>, EventSender)>>);
 
     impl Backend for ManualBackend {
+        fn model(&self) -> Option<String> {
+            Some("测试模型".into())
+        }
+
         fn start(&self, history: &[Message]) -> EventStream {
             let (tx, rx) = event_channel();
             self.0.borrow_mut().push((history.to_vec(), tx));
@@ -725,6 +881,13 @@ mod tests {
         }
     }
 
+    fn reply(text: &str) -> Message {
+        Message {
+            model: Some("测试模型".into()),
+            ..Message::assistant(text)
+        }
+    }
+
     fn saved(store: &Store) -> Vec<Message> {
         futures_executor::block_on(store.messages("s"))
             .unwrap()
@@ -769,14 +932,11 @@ mod tests {
         backend.emit(SessionEvent::Completed);
         settle(cx);
         view.read_with(cx, |view, cx| {
-            assert_eq!(view.session.messages()[1], Message::assistant("**你好**"));
+            assert_eq!(view.session.messages()[1], reply("**你好**"));
             let shown = view.rendered[1].as_ref().expect("回复已渲染");
             assert_eq!(shown.read(cx).rendered_text().as_str().trim(), "你好");
         });
-        assert_eq!(
-            saved(&store),
-            [Message::user("你好"), Message::assistant("**你好**")]
-        );
+        assert_eq!(saved(&store), [Message::user("你好"), reply("**你好**")]);
         let sessions = futures_executor::block_on(store.sessions())
             .unwrap()
             .unwrap();
@@ -788,13 +948,59 @@ mod tests {
         let mut reply = Message::assistant("答");
         reply.reasoning = "想".into();
         let Fixture { window, view, .. } = open(vec![Message::user("问"), reply], cx);
-        view.read_with(cx, |view, _| assert!(view.expanded_reasoning.is_empty()));
+        view.read_with(cx, |view, _| assert!(!view.shows_reasoning(1)));
         cx.update_window(window.into(), |_, window, cx| {
             window.render_frame(cx);
             window.click(("reasoning", 1usize), cx);
         })
         .unwrap();
-        view.read_with(cx, |view, _| assert!(view.expanded_reasoning.contains(&1)));
+        view.read_with(cx, |view, _| assert!(view.shows_reasoning(1)));
+    }
+
+    /// 模型直接输出网页时，界面上要能看到代码。
+    #[gpui_kit::test]
+    fn shows_progress_and_web_page_code(cx: &mut TestAppContext) {
+        let Fixture {
+            window,
+            view,
+            backend,
+            store,
+        } = open(Vec::new(), cx);
+        type_and_enter(window, "画一个网页", cx);
+        backend.emit(SessionEvent::ReasoningDelta("先想想".into()));
+        settle(cx);
+        view.read_with(cx, |view, _| assert!(view.shows_reasoning(1), "思考时展开"));
+        backend.emit(SessionEvent::TextDelta(
+            "<!DOCTYPE html>\n<html>\n<body>".into(),
+        ));
+        settle(cx);
+        view.read_with(cx, |view, _| {
+            assert!(!view.shows_reasoning(1), "写正文时收起")
+        });
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        backend.emit(SessionEvent::TextDelta("</body>\n</html>".into()));
+        backend.emit(SessionEvent::Completed);
+        settle(cx);
+        view.read_with(cx, |view, cx| {
+            let shown = view.rendered[1].as_ref().unwrap().read(cx).rendered_text();
+            assert!(shown.as_str().contains("</html>"), "{}", shown.as_str());
+        });
+        let reply = &saved(&store)[1];
+        assert_eq!(reply.model.as_deref(), Some("测试模型"));
+        assert!(reply.text.starts_with("<!DOCTYPE"), "保存的是原文");
+    }
+
+    #[test]
+    fn cleans_titles() {
+        for (text, title) in [
+            ("《网页动画》。\n", "网页动画"),
+            ("标题：修复登录", "修复登录"),
+            ("**Fix login**", "Fix login"),
+        ] {
+            assert_eq!(super::clean_title(text).as_deref(), Some(title));
+        }
+        assert_eq!(super::clean_title(" \n"), None);
     }
 
     #[gpui_kit::test]
@@ -860,7 +1066,7 @@ mod tests {
         settle(cx);
         assert_eq!(
             saved(&store),
-            [Message::user("一"), Message::assistant("新")],
+            [Message::user("一"), reply("新")],
             "只重写回复"
         );
     }

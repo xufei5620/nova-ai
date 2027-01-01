@@ -32,6 +32,8 @@ use nova_agents::{
 use nova_core::tr;
 use nova_store::{AgentRecord, SessionSummary, Store};
 
+use crate::composer::{Worker, worker_picker};
+
 use super::{
     AgentHost,
     changes::{ChangesEvent, ChangesView},
@@ -67,6 +69,11 @@ pub enum AgentEventKind {
     /// 开始或不再等待审批。
     Approval,
     SaveFailed(String),
+    /// 改回普通聊天，带上已经输入的内容。
+    SwitchToChat {
+        text: String,
+        attachments: Vec<nova_core::Attachment>,
+    },
 }
 
 impl EventEmitter<AgentEventKind> for AgentView {}
@@ -215,6 +222,21 @@ impl AgentView {
         this.check(fresh, cx);
         this.track_changes(cx);
         this
+    }
+
+    pub fn set_kind(&mut self, kind: AgentKind, cx: &mut Context<Self>) {
+        self.select(kind, cx);
+    }
+
+    pub fn set_draft(
+        &mut self,
+        text: String,
+        _: Vec<nova_core::Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -661,7 +683,9 @@ impl AgentView {
         if let (Some(state), Entry::Text { text }) =
             (&self.rendered[index], &self.log.entries()[index])
         {
-            state.update(cx, |state, cx| state.set_text(text, cx));
+            state.update(cx, |state, cx| {
+                state.set_text(&crate::reply_text::shown(text), cx)
+            });
         }
         self.remeasure(index, cx);
     }
@@ -985,13 +1009,6 @@ impl AgentView {
 
     /// 发第一条消息之前：选智能体和文件夹。
     fn render_start(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let kinds = AgentKind::ALL.into_iter().enumerate().map(|(index, kind)| {
-            Button::new(("agent", index))
-                .icon(brand_icon(kind))
-                .label(kind.label())
-                .selected(self.kind == kind)
-                .on_click(cx.listener(move |this, _, _, cx| this.select(kind, cx)))
-        });
         let recent = self
             .recent
             .iter()
@@ -1016,6 +1033,16 @@ impl AgentView {
                 .text_color(cx.theme().muted_foreground)
                 .child(text)
         };
+        let this = cx.weak_entity();
+        let picker = worker_picker(Worker::Agent(self.kind), move |worker, _, cx| {
+            let _ = this.update(cx, |this, cx| match worker {
+                Worker::Agent(kind) => this.select(kind, cx),
+                Worker::Chat => cx.emit(AgentEventKind::SwitchToChat {
+                    text: this.input.read(cx).value().to_string(),
+                    attachments: Vec::new(),
+                }),
+            });
+        });
         div()
             .id("agent-start")
             .size_full()
@@ -1029,8 +1056,8 @@ impl AgentView {
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .child(heading(tr("智能体", "Agent"), cx))
-                    .child(div().flex().gap_2().children(kinds))
+                    .child(heading(tr("由谁来做", "Done by"), cx))
+                    .child(div().flex().child(picker))
                     .child(heading(tr("工作文件夹", "Working folder"), cx))
                     .child(
                         div()
@@ -1340,8 +1367,9 @@ impl AgentView {
                 )
                 .into_any_element(),
             Entry::Text { text } => {
-                let state = self.rendered[index]
-                    .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(text, cx)));
+                let state = self.rendered[index].get_or_insert_with(|| {
+                    cx.new(|cx| TextViewState::markdown(&crate::reply_text::shown(text), cx))
+                });
                 row.child(TextView::new(state).selectable(true).code_block_actions(
                     |block, _, _| Clipboard::new("copy-code").value(block.code()),
                 ))

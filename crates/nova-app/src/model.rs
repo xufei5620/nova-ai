@@ -95,6 +95,9 @@ impl Models {
 
 pub type SharedModels = Rc<RefCell<Models>>;
 
+/// 起标题时，每条消息最多给模型看这么多字。
+const TITLE_EXCERPT: usize = 400;
+
 pub struct ModelBackend {
     models: SharedModels,
 }
@@ -108,6 +111,19 @@ impl ModelBackend {
 impl Backend for ModelBackend {
     fn model(&self) -> Option<String> {
         self.models.borrow().active_label()
+    }
+
+    fn title(&self, history: &[Message]) -> Option<EventStream> {
+        let excerpt: Vec<String> = history
+            .iter()
+            .map(|message| message.text.chars().take(TITLE_EXCERPT).collect())
+            .collect();
+        let prompt = tr(
+            "给下面的对话起一个标题，不超过 12 个字，让人一眼看出在谈什么。只回答标题，不加引号和句号。",
+            "Write a title of at most 6 words for the conversation below, in its language. Reply with the title only.",
+        );
+        let prompt = format!("{prompt}\n\n{}", excerpt.join("\n\n"));
+        Some(self.start(&[Message::user(prompt)]))
     }
 
     fn start(&self, history: &[Message]) -> EventStream {

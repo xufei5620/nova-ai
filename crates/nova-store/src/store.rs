@@ -318,6 +318,17 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
         tx.execute_batch("ALTER TABLE messages ADD COLUMN model TEXT; PRAGMA user_version = 4;")?;
         tx.commit()?;
     }
+    if version < 5 {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE sessions ADD COLUMN project TEXT;
+             CREATE TABLE projects (key TEXT PRIMARY KEY, name TEXT NOT NULL);
+             PRAGMA user_version = 5;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -372,6 +383,7 @@ mod tests {
     use futures_executor::block_on;
 
     use super::*;
+    use crate::Place;
 
     fn summary(id: &str) -> SessionSummary {
         SessionSummary {
@@ -442,7 +454,10 @@ mod tests {
         migrate(&mut db).unwrap();
         db.execute_batch(
             "DROP TABLE attachments; DROP TABLE agent_entries; DROP TABLE agent_sessions;
-             ALTER TABLE messages DROP COLUMN model;
+             ALTER TABLE messages DROP COLUMN model; DROP TABLE projects;
+             ALTER TABLE sessions DROP COLUMN pinned;
+             ALTER TABLE sessions DROP COLUMN archived;
+             ALTER TABLE sessions DROP COLUMN project;
              PRAGMA user_version = 1;
              INSERT INTO sessions VALUES ('a', '旧', 1);
              INSERT INTO messages VALUES ('a', 0, 'user', '你好', '', 'done', NULL);",
@@ -452,6 +467,10 @@ mod tests {
         assert_eq!(
             block_on(store.messages("a")).unwrap().unwrap(),
             [Message::user("你好")]
+        );
+        assert_eq!(
+            block_on(store.places()).unwrap().unwrap(),
+            [("a".to_string(), Place::default())]
         );
     }
 
