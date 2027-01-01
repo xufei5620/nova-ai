@@ -603,7 +603,7 @@ impl Workspace {
                 .children(waiting.map(|id| {
                     Button::new("waiting")
                         .warning()
-                        .icon(IconName::Bell)
+                        .icon(Lucide::Hand)
                         .tooltip(tr("有任务在等你处理", "A task is waiting for you"))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_session(id.clone(), window, cx)
