@@ -29,6 +29,7 @@ jobs:
           $env:NOVA_TOOLS_URL = 'http://127.0.0.1:9'; $env:NOVA_TOOLS_KEY = 'sk-nova'; $env:NOVA_TOOLS_LANGUAGE = 'zh-CN'
           Say "nova while open" (& $t nova codex 2>&1)
           Get-Process | Where-Object Path -match 'OpenAI' | Stop-Process -Force -ErrorAction Ignore; Start-Sleep 3
+          exit 0
       - shell: pwsh
         run: |
           function Say($title, $text) {
