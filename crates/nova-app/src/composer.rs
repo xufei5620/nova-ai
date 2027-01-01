@@ -77,7 +77,36 @@ impl Worker {
     }
 }
 
-/// 发第一条消息之前，选择由谁来做。
+/// 交给另一家时，之前的内容每段最多带这么多字。
+const HANDOFF_CHARS: usize = 2000;
+
+/// 换另一家来做时，写进新会话输入框的内容。用户看过、改过再发。
+pub fn handoff(request: &str, reply: &str, draft: &str) -> String {
+    let cut = |text: &str| {
+        let text = text.trim();
+        match text.char_indices().nth(HANDOFF_CHARS) {
+            Some((end, _)) => format!("{}{}", &text[..end], tr("…（已截短）", "… (shortened)")),
+            None => text.into(),
+        }
+    };
+    let mut parts = Vec::new();
+    for (title, text) in [
+        (tr("之前的要求：", "Earlier request:"), cut(request)),
+        (tr("最后的回复：", "Last reply:"), cut(reply)),
+    ] {
+        if !text.is_empty() {
+            parts.push(format!("{title}\n{text}"));
+        }
+    }
+    parts.push(format!(
+        "{}\n{}",
+        tr("接下来要做：", "What to do next:"),
+        draft.trim()
+    ));
+    parts.join("\n\n")
+}
+
+/// 选择由谁来做。开始之后再换，会开一个新会话。
 pub fn worker_picker(
     current: Worker,
     choose: impl Fn(Worker, &mut Window, &mut App) + Clone + 'static,
@@ -117,4 +146,20 @@ pub fn stop_button(id: &'static str) -> Button {
         .small()
         .icon(Icon::new(gpui_kit::assets::IconName::Square))
         .tooltip(tr("停止", "Stop"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HANDOFF_CHARS, handoff};
+
+    #[test]
+    fn handoff_shortens_long_replies() {
+        assert_eq!(
+            handoff("写个网页", "", "加按钮"),
+            "之前的要求：\n写个网页\n\n接下来要做：\n加按钮"
+        );
+        let long = handoff("", &"长".repeat(HANDOFF_CHARS + 1), "");
+        assert!(long.contains("…（已截短）\n\n接下来要做："));
+        assert_eq!(long.matches('长').count(), HANDOFF_CHARS);
+    }
 }

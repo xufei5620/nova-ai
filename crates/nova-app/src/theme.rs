@@ -1,8 +1,6 @@
-#[cfg(all(windows, not(test)))]
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
-    App, Window,
-    component::{Theme, ThemeMode},
+    App, Hsla, Window,
+    component::{ActiveTheme as _, Theme, ThemeMode, button::ButtonCustomVariant},
 };
 use nova_core::tr;
 
@@ -85,4 +83,13 @@ fn set_title_bar_dark(window: &Window, dark: bool) {
             PostMessageW(hwnd, WM_NCACTIVATE, usize::from(active), 0);
         }
     }
+}
+
+/// 侧边栏最下面一行的按钮：平时和侧边栏融为一体，鼠标放上去才有底色。
+pub fn quiet(color: Hsla, cx: &App) -> ButtonCustomVariant {
+    let fill = cx.theme().foreground;
+    ButtonCustomVariant::new(cx)
+        .foreground(color)
+        .hover(fill.opacity(0.08))
+        .active(fill.opacity(0.14))
 }
