@@ -82,8 +82,8 @@ impl fmt::Display for AttachmentError {
                 "File too large: images up to 5 MB, text up to 512 KB",
             ),
             Self::Unsupported => tr(
-                "只支持 PNG、JPEG、GIF、WebP 图片和文本文件",
-                "Only PNG, JPEG, GIF and WebP images and text files are supported",
+                "只支持 PDF、Word、Excel、PPT、PNG、JPEG、GIF、WebP 图片和文本文件",
+                "Only PDF, Word, Excel, PowerPoint, PNG, JPEG, GIF, WebP and text files are supported",
             ),
         })
     }

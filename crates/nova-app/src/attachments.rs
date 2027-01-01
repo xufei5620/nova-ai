@@ -1,9 +1,16 @@
 //! 附件的读取和显示。
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs::File,
+    io::{self, Read as _},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
 use nova_core::{Attachment, AttachmentContent, AttachmentError, ImageKind, MAX_IMAGE_BYTES, tr};
+use nova_documents::{HEAD_BYTES, ReadError, is_document};
 
 /// 还没读取的附件。
 pub enum Source {
@@ -11,11 +18,30 @@ pub enum Source {
     Pasted(Image),
 }
 
+/// 读好的附件。
+pub struct Loaded {
+    pub attachment: Attachment,
+    /// 文档没有读全时的说明。
+    pub notice: Option<String>,
+}
+
+impl From<Attachment> for Loaded {
+    fn from(attachment: Attachment) -> Self {
+        Self {
+            attachment,
+            notice: None,
+        }
+    }
+}
+
 impl Source {
-    /// 在后台线程上调用：读文件和转换截图都可能较慢。
-    pub fn load(self) -> Result<Attachment, String> {
+    /// 在后台线程上调用：转换截图较慢，很长的文档可能要几十秒。
+    pub fn load(self) -> Result<Loaded, String> {
         match self {
-            Self::File(path) => read_file(path),
+            Self::File(path) => {
+                let name = file_name(&path);
+                read_file(&path, &name).map_err(|error| format!("{name}: {error}"))
+            }
             Self::Pasted(image) => {
                 let name = tr("粘贴的图片", "Pasted image");
                 // Windows 截图在剪贴板里是 BMP，各家接口都不接受。
@@ -26,27 +52,56 @@ impl Source {
                 };
                 bytes
                     .and_then(|bytes| Attachment::from_bytes(name, bytes))
+                    .map(Loaded::from)
                     .map_err(|error| format!("{name}: {error}"))
             }
         }
     }
 }
 
-/// 先看大小，避免把很大的文件读进内存。
-fn read_file(path: PathBuf) -> Result<Attachment, String> {
-    let name = path.file_name().map_or_else(
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(
         || path.display().to_string(),
-        |n| n.to_string_lossy().into(),
-    );
-    let read = || {
-        let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+        |name| name.to_string_lossy().into(),
+    )
+}
+
+/// 先看大小，避免把很大的文件读进内存。
+fn read_file(path: &Path, name: &str) -> Result<Loaded, String> {
+    let io = |error: io::Error| error.to_string();
+    let mut file = File::open(path).map_err(io)?;
+    let size = file.metadata().map_err(io)?.len();
+    let mut bytes = Vec::new();
+    let mut head = file.by_ref().take(HEAD_BYTES as u64);
+    head.read_to_end(&mut bytes).map_err(io)?;
+    if !is_document(&bytes) {
         if size > MAX_IMAGE_BYTES as u64 {
             return Err(AttachmentError::TooLarge.to_string());
         }
-        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-        Attachment::from_bytes(name.clone(), bytes).map_err(|e| e.to_string())
-    };
-    read().map_err(|error| format!("{name}: {error}"))
+        file.read_to_end(&mut bytes).map_err(io)?;
+        let attachment = Attachment::from_bytes(name, bytes).map_err(|e| e.to_string())?;
+        return Ok(attachment.into());
+    }
+    if size > nova_documents::MAX_BYTES as u64 {
+        return Err(ReadError::TooLarge.to_string());
+    }
+    file.read_to_end(&mut bytes).map_err(io)?;
+    let document = nova_documents::read(bytes).map_err(|e| e.to_string())?;
+    Ok(Loaded {
+        attachment: Attachment {
+            name: name.into(),
+            content: AttachmentContent::Text(document.text.into()),
+        },
+        notice: document.notice.map(|notice| format!("{name}: {notice}")),
+    })
+}
+
+/// 能当图片看的文件。其他文件不读内容。
+pub fn read_image(path: &Path) -> Option<Attachment> {
+    let size = path.metadata().ok()?.len();
+    let bytes = (size <= MAX_IMAGE_BYTES as u64).then(|| std::fs::read(path).ok())??;
+    let attachment = Attachment::from_bytes(file_name(path), bytes).ok()?;
+    matches!(attachment.content, AttachmentContent::Image(..)).then_some(attachment)
 }
 
 fn bmp_to_png(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -140,7 +195,7 @@ mod tests {
         let image = Image::from_bytes(ImageFormat::Bmp, bmp.into_inner());
         let item = ClipboardItem::new_image(&image);
         let source = from_clipboard(&item).unwrap().remove(0);
-        let attachment = source.load().unwrap();
+        let attachment = source.load().unwrap().attachment;
         assert!(matches!(
             attachment.content,
             AttachmentContent::Image(ImageKind::Png, _)

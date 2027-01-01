@@ -47,7 +47,7 @@ use super::{
     steps,
 };
 use crate::{
-    attachments::{ImageCache, Source, from_clipboard},
+    attachments::{ImageCache, Source, from_clipboard, read_image},
     composer::{Worker, composer, send_button, stop_button, worker_picker},
     handoff,
     reply_text::shown,
@@ -131,11 +131,9 @@ enum Attached {
 impl Attached {
     /// 在后台线程上调用。能当图片看的读进来，其余只记位置。
     fn from_path(path: PathBuf) -> Self {
-        match Source::File(path.clone()).load() {
-            Ok(attachment) if matches!(attachment.content, AttachmentContent::Image(..)) => {
-                Self::Content(attachment)
-            }
-            _ => Self::File(path),
+        match read_image(&path) {
+            Some(image) => Self::Content(image),
+            None => Self::File(path),
         }
     }
 
@@ -608,7 +606,7 @@ impl AgentView {
                     .filter_map(|item| match item {
                         Attached::Content(attachment) => Some(attachment),
                         // 聊天看不到电脑上的文件，能读成文字的带过去。
-                        Attached::File(path) => Source::File(path).load().ok(),
+                        Attached::File(path) => Some(Source::File(path).load().ok()?.attachment),
                     })
                     .collect();
                 self.input
@@ -783,7 +781,7 @@ impl AgentView {
                 .background_spawn(async move {
                     let load = |source| match source {
                         Source::File(path) => Ok(Attached::from_path(path)),
-                        pasted => pasted.load().map(Attached::Content),
+                        pasted => pasted.load().map(|l| Attached::Content(l.attachment)),
                     };
                     sources.into_iter().map(load).collect::<Vec<_>>()
                 })
