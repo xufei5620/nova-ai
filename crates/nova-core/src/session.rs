@@ -79,6 +79,31 @@ impl ChatSession {
         true
     }
 
+    /// 只保留前 `len` 条消息，用于编辑后重发。正在生成时不接受。
+    pub fn truncate(&mut self, len: usize) -> bool {
+        if self.is_streaming() {
+            return false;
+        }
+        self.messages.truncate(len);
+        true
+    }
+
+    /// 清空最后一条回复，准备重新生成。
+    pub fn regenerate(&mut self) -> bool {
+        match self.messages.last_mut() {
+            Some(last)
+                if last.role == Role::Assistant && last.status != MessageStatus::Streaming =>
+            {
+                *last = Message {
+                    status: MessageStatus::Streaming,
+                    ..Message::assistant("")
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// 应用后端事件。停止之后才到的事件会被忽略。
     pub fn apply(&mut self, event: SessionEvent) {
         let Some(message) = self.streaming_mut() else {
@@ -124,6 +149,23 @@ mod tests {
             session.messages(),
             [Message::user("你好"), Message::assistant("你好！")]
         );
+    }
+
+    #[test]
+    fn regenerates_only_a_finished_reply() {
+        let mut session = ChatSession::with_history(vec![Message::user("一")]);
+        assert!(!session.regenerate());
+        session.messages.push(Message::assistant("旧"));
+        assert!(session.regenerate());
+        assert_eq!(session.messages()[1].text, "");
+        assert!(
+            !session.regenerate() && !session.truncate(0),
+            "生成中不能改动"
+        );
+        session.apply(SessionEvent::TextDelta("新".into()));
+        session.apply(SessionEvent::Completed);
+        assert!(session.truncate(0));
+        assert!(session.messages().is_empty());
     }
 
     #[test]

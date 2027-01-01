@@ -1,6 +1,6 @@
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _,
+        ActiveTheme as _, Disableable as _, Selectable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
     },
@@ -10,12 +10,13 @@ use gpui_kit::{
 use nova_providers::{ConfigError, ProviderConfig};
 use nova_store::{Store, load_api_key, save_api_key};
 
-use crate::model::SharedConfig;
+use crate::{model::SharedConfig, theme::ThemeChoice};
 
 const DEFAULT_BASE_URL: &str = "https://api.deepseek.com";
 const DEFAULT_MODEL: &str = "deepseek-flash";
 const BASE_URL: &str = "base_url";
 const MODEL: &str = "model";
+const THEME: &str = "theme";
 
 pub enum SettingsEvent {
     /// 启动时读完了已存的设置，`true` 表示可以直接使用。
@@ -29,6 +30,7 @@ pub struct SettingsView {
     base_url: Entity<InputState>,
     model: Entity<InputState>,
     api_key: Entity<InputState>,
+    theme: ThemeChoice,
     saving: bool,
     error: Option<SharedString>,
 }
@@ -52,16 +54,26 @@ impl SettingsView {
                     .masked(true)
                     .placeholder("已保存过的可以留空")
             }),
+            theme: ThemeChoice::default(),
             saving: false,
             error: None,
         };
         this.load(window, cx);
+        cx.observe_window_appearance(window, |this, window, cx| this.theme.apply(window, cx))
+            .detach();
         this
     }
 
     fn load(&self, window: &mut Window, cx: &mut Context<Self>) {
         let (url, model) = (self.store.setting(BASE_URL), self.store.setting(MODEL));
+        let theme = self.store.setting(THEME);
         cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(key))) = theme.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.theme = ThemeChoice::from_key(&key);
+                    this.theme.apply(window, cx);
+                });
+            }
             let url = url.await.ok().and_then(Result::ok).flatten();
             let model = model.await.ok().and_then(Result::ok).flatten();
             let (url, model) = (
@@ -89,6 +101,13 @@ impl SettingsView {
             });
         })
         .detach();
+    }
+
+    fn set_theme(&mut self, theme: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme = theme;
+        theme.apply(window, cx);
+        drop(self.store.set_setting(THEME, theme.key().into()));
+        cx.notify();
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -159,6 +178,20 @@ impl Render for SettingsView {
             .flex_col()
             .gap_4()
             .max_w(px(560.))
+            .child(div().text_xl().child("外观"))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(ThemeChoice::ALL.into_iter().map(|theme| {
+                        Button::new(theme.key())
+                            .label(theme.label())
+                            .selected(theme == self.theme)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_theme(theme, window, cx)
+                            }))
+                    })),
+            )
             .child(div().text_xl().child("模型设置"))
             .child(field("接口地址", Input::new(&self.base_url)))
             .child(field("模型名称", Input::new(&self.model)))

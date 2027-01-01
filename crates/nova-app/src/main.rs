@@ -3,6 +3,7 @@
 mod chat_view;
 mod model;
 mod settings_view;
+mod theme;
 mod workspace;
 
 use std::{error::Error, rc::Rc};
@@ -34,6 +35,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
             let config = SharedConfig::default();
             // 设置 NOVA_DEMO 后使用本地演示模型，方便不联网调试界面。
             let backend: Rc<dyn Backend> = if std::env::var_os("NOVA_DEMO").is_some() {

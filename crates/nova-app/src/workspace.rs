@@ -2,8 +2,11 @@ use std::{collections::HashMap, rc::Rc};
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Selectable as _,
-        button::{Button, ButtonVariants as _},
+        ActiveTheme as _, IconName, Selectable as _, WindowExt as _,
+        button::{Button, ButtonVariant, ButtonVariants as _},
+        dialog::{DialogAction, DialogFooter},
+        input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu as _, PopupMenuItem},
     },
     prelude::*,
     *,
@@ -21,6 +24,9 @@ pub struct Workspace {
     backend: Rc<dyn Backend>,
     store: Store,
     sessions: Vec<SessionSummary>,
+    search: Entity<InputState>,
+    /// 搜索结果。没有搜索词时为空，显示全部会话。
+    found: Option<Vec<SessionSummary>>,
     /// 打开过的会话一直保留，切走后回复继续在后台生成。
     chats: HashMap<String, Entity<ChatView>>,
     active: String,
@@ -47,7 +53,16 @@ impl Workspace {
             cx.notify();
         })
         .detach();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索对话"));
+        cx.subscribe(&search, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.run_search(cx);
+            }
+        })
+        .detach();
         let mut this = Self {
+            search,
+            found: None,
             backend,
             store,
             sessions: Vec::new(),
@@ -82,6 +97,117 @@ impl Workspace {
             });
         })
         .detach();
+    }
+
+    fn run_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().trim().to_string();
+        if query.is_empty() {
+            self.found = None;
+            cx.notify();
+            return;
+        }
+        let found = self.store.search(&query);
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = found.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                // 等结果时搜索词可能又变了，旧结果不再显示。
+                if this.search.read(cx).value().trim() != query {
+                    return;
+                }
+                match result {
+                    Ok(found) => this.found = Some(found),
+                    Err(error) => this.notice = Some(format!("搜索失败：{error}").into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn rename(&mut self, id: &str, title: String, cx: &mut Context<Self>) {
+        for list in [Some(&mut self.sessions), self.found.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(session) = list.iter_mut().find(|s| s.id == id) {
+                session.title = title.clone();
+            }
+        }
+        drop(self.store.rename_session(id, title));
+        cx.notify();
+    }
+
+    fn delete(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // 先停止生成并移除界面，之后不会再有写入；删除排在已提交的写入后面。
+        if let Some(chat) = self.chats.remove(id) {
+            chat.update(cx, |chat, cx| chat.stop(cx));
+        }
+        self.sessions.retain(|s| s.id != id);
+        if let Some(found) = &mut self.found {
+            found.retain(|s| s.id != id);
+        }
+        drop(self.store.delete_session(id));
+        if self.active == id {
+            self.active.clear();
+            self.new_chat(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn open_rename_dialog(
+        this: &WeakEntity<Self>,
+        session: &SessionSummary,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let title = session.title.clone();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
+        let (this, id) = (this.clone(), session.id.clone());
+        let focus = input.clone();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (this, id, value) = (this.clone(), id.clone(), input.clone());
+            dialog
+                .title("重命名对话")
+                .child(Input::new(&input).id("title").aria_label("对话名称"))
+                .footer(
+                    DialogFooter::new().child(
+                        DialogAction::new()
+                            .child(Button::new("confirm-rename").primary().label("保存")),
+                    ),
+                )
+                .on_ok(move |_, _, cx| {
+                    let title = value.read(cx).value().trim().to_string();
+                    if title.is_empty() {
+                        return false;
+                    }
+                    let _ = this.update(cx, |this, cx| this.rename(&id, title, cx));
+                    true
+                })
+        });
+        focus.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn open_delete_dialog(
+        this: &WeakEntity<Self>,
+        session: &SessionSummary,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (this, session) = (this.clone(), session.clone());
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, id) = (this.clone(), session.id.clone());
+            alert
+                .title("删除这个对话？")
+                .description(format!("“{}”会被永久删除，无法恢复。", session.title))
+                .show_cancel(true)
+                .cancel_text("取消")
+                .ok_text("删除")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.delete(&id, window, cx));
+                    true
+                })
+        });
     }
 
     fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -147,8 +273,11 @@ impl Workspace {
     fn on_chat_event(&mut self, _: Entity<ChatView>, event: &ChatEvent, cx: &mut Context<Self>) {
         match event {
             ChatEvent::Sent(session) => {
-                self.sessions.retain(|s| s.id != session.id);
-                self.sessions.insert(0, session.clone());
+                // 已有的会话只移到最前，保留用户改过的名字。
+                let known = self.sessions.iter().position(|s| s.id == session.id);
+                let entry = known.map(|index| self.sessions.remove(index));
+                self.sessions
+                    .insert(0, entry.unwrap_or_else(|| session.clone()));
             }
             ChatEvent::SaveFailed(error) => {
                 self.notice = Some(format!("对话没有保存成功：{error}").into());
@@ -160,24 +289,57 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sessions =
-            self.sessions.iter().enumerate().map(|(index, session)| {
+        let listed = self.found.as_ref().unwrap_or(&self.sessions);
+        let empty = self.found.is_some() && listed.is_empty();
+        let sessions: Vec<_> = listed
+            .iter()
+            .enumerate()
+            .map(|(index, session)| {
                 let id = session.id.clone();
-                Button::new(("session", index))
-                    .ghost()
-                    .w_full()
-                    .justify_start()
-                    .selected(!self.show_settings && session.id == self.active)
+                let (this, menu_session) = (cx.weak_entity(), session.clone());
+                div()
+                    .flex()
+                    .items_center()
                     .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .child(SharedString::from(session.title.clone())),
+                        Button::new(("session", index))
+                            .ghost()
+                            .flex_1()
+                            .min_w_0()
+                            .justify_start()
+                            .selected(!self.show_settings && session.id == self.active)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .child(SharedString::from(session.title.clone())),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_session(id.clone(), window, cx)
+                            })),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_session(id.clone(), window, cx)
-                    }))
-            });
+                    .child(
+                        Button::new(("session-menu", index))
+                            .ghost()
+                            .icon(IconName::Ellipsis)
+                            .tooltip("更多操作")
+                            .dropdown_menu(move |menu, _, _| {
+                                let (rename, delete) = (this.clone(), this.clone());
+                                let (to_rename, to_delete) =
+                                    (menu_session.clone(), menu_session.clone());
+                                menu.item(PopupMenuItem::new("重命名").on_click(
+                                    move |_, window, cx| {
+                                        Self::open_rename_dialog(&rename, &to_rename, window, cx)
+                                    },
+                                ))
+                                .item(
+                                    PopupMenuItem::new("删除").on_click(move |_, window, cx| {
+                                        Self::open_delete_dialog(&delete, &to_delete, window, cx)
+                                    }),
+                                )
+                            }),
+                    )
+            })
+            .collect();
         let sidebar = div()
             .w(px(240.))
             .flex_none()
@@ -195,6 +357,19 @@ impl Render for Workspace {
                     .label("新对话")
                     .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx))),
             )
+            .child(
+                Input::new(&self.search)
+                    .id("search")
+                    .cleanable(true)
+                    .aria_label("搜索对话"),
+            )
+            .children(empty.then(|| {
+                div()
+                    .px_3()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("没有找到")
+            }))
             .child(
                 div()
                     .id("sessions")
@@ -319,5 +494,58 @@ mod tests {
         view.read_with(cx, |view, _| {
             assert_eq!(view.active, fresh, "空会话不重复新建")
         });
+    }
+    #[gpui_kit::test]
+    fn searches_renames_and_deletes(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let store = Store::in_memory().unwrap();
+        for id in ["a", "b"] {
+            drop(store.create_session(SessionSummary {
+                id: id.into(),
+                title: format!("会话 {id}"),
+            }));
+            drop(store.save_message(id, 0, &Message::user(format!("内容 {id}"))));
+        }
+        let (window, view) = open(store.clone(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 2)
+        });
+        let search = |text: &str, cx: &mut TestAppContext| {
+            let text = text.to_string();
+            cx.update_window(window.into(), |_, window, cx| {
+                let input = view.read(cx).search.clone();
+                input.update(cx, |input, cx| input.set_value(text, window, cx));
+                view.update(cx, |view, cx| view.run_search(cx));
+            })
+            .unwrap();
+        };
+        search("内容 a", cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| {
+                view.found.as_ref().is_some_and(|found| found.len() == 1)
+            })
+        });
+        view.update(cx, |view, cx| view.rename("a", "新名字".into(), cx));
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.found.as_ref().unwrap()[0].title, "新名字");
+        });
+        search("", cx);
+        view.read_with(cx, |view, _| assert!(view.found.is_none()));
+
+        click(window.into(), ("session", 1usize), cx);
+        wait(cx, |cx| view.read_with(cx, |view, _| view.active == "a"));
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.delete("a", window, cx));
+        })
+        .unwrap();
+        view.read_with(cx, |view, _| {
+            assert_ne!(view.active, "a");
+            assert!(view.chats.contains_key(&view.active));
+            assert_eq!(view.sessions.len(), 1);
+        });
+        let left = futures_executor::block_on(store.sessions())
+            .unwrap()
+            .unwrap();
+        assert_eq!(left.len(), 1);
     }
 }

@@ -7,8 +7,9 @@ use std::{
 use futures_util::{FutureExt as _, StreamExt as _};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _,
+        ActiveTheme as _, Disableable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
+        clipboard::Clipboard,
         input::{InputEvent, Textarea, TextareaState},
         message_scroller::{MessageScroller, MessageScrollerState},
         text::{TextView, TextViewState},
@@ -42,6 +43,8 @@ pub struct ChatView {
     rendered: Vec<Option<Entity<TextViewState>>>,
     expanded_reasoning: HashSet<usize>,
     last_saved: Instant,
+    /// 正在编辑的用户消息。发送后替换它和后面的全部内容。
+    editing: Option<usize>,
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     /// 丢弃即取消：流随任务一起释放，后端随之停止。
@@ -78,6 +81,7 @@ impl ChatView {
             rendered: vec![None; count],
             expanded_reasoning: HashSet::new(),
             last_saved: Instant::now(),
+            editing: None,
             input,
             scroller: cx.new(|cx| {
                 let mut state = MessageScrollerState::new(count, cx);
@@ -111,6 +115,12 @@ impl ChatView {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value();
+        if text.trim().is_empty() || self.session.is_streaming() {
+            return;
+        }
+        if let Some(index) = self.editing.take() {
+            self.truncate(index, cx);
+        }
         if !self.session.submit(&text) {
             return;
         }
@@ -134,6 +144,57 @@ impl ChatView {
         self.save(count - 1, cx);
         cx.emit(ChatEvent::Sent(summary));
 
+        self.start_reply(cx);
+    }
+
+    fn truncate(&mut self, len: usize, cx: &mut Context<Self>) {
+        let old = self.session.messages().len();
+        if !self.session.truncate(len) {
+            return;
+        }
+        self.rendered.truncate(len);
+        self.expanded_reasoning.retain(|index| *index < len);
+        self.scroller
+            .update(cx, |scroller, cx| scroller.splice(len..old, 0, cx));
+        drop(self.store.truncate_messages(&self.id, len));
+    }
+
+    fn regenerate(&mut self, cx: &mut Context<Self>) {
+        if self.editing.is_some() || !self.session.regenerate() {
+            return;
+        }
+        let index = self.session.messages().len() - 1;
+        self.rendered[index] = None;
+        self.expanded_reasoning.remove(&index);
+        self.save(index, cx);
+        self.remeasure(index, cx);
+        self.start_reply(cx);
+    }
+
+    fn start_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.is_streaming() {
+            return;
+        }
+        let text = self.session.messages()[index].text.clone();
+        self.editing = Some(index);
+        self.input.update(cx, |input, cx| {
+            let end = text.len();
+            input.set_value(text, window, cx);
+            input.set_selected_range(end..end, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing = None;
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    /// 为末尾的空回复请求内容。
+    fn start_reply(&mut self, cx: &mut Context<Self>) {
         let history = self.session.messages();
         let mut events = self.backend.start(&history[..history.len() - 1]);
         self.reply = Some(cx.spawn(async move |this, cx| {
@@ -183,7 +244,10 @@ impl ChatView {
         line.chars().take(TITLE_CHARS).collect()
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    pub fn stop(&mut self, cx: &mut Context<Self>) {
+        if !self.session.is_streaming() {
+            return;
+        }
         self.reply = None;
         self.session.stop();
         if let Some(index) = self.session.messages().len().checked_sub(1) {
@@ -231,6 +295,16 @@ impl ChatView {
                         .bg(cx.theme().secondary)
                         .child(SharedString::from(message.text.clone())),
                 )
+                .child(
+                    Button::new(("edit", index))
+                        .ghost()
+                        .small()
+                        .label("编辑")
+                        .disabled(self.session.is_streaming())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.start_edit(index, window, cx)
+                        })),
+                )
                 .into_any_element();
         }
         let note = match &message.status {
@@ -265,16 +339,42 @@ impl ChatView {
                     this.child(SharedString::from(message.reasoning.clone()))
                 })
         });
+        let finished = message.status != MessageStatus::Streaming;
+        let last = index + 1 == self.session.messages().len();
+        let actions = finished.then(|| {
+            div()
+                .flex()
+                .gap_1()
+                .when(!message.text.is_empty(), |this| {
+                    this.child(Clipboard::new(("copy", index)).value(message.text.clone()))
+                })
+                .when(last, |this| {
+                    this.child(
+                        Button::new("regenerate")
+                            .ghost()
+                            .small()
+                            .label("重新生成")
+                            .on_click(cx.listener(|this, _, _, cx| this.regenerate(cx))),
+                    )
+                })
+        });
         let text = self.rendered[index]
             .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&message.text, cx)));
         row.children(reasoning)
-            .child(TextView::new(text).selectable(true))
+            .child(
+                TextView::new(text)
+                    .selectable(true)
+                    .code_block_actions(|block, _, _| {
+                        Clipboard::new("copy-code").value(block.code())
+                    }),
+            )
             .children(note.map(|note| {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(note)
             }))
+            .children(actions)
             .into_any_element()
     }
 }
@@ -309,6 +409,28 @@ impl Render for ChatView {
                     .size_full(),
                 ),
             )
+            .children(self.editing.map(|_| {
+                div()
+                    .w_full()
+                    .max_w(px(760.))
+                    .mx_auto()
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("正在编辑：发送后，这条消息之后的内容会被替换")
+                    .child(
+                        Button::new("cancel-edit")
+                            .ghost()
+                            .small()
+                            .label("取消")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
+                            ),
+                    )
+            }))
             .child(
                 div()
                     .w_full()
@@ -338,7 +460,7 @@ mod tests {
     use nova_core::{
         Backend, EventSender, EventStream, Message, MessageStatus, SessionEvent, event_channel,
     };
-    use nova_store::Store;
+    use nova_store::{SessionSummary, Store};
 
     // 不能用 `super::*`：它会带入 GPUI 的 `test` 宏，遮蔽标准库的 `#[test]`。
     use super::{ChatView, FRAME};
@@ -380,6 +502,16 @@ mod tests {
         cx.update(gpui_kit::init);
         let backend = Rc::new(ManualBackend::default());
         let store = Store::in_memory().unwrap();
+        if !messages.is_empty() {
+            drop(store.create_session(SessionSummary {
+                id: "s".into(),
+                title: "一".into(),
+            }));
+            for (index, message) in messages.iter().enumerate() {
+                drop(store.save_message("s", index, message));
+            }
+            assert_eq!(saved(&store), messages);
+        }
         let mut view = None;
         let window = cx.add_window(|window, cx| {
             let (backend, store) = (backend.clone(), store.clone());
@@ -466,6 +598,74 @@ mod tests {
         })
         .unwrap();
         view.read_with(cx, |view, _| assert!(view.expanded_reasoning.contains(&1)));
+    }
+
+    #[gpui_kit::test]
+    fn editing_replaces_later_messages(cx: &mut TestAppContext) {
+        let history = vec![
+            Message::user("一"),
+            Message::assistant("答一"),
+            Message::user("二"),
+            Message::assistant("答二"),
+        ];
+        let Fixture {
+            window,
+            view,
+            backend,
+            store,
+        } = open(history, cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("edit", 2usize), cx);
+            window.render_frame(cx);
+            window.click("cancel-edit", cx);
+        })
+        .unwrap();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.session.messages().len(), 4, "取消后不变");
+            assert_eq!(view.input.read(cx).value(), "");
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(("edit", 0usize), cx);
+        })
+        .unwrap();
+        type_and_enter(window, "改", cx);
+        assert_eq!(backend.0.borrow()[0].0, [Message::user("一改")]);
+        assert_eq!(saved(&store).len(), 2);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.scroller.read(cx).item_count(), 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn regenerate_replaces_the_last_reply(cx: &mut TestAppContext) {
+        let history = vec![Message::user("一"), Message::assistant("旧")];
+        let Fixture {
+            window,
+            backend,
+            store,
+            ..
+        } = open(history, cx);
+        // Markdown 在后台解析，解析完按钮位置才固定。
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("regenerate", cx);
+        })
+        .unwrap();
+        assert_eq!(backend.0.borrow()[0].0, [Message::user("一")]);
+        backend.emit(SessionEvent::TextDelta("新".into()));
+        backend.emit(SessionEvent::Completed);
+        settle(cx);
+        assert_eq!(
+            saved(&store),
+            [Message::user("一"), Message::assistant("新")],
+            "只重写回复"
+        );
     }
 
     #[gpui_kit::test]

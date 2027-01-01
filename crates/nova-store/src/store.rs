@@ -115,6 +115,71 @@ impl Store {
         })
     }
 
+    /// 删除第 `from` 条及之后的消息。
+    pub fn truncate_messages(
+        &self,
+        session: &str,
+        from: usize,
+    ) -> oneshot::Receiver<Result<(), Error>> {
+        let session = session.to_string();
+        self.run(move |db| {
+            db.execute(
+                "DELETE FROM messages WHERE session = ?1 AND idx >= ?2",
+                params![session, from as i64],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn rename_session(
+        &self,
+        session: &str,
+        title: String,
+    ) -> oneshot::Receiver<Result<(), Error>> {
+        let session = session.to_string();
+        self.run(move |db| {
+            db.execute(
+                "UPDATE sessions SET title = ?2 WHERE id = ?1",
+                params![session, title],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_session(&self, session: &str) -> oneshot::Receiver<Result<(), Error>> {
+        let session = session.to_string();
+        self.run(move |db| {
+            let tx = db.transaction()?;
+            tx.execute("DELETE FROM messages WHERE session = ?1", params![session])?;
+            tx.execute("DELETE FROM sessions WHERE id = ?1", params![session])?;
+            tx.commit()
+        })
+    }
+
+    /// 在标题和消息正文里查找，不区分英文大小写。
+    pub fn search(&self, query: &str) -> oneshot::Receiver<Result<Vec<SessionSummary>, Error>> {
+        let escaped = query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        self.run(move |db| {
+            db.prepare(
+                "SELECT id, title FROM sessions
+                 WHERE title LIKE ?1 ESCAPE '\\' OR id IN
+                     (SELECT session FROM messages WHERE text LIKE ?1 ESCAPE '\\')
+                 ORDER BY updated DESC",
+            )?
+            .query_map(params![pattern], |row| {
+                Ok(SessionSummary {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                })
+            })?
+            .collect()
+        })
+    }
+
     /// 上次退出时还在生成的回复，读出来是“已停止”。
     pub fn messages(&self, session: &str) -> oneshot::Receiver<Result<Vec<Message>, Error>> {
         let session = session.to_string();
@@ -261,6 +326,33 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn searches_renames_truncates_and_deletes() {
+        let store = Store::in_memory().unwrap();
+        for id in ["a", "b"] {
+            drop(store.create_session(summary(id)));
+        }
+        drop(store.save_message("a", 0, &Message::user("进度 100% Done")));
+        drop(store.save_message("a", 1, &Message::assistant("好的")));
+        drop(store.save_message("b", 0, &Message::user("进度 1000")));
+        let search = |query: &str| {
+            let found = block_on(store.search(query)).unwrap().unwrap();
+            found.into_iter().map(|s| s.id).collect::<Vec<_>>()
+        };
+        assert_eq!(search("进度"), ["b", "a"]);
+        assert_eq!(search("100%"), ["a"]);
+        assert_eq!(search("done"), ["a"]);
+        assert_eq!(search("标题 b"), ["b"]);
+
+        drop(store.rename_session("b", "新名字".into()));
+        assert_eq!(search("新名字"), ["b"]);
+        drop(store.truncate_messages("a", 1));
+        assert_eq!(block_on(store.messages("a")).unwrap().unwrap().len(), 1);
+        drop(store.delete_session("a"));
+        assert!(block_on(store.messages("a")).unwrap().unwrap().is_empty());
+        assert_eq!(block_on(store.sessions()).unwrap().unwrap().len(), 1);
     }
 
     #[test]

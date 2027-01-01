@@ -2,7 +2,7 @@
 
 纯 Rust 编写的 AI 桌面应用，界面使用 [GPUI Kit](https://github.com/longbridge/gpui-kit)，先支持 Windows。
 
-目前可以连接 DeepSeek 或其他 OpenAI 兼容接口聊天，会话保存在本机。
+目前可以连接 DeepSeek 或其他 OpenAI 兼容接口聊天，支持重新生成、编辑后重发、代码高亮、会话搜索和明暗主题。会话保存在本机。
 
 ## 运行
 
