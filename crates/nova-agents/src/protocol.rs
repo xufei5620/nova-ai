@@ -34,6 +34,8 @@ pub enum AgentEvent {
     Plan(Vec<PlanStep>),
     Permission(PermissionRequest),
     Question(QuestionRequest),
+    /// 它自己提供的命令和技能，随时可能更新，每次都是完整的列表。
+    Commands(Vec<SlashCommand>),
     /// 智能体撤回了一个审批或提问，不用再回答。
     Withdrawn(u64),
     /// 开始处理一条消息。排队的消息轮到时也会有。
@@ -217,6 +219,31 @@ impl Prompt {
             });
         }
         blocks
+    }
+}
+
+/// 一个命令或技能。用法是把 [`SlashCommand::prefix`] 写在消息最前面。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashCommand {
+    /// 不带斜杠。技能可能以 `$` 开头。
+    pub name: String,
+    pub description: String,
+    /// 后面要跟什么内容。为空表示不需要。
+    pub hint: String,
+}
+
+impl SlashCommand {
+    /// Codex 的技能直接写 `$名字`，其余都以斜杠开头。
+    pub fn prefix(&self) -> String {
+        if self.is_skill() {
+            self.name.clone()
+        } else {
+            format!("/{}", self.name)
+        }
+    }
+
+    pub fn is_skill(&self) -> bool {
+        self.name.starts_with('$')
     }
 }
 
@@ -495,6 +522,18 @@ pub(crate) fn session_update(update: &Value) -> Option<AgentEvent> {
             used: update["used"].as_u64()?,
             size: update["size"].as_u64().filter(|size| *size > 0)?,
         },
+        "available_commands_update" => AgentEvent::Commands(
+            update["availableCommands"]
+                .as_array()?
+                .iter()
+                .map(|command| SlashCommand {
+                    name: text(&command["name"]),
+                    description: text(&command["description"]),
+                    hint: text(&command["input"]["hint"]),
+                })
+                .filter(|command| !command.name.is_empty())
+                .collect(),
+        ),
         "config_option_update" => AgentEvent::Options(config_options(update)),
         _ => return None,
     })

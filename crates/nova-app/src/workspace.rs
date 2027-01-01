@@ -506,6 +506,19 @@ impl Workspace {
             AgentEventKind::SwitchToChat { text, attachments } => {
                 self.switch_to_chat(text.clone(), attachments.clone(), window, cx)
             }
+            AgentEventKind::HandOff { kind, folder, text } => {
+                // 原来的会话不动，在同一个文件夹里开新的。
+                let empty = self.unused(self.agents.keys());
+                if let Some(id) = empty.filter(|id| !self.agents[id].read(cx).has_draft(cx)) {
+                    self.agents.remove(&id);
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                self.show_agent(id, None, folder.clone(), window, cx);
+                self.agents[&self.active].update(cx, |agent, cx| {
+                    agent.set_kind(*kind, cx);
+                    agent.set_draft(text.clone(), Vec::new(), window, cx);
+                });
+            }
             AgentEventKind::Record(record) => {
                 self.agent_records.insert(id.into(), record.clone());
             }
