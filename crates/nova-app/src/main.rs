@@ -5,6 +5,7 @@ mod attachments;
 mod brand;
 mod chat_view;
 mod composer;
+mod handoff;
 mod hotkey;
 mod language;
 mod model;

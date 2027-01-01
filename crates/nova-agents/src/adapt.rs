@@ -52,6 +52,14 @@ impl Mode {
             Self::Unrestricted => "bypassPermissions",
         }
     }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ask => "Always ask",
+            Self::AcceptEdits => "Accept edits",
+            Self::Unrestricted => "Bypass permissions",
+        }
+    }
 }
 
 impl Adapter {
@@ -95,7 +103,7 @@ impl Adapter {
                         .into_iter()
                         .map(|mode| ConfigChoice {
                             value: mode.value().into(),
-                            name: mode.value().into(),
+                            name: mode.name().into(),
                             description: String::new(),
                         })
                         .collect(),
@@ -204,6 +212,10 @@ impl Adapter {
             }
             Some("session/update") => {
                 let update = &mut message["params"]["update"];
+                if let Some(commands) = update["availableCommands"].as_array_mut() {
+                    // 权限方式由 Nova 管，用这个命令也不会真的放行。
+                    commands.retain(|command| command["name"] != "always-approve");
+                }
                 if let Some(path) = update["rawOutput"]["Entered"]["plan_file_path"].as_str() {
                     self.plan_file = Some(path.into());
                 }

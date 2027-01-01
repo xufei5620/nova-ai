@@ -19,6 +19,8 @@ use nova_update::{
     Channel, Download, Event, Found, Instances, Pending, Update, Updater, idle_time,
 };
 
+use crate::theme::quiet;
+
 const CHANNEL: &str = "update_channel";
 const MODE: &str = "update_mode";
 const CHECK_INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
@@ -141,7 +143,8 @@ pub fn blocked(cx: &App) -> bool {
 pub fn sidebar_button(cx: &App) -> Option<Button> {
     let updates = get(cx)?;
     let this = updates.read(cx);
-    let button = Button::new("sidebar-update").primary();
+    // 只用颜色提醒。
+    let button = Button::new("sidebar-update").custom(quiet(cx.theme().info, cx));
     if this.install_when_ready {
         let text = tr("正在下载新版本…", "Downloading the update…");
         return Some(button.icon(IconName::Download).loading(true).tooltip(text));

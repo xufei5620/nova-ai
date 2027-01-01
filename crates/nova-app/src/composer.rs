@@ -77,7 +77,7 @@ impl Worker {
     }
 }
 
-/// 发第一条消息之前，选择由谁来做。
+/// 选择由谁来做。开始之后再换，会开一个新会话。
 pub fn worker_picker(
     current: Worker,
     choose: impl Fn(Worker, &mut Window, &mut App) + Clone + 'static,

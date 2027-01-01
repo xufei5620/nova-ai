@@ -26,6 +26,7 @@ use nova_store::{SessionSummary, Store};
 use crate::{
     attachments::{ImageCache, Source, from_clipboard},
     composer::{Worker, composer, send_button, stop_button, worker_picker},
+    handoff,
     model_menu::ModelMenu,
     reply_text::shown,
     settings_view::direct_warning,
@@ -56,7 +57,7 @@ pub enum ChatEvent {
         from: String,
         to: String,
     },
-    /// 还没发消息就改由 Claude Code 或 Codex 来做，带上已经输入的内容。
+    /// 改由 Claude Code 或 Codex 来做，带上已经输入的内容。已经聊过的，也带上最后一轮。
     SwitchToAgent {
         kind: AgentKind,
         text: String,
@@ -165,7 +166,17 @@ impl ChatView {
     }
 
     fn switch_to(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().to_string();
+        let mut text = self.input.read(cx).value().to_string();
+        let messages = self.session.messages();
+        if !messages.is_empty() {
+            let of = |role| {
+                let messages = messages.iter().filter(move |message| message.role == role);
+                messages.map(|message| message.text.as_str())
+            };
+            let requests: Vec<_> = of(Role::User).collect();
+            let reply = of(Role::Assistant).next_back().unwrap_or_default();
+            text = handoff::text(&requests, reply, &[], text.trim());
+        }
         let attachments = std::mem::take(&mut self.attachments);
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -758,15 +769,13 @@ impl Render for ChatView {
             .on_click(cx.listener(|this, _, window, cx| this.pick_files(window, cx)));
         let mut left = vec![attach.into_any_element()];
         let fresh = self.session.messages().is_empty();
-        if fresh {
-            let this = cx.weak_entity();
-            let picker = worker_picker(Worker::Chat, move |worker, window, cx| {
-                if let Worker::Agent(kind) = worker {
-                    let _ = this.update(cx, |this, cx| this.switch_to(kind, window, cx));
-                }
-            });
-            left.push(picker.into_any_element());
-        }
+        let this = cx.weak_entity();
+        let picker = worker_picker(Worker::Chat, move |worker, window, cx| {
+            if let Worker::Agent(kind) = worker {
+                let _ = this.update(cx, |this, cx| this.switch_to(kind, window, cx));
+            }
+        });
+        left.push(picker.into_any_element());
         let models = self.models.as_ref().map(ModelMenu::button);
         let right = models.into_iter().chain([action.into_any_element()]);
         let attached = (!pending.is_empty() || self.attachment_error.is_some()).then(|| {
