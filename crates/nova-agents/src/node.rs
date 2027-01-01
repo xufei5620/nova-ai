@@ -169,7 +169,7 @@ pub(crate) fn download(root: &Path, progress: &dyn Fn(u8)) -> Result<(), String>
 }
 
 /// 存到文件，返回内容的 SHA-256。
-fn fetch(
+pub(crate) fn fetch(
     url: &str,
     path: &Path,
     progress: &dyn Fn(u8),
@@ -210,6 +210,10 @@ fn extract(archive: &Path, target: &Path) -> io::Result<()> {
         let mut zip = zip::ZipArchive::new(io::BufReader::new(fs::File::open(archive)?))?;
         return Ok(zip.extract(target)?);
     }
+    untar(archive, target)
+}
+
+pub(crate) fn untar(archive: &Path, target: &Path) -> io::Result<()> {
     let output = process::run(
         Command::new("tar")
             .arg("-xzf")

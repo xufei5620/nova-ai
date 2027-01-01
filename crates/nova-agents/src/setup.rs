@@ -11,7 +11,7 @@ use nova_core::tr;
 
 use crate::{
     AgentKind, guard,
-    kind::GUARD,
+    kind::{Download, GUARD},
     node::{self, Node, PROBE_TIMEOUT, find_program, parse_version},
     process, proxy,
 };
@@ -131,6 +131,12 @@ pub fn check(kind: AgentKind, root: &Path) -> Setup {
             return Setup::Ready(command);
         }
     }
+    if tool.download.is_some() {
+        return Setup::NeedsInstall {
+            reuse: false,
+            node: false,
+        };
+    }
     let usable = node.is_some_and(|node| node.npm().is_some());
     if !usable && !node::can_download() {
         return Setup::NodeMissing;
@@ -174,6 +180,84 @@ pub fn install(
     reuse: bool,
     progress: &dyn Fn(InstallStep),
 ) -> Result<(), String> {
+    let target = install_dir(kind, root, reuse);
+    // 先装到临时文件夹，成功后再改名，中断的下载不会被当成装好的。
+    let partial = target.with_extension("partial");
+    let result = match kind.tool().download {
+        Some(download) => {
+            progress(InstallStep::Connector);
+            fetch_program(kind, &download, &partial)
+        }
+        None => install_package(kind, root, reuse, &partial, progress),
+    };
+    if let Err(error) = result {
+        let _ = fs::remove_dir_all(&partial);
+        return Err(error);
+    }
+    let publish = || -> io::Result<()> {
+        arguments(kind, &partial)?;
+        if target.exists() {
+            fs::remove_dir_all(&target)?;
+        }
+        process::rename(&partial, &target)
+    };
+    publish().map_err(|error| failed(&error))
+}
+
+fn failed(error: &dyn std::fmt::Display) -> String {
+    format!("{}: {error}", tr("安装失败", "Installation failed"))
+}
+
+/// 清空后重新建好。
+fn empty_dir(dir: &Path) -> io::Result<()> {
+    if dir.exists() {
+        fs::remove_dir_all(dir)?;
+    }
+    fs::create_dir_all(dir)
+}
+
+/// 从官方地址下载程序，核对无误才使用。
+fn fetch_program(kind: AgentKind, download: &Download, dir: &Path) -> Result<(), String> {
+    empty_dir(dir).map_err(|error| failed(&error))?;
+    let program = entry(kind, dir);
+    let file = match download.inner {
+        Some(_) => dir.join("archive.tar.gz"),
+        None => program.clone(),
+    };
+    let digest = node::fetch(download.url, &file, &|_| {}).map_err(|error| {
+        format!(
+            "{}\n{error}",
+            tr(
+                "没有下载成功。请检查网络或代理后再试一次。",
+                "The download failed. Check your network or proxy and try again.",
+            )
+        )
+    })?;
+    if digest != download.sha256 {
+        return Err(failed(&tr(
+            "下载的文件不完整或被改动过",
+            "The downloaded file is incomplete or was altered",
+        )));
+    }
+    let Some(inner) = download.inner else {
+        return Ok(());
+    };
+    let unpack = || {
+        node::untar(&file, dir)?;
+        fs::remove_file(&file)?;
+        fs::rename(dir.join(inner), program)
+    };
+    unpack().map_err(|error| failed(&error))
+}
+
+/// 用 npm 安装到 `partial`。
+fn install_package(
+    kind: AgentKind,
+    root: &Path,
+    reuse: bool,
+    partial: &Path,
+    progress: &dyn Fn(InstallStep),
+) -> Result<(), String> {
     let tool = kind.tool();
     let usable = || Node::find(root, tool.node).and_then(|node| node.npm().map(|npm| (node, npm)));
     let (node, npm) = match usable() {
@@ -185,18 +269,9 @@ pub fn install(
         }
     };
     progress(InstallStep::Connector);
-    let target = install_dir(kind, root, reuse);
-    // 先装到临时文件夹，成功后再改名，中断的下载不会被当成装好的。
-    let partial = target.with_extension("partial");
-    let prepare = || -> io::Result<()> {
-        if partial.exists() {
-            fs::remove_dir_all(&partial)?;
-        }
-        fs::create_dir_all(&partial)?;
+    let prepare = || {
+        empty_dir(partial)?;
         fs::write(partial.join("package.json"), "{\"private\":true}\n")
-    };
-    let failed = |error: &dyn std::fmt::Display| {
-        format!("{}: {error}", tr("安装失败", "Installation failed"))
     };
     prepare().map_err(|error| failed(&error))?;
 
@@ -209,25 +284,17 @@ pub fn install(
         .args(reuse.then_some("--omit=optional"))
         .arg(format!("{}@{}", tool.package, tool.version))
         .envs(environment(&node.program))
-        .current_dir(&partial);
+        .current_dir(partial);
     let output = process::run(&mut command, INSTALL_TIMEOUT).map_err(|error| failed(&error))?;
-    if !output.status.success() || !packed(kind, &partial).is_file() {
+    if !output.status.success() || !packed(kind, partial).is_file() {
         let text = String::from_utf8_lossy(&output.stderr);
         let lines: Vec<_> = text.lines().filter(|l| l.contains("npm error")).collect();
-        let _ = fs::remove_dir_all(&partial);
         return Err(explain_npm(&lines.join("\n")));
     }
     if tool.native {
-        unpack(&node, kind, &partial).map_err(|error| failed(&error))?;
+        unpack(&node, kind, partial).map_err(|error| failed(&error))?;
     }
-    arguments(kind, &partial).map_err(|error| failed(&error))?;
-    let publish = || -> io::Result<()> {
-        if target.exists() {
-            fs::remove_dir_all(&target)?;
-        }
-        process::rename(&partial, &target)
-    };
-    publish().map_err(|error| failed(&error))
+    Ok(())
 }
 
 /// 解压程序。用 Node.js 自带的解压，不为这一处增加依赖。

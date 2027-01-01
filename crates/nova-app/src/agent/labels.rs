@@ -93,6 +93,8 @@ pub fn brand_icon(kind: AgentKind) -> Icon {
         AgentKind::Grok => Brand::Grok,
         AgentKind::DeepSeek => Brand::DeepSeek,
         AgentKind::WorkBuddy => Brand::WorkBuddy,
+        // 还没有拿到官方的标志文件，先用普通图标，不自己画一个。
+        AgentKind::Antigravity => return Icon::new(IconName::Bot),
     }
     .icon()
 }

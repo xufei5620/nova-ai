@@ -1,13 +1,16 @@
-//! Grok Build、DeepSeek 和 WorkBuddy 与标准 ACP 不同的地方，在这里换成标准消息，客户端和界面
+//! Grok Build、DeepSeek、WorkBuddy 和 Antigravity 与标准 ACP 不同的地方，在这里换成标准消息，客户端和界面
 //! 不用区分。
 //!
-//! 这几家的权限方式都由 Nova 代管：前两家没有这个选项，WorkBuddy 有，但会被用户以前的设置绕过。
+//! 这几家的权限方式都由 Nova 代管：前两家没有这个选项，后两家有，但
+//! WorkBuddy 会被用户以前的设置绕过，Antigravity 默认改文件不询问。
 //! 程序一律以每次询问的方式启动（见 `guard.rs`），
 //! 要不要自动同意由 Nova 在这里决定。
 
 use std::{
     collections::{HashMap, HashSet},
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     path::{Component, Path, PathBuf},
 };
 
@@ -29,7 +32,7 @@ pub(crate) struct Adapter {
     kind: AgentKind,
     cwd: PathBuf,
     mode: Mode,
-    /// WorkBuddy 正在只做计划，这时不自动同意任何操作。
+    /// 正在只做计划（WorkBuddy 和 Antigravity 有这种方式），这时不自动同意任何操作。
     planning: bool,
     /// 正在做的步骤。DeepSeek 和 WorkBuddy 的审批消息只有编号，内容要从这里补上。
     calls: HashMap<String, Value>,
@@ -43,6 +46,8 @@ pub(crate) struct Adapter {
     separate: HashSet<String>,
     /// Grok 存放计划的文件，写它不算改用户的文件。
     plan_file: Option<PathBuf>,
+    /// Antigravity 存放计划和笔记的文件夹，写它不算改用户的文件。
+    notes: Option<PathBuf>,
 }
 
 /// 会离开 Nova 的会话、另开后台或远程控制，或只对终端界面有用的命令。后台会话不带 `guard.rs` 的
@@ -119,15 +124,26 @@ impl Adapter {
             plans: Vec::new(),
             separate: HashSet::new(),
             plan_file: None,
+            notes: None,
         }
+    }
+
+    /// 启动参数里有它自己的文件夹时记下来。
+    pub fn with_arguments(mut self, args: &[OsString]) -> Self {
+        let place = args.iter().position(|arg| arg == "--gemini-dir");
+        let home = place.and_then(|place| args.get(place + 1));
+        self.notes = home.map(|home| Path::new(home).join("antigravity-cli").join("brain"));
+        self
     }
 
     /// 权限方式由 Nova 管理。
     pub fn owns_mode(&self) -> bool {
-        matches!(
-            self.kind,
-            AgentKind::Grok | AgentKind::DeepSeek | AgentKind::WorkBuddy
-        )
+        !matches!(self.kind, AgentKind::Claude | AgentKind::Codex)
+    }
+
+    /// 自己有“只做计划”的方式，其余的由 Nova 代管。
+    fn can_plan(&self) -> bool {
+        matches!(self.kind, AgentKind::WorkBuddy | AgentKind::Antigravity)
     }
 
     /// 程序自己也有权限方式，打开会话后要先切到每次询问。
@@ -137,7 +153,7 @@ impl Adapter {
 
     /// 切换权限方式，不认识的值不改。返回程序自己也要切到的方式。
     pub fn set_mode(&mut self, value: &str) -> Option<&'static str> {
-        if self.kind == AgentKind::WorkBuddy && value == PLAN {
+        if self.can_plan() && value == PLAN {
             return Some(PLAN);
         }
         let mode = Mode::ALL.into_iter().find(|mode| mode.value() == value)?;
@@ -147,7 +163,7 @@ impl Adapter {
 
     /// 程序自己换到了既不询问、也不是只做计划的方式，要切回去。
     pub fn strayed(&self, options: &[ConfigOption]) -> bool {
-        self.kind == AgentKind::WorkBuddy
+        self.can_plan()
             && options.iter().any(|option| {
                 option.category == "mode"
                     && ![Mode::Ask.value(), PLAN].contains(&option.current.as_str())
@@ -184,7 +200,7 @@ impl Adapter {
 
     /// 给程序报告的选项补上权限方式。
     pub fn options(&mut self, mut options: Vec<ConfigOption>) -> Vec<ConfigOption> {
-        if self.kind == AgentKind::WorkBuddy {
+        if self.can_plan() {
             self.planning = options
                 .iter()
                 .any(|option| option.category == "mode" && option.current == PLAN);
@@ -193,7 +209,7 @@ impl Adapter {
         }
         if self.owns_mode() {
             options.retain(|option| option.category != "mode");
-            let plan = (self.kind == AgentKind::WorkBuddy).then(|| ConfigChoice {
+            let plan = self.can_plan().then(|| ConfigChoice {
                 value: PLAN.into(),
                 name: "Plan".into(),
                 description: String::new(),
@@ -240,6 +256,7 @@ impl Adapter {
             AgentKind::Grok => self.grok(message),
             AgentKind::DeepSeek => self.deepseek(message),
             AgentKind::WorkBuddy => self.workbuddy(message),
+            AgentKind::Antigravity => self.antigravity(message),
         }
     }
 
@@ -256,6 +273,7 @@ impl Adapter {
         let plan = self.plan_file.as_deref();
         let allowed = match self.mode {
             _ if !paths.is_empty() && paths.iter().all(|path| Some(path.as_path()) == plan) => true,
+            _ if self.kind == AgentKind::Antigravity && self.is_harmless(call) => true,
             _ if self.planning => !paths.is_empty() && paths.iter().all(|path| is_plan(path)),
             Mode::Ask => false,
             Mode::AcceptEdits => {
@@ -701,6 +719,171 @@ impl Adapter {
         Some(message)
     }
 
+    fn antigravity(&mut self, mut message: Value) -> Option<Value> {
+        match message["method"].as_str() {
+            Some("session/update") => {
+                let update = &mut message["params"]["update"];
+                let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+                let shown = !kind.starts_with("tool_call") || self.antigravity_call(update);
+                shown.then_some(message)
+            }
+            Some("session/request_permission") => {
+                let params = &mut message["params"];
+                let call = &mut params["toolCall"];
+                if call["name"] != "update_steps" {
+                    self.antigravity_call(call);
+                }
+                keep_one_time_choices(&mut params["options"]);
+                Some(message)
+            }
+            Some("elicitation/create") => {
+                let params = &mut message["params"];
+                let fields = params["requestedSchema"]["properties"].as_object_mut()?;
+                // 只有一个短问题时，界面显示的是 `message`，而它只写了有几个问题。
+                let first = fields.values().next().map(|field| field["title"].clone());
+                for field in fields.values_mut() {
+                    let list = if field["oneOf"].is_array() {
+                        &mut field["oneOf"]
+                    } else {
+                        &mut field["items"]["anyOf"]
+                    };
+                    for choice in list.as_array_mut().into_iter().flatten() {
+                        if let Some(title) = choice["title"].as_str()
+                            && let Some(rest) = title.strip_prefix("(Recommended)")
+                        {
+                            let mark = tr("（推荐）", " (recommended)");
+                            choice["title"] = format!("{}{mark}", rest.trim()).into();
+                        }
+                    }
+                }
+                if let Some(title) = first {
+                    params["message"] = title;
+                }
+                Some(message)
+            }
+            Some(_) => Some(message),
+            None => {
+                if let Some(methods) = message["result"]["authMethods"].as_array_mut() {
+                    // 另外两种要先填密钥或谷歌云的项目。
+                    methods.retain(|method| {
+                        method["id"] == "oauth-personal" || method["id"] == "terminal-login"
+                    });
+                    for method in methods {
+                        let name = if method["id"] == "oauth-personal" {
+                            tr("用 Google 账号登录", "Google account")
+                        } else {
+                            tr("在终端里登录", "Sign in from a terminal")
+                        };
+                        method["name"] = name.into();
+                    }
+                }
+                Some(message)
+            }
+        }
+    }
+
+    /// 整理 Antigravity 的一个步骤。返回 `false` 表示不单独显示。
+    fn antigravity_call(&mut self, call: &mut Value) -> bool {
+        let name = call["name"].as_str().unwrap_or_default().to_string();
+        let finished = matches!(call["status"].as_str(), Some("completed" | "failed"));
+        match name.as_str() {
+            "ask_question" => return false,
+            "update_steps" => {
+                if call["sessionUpdate"] != "tool_call" {
+                    return false;
+                }
+                let steps = call["rawInput"]["steps"].as_array().into_iter().flatten();
+                let entries: Vec<_> = steps
+                    .map(|step| {
+                        let status = match step["status"].as_str() {
+                            Some("in_progress") => "in_progress",
+                            Some("done" | "skipped" | "failed") => "completed",
+                            _ => "pending",
+                        };
+                        json!({"content": step["title"], "status": status})
+                    })
+                    .collect();
+                *call = json!({"sessionUpdate": "plan", "entries": entries});
+                return true;
+            }
+            "run_command" => {
+                call["rawInput"]["command"] = call["rawInput"]["CommandLine"].clone();
+                if let Some(text) = call["rawOutput"]["output"].as_str() {
+                    // 前两行是写给模型看的套话。
+                    let text = match text.split_once("\n\n") {
+                        Some((head, rest)) if head.starts_with("Command exited with code ") => rest
+                            .strip_prefix("Command output:\n")
+                            .or(rest.strip_prefix("No output from the command."))
+                            .unwrap_or(rest),
+                        _ => text,
+                    };
+                    call["content"] =
+                        json!([{"type": "content", "content": {"type": "text", "text": text}}]);
+                }
+                if call["rawOutput"]["exit_code"].as_i64().unwrap_or(0) != 0 {
+                    call["status"] = "failed".into();
+                }
+            }
+            "write_file" => {
+                let path = call["rawInput"]["Path"].as_str().map(PathBuf::from);
+                let note = path.as_ref().is_some_and(|path| self.is_note(path));
+                if note && path.is_some_and(|path| path.extension().is_some_and(|e| e == "md")) {
+                    // 计划和报告是写给用户看的，直接当作回答显示。
+                    let text = call["rawInput"]["Content"].as_str().unwrap_or_default();
+                    if call["status"] == "completed" {
+                        let text = format!("\n\n{text}\n\n");
+                        *call = json!({"sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": text}});
+                    } else if !finished {
+                        return false;
+                    }
+                } else if !finished {
+                    // 它不说明会盖掉原来的内容，在这里补上。做完之后文件已经变了，不能再读。
+                    for item in call["content"].as_array_mut().into_iter().flatten() {
+                        if item["type"] == "diff" && item["oldText"].is_null() {
+                            let old = item["path"].as_str().map(|path| self.cwd.join(path));
+                            item["oldText"] = old.and_then(|old| existing_text(&old)).into();
+                        }
+                    }
+                }
+            }
+            "invoke_subagent" => {
+                if let Some(role) = call["rawInput"]["Role"].as_str() {
+                    call["title"] = role.into();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// 是不是 Antigravity 自己的计划和笔记。
+    fn is_note(&self, path: &Path) -> bool {
+        self.notes
+            .as_ref()
+            .is_some_and(|notes| is_within(path, notes))
+    }
+
+    /// Antigravity 里不用问的操作：不改动任何东西，或者由它触发的操作会再单独询问。
+    fn is_harmless(&self, call: &Value) -> bool {
+        let input = &call["rawInput"];
+        match call["name"].as_str().unwrap_or_default() {
+            "ask_question" | "update_steps" | "invoke_subagent" | "define_subagent"
+            | "manage_subagents" | "send_message" | "schedule" => true,
+            // 向运行中的命令输入内容，等于又运行了一条命令。
+            "manage_task" => input["Action"] != "send_input",
+            "read_file" => input["Path"]
+                .as_str()
+                .map(|path| self.cwd.join(path))
+                .is_some_and(|path| is_within(&path, &self.cwd) || self.is_note(&path)),
+            "write_file" | "edit_file" => {
+                let paths = edited_paths(call);
+                !paths.is_empty() && paths.iter().all(|path| self.is_note(path))
+            }
+            _ => false,
+        }
+    }
+
     /// 回答 WorkBuddy 的提问。答案要用单独的请求先交给它，再同意这一步。
     fn workbuddy_answer(&mut self, asked: Asked, result: &Value) -> Value {
         if result["action"] == "cancel" {
@@ -823,12 +1006,19 @@ fn is_inside(path: &Path, cwd: &Path) -> bool {
     if rest.as_os_str().is_empty() || !rest.components().all(plain) {
         return false;
     }
-    // 中间可能有指向外面的链接，以真实位置为准。
+    is_within(path, cwd)
+}
+
+/// 在不在这个文件夹里。中间可能有指向外面的链接，以真实位置为准。
+fn is_within(path: &Path, dir: &Path) -> bool {
+    let climbs = path
+        .components()
+        .any(|part| matches!(part, Component::ParentDir));
     let real = path
         .ancestors()
         .find(|path| path.symlink_metadata().is_ok())
         .and_then(|path| path.canonicalize().ok());
-    matches!((real, cwd.canonicalize()), (Some(real), Ok(cwd)) if real.starts_with(&cwd))
+    !climbs && matches!((real, dir.canonicalize()), (Some(real), Ok(dir)) if real.starts_with(&dir))
 }
 
 /// 文件原来的内容。文件不存在时为 `None`，太大或不是文字时按空的算。
@@ -1183,6 +1373,121 @@ mod tests {
         assert!(has_record(&dir, "有"));
         assert!(!has_record(&dir, "没有"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn agy(name: &str, input: Value, extra: Value) -> Value {
+        let mut call = json!({"sessionUpdate": "tool_call", "toolCallId": "t", "name": name,
+            "status": "pending", "kind": "other", "rawInput": input});
+        for (key, value) in extra.as_object().unwrap() {
+            call[key] = value.clone();
+        }
+        call
+    }
+
+    #[test]
+    fn antigravity_asks_before_every_change() {
+        let (cwd, home) = (temp("agy"), temp("agy-home"));
+        let notes = home.join("antigravity-cli/brain/s");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(cwd.join("a"), "旧").unwrap();
+        let args = ["acp".into(), "--gemini-dir".into(), home.clone().into()];
+        let mut adapter = Adapter::new(AgentKind::Antigravity, &cwd).with_arguments(&args);
+        let mut allowed = |mode: &str, call: &Value| {
+            adapter.set_mode(mode);
+            let message = adapter.incoming(ask(call.clone())).unwrap();
+            adapter.approve(&message["params"]).is_some()
+        };
+        let write = |path: PathBuf| {
+            agy(
+                "write_file",
+                json!({"Path": path, "Content": "新"}),
+                json!({"kind": "edit", "locations": [{"path": path}],
+                    "content": [{"type": "diff", "path": path, "newText": "新"}]}),
+            )
+        };
+        let run = agy("run_command", json!({"CommandLine": "ls"}), json!({}));
+        let read = |path: &Path| agy("read_file", json!({"Path": path}), json!({}));
+        let task = |action| agy("manage_task", json!({"Action": action}), json!({}));
+        let steps = agy("update_steps", json!({"steps": []}), json!({}));
+
+        for (call, free) in [
+            (write(cwd.join("a")), false),
+            (run.clone(), false),
+            (agy("以后新增的", json!({}), json!({})), false),
+            (read(&cwd.join("a")), true),
+            (read(Path::new("/etc/hosts")), false),
+            (read(&cwd.join("../x")), false),
+            (task("status"), true),
+            (task("send_input"), false),
+            (steps, true),
+            (write(notes.join("plan.md")), true),
+            (write(home.join("config/hooks.json")), false),
+        ] {
+            assert_eq!(allowed("default", &call), free, "{call}");
+        }
+        assert!(allowed("acceptEdits", &write(cwd.join("a"))));
+        assert!(!allowed(
+            "acceptEdits",
+            &write(cwd.join(".agents/hooks.json"))
+        ));
+        assert!(!allowed("acceptEdits", &run));
+        assert!(allowed("bypassPermissions", &run));
+
+        // 盖掉已有的文件时要看得到原来的内容。
+        let message = adapter.incoming(ask(write(cwd.join("a")))).unwrap();
+        let change = &message["params"]["toolCall"]["content"][0];
+        assert_eq!(change["oldText"], "旧");
+        assert!(adapter.strayed(&mode_option("accept-edits")));
+        fs::remove_dir_all(cwd).unwrap();
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn antigravity_steps_are_readable() {
+        let home = temp("agy-steps");
+        fs::create_dir_all(home.join("antigravity-cli/brain")).unwrap();
+        let args = ["--gemini-dir".into(), home.clone().into()];
+        let mut adapter =
+            Adapter::new(AgentKind::Antigravity, Path::new("/w")).with_arguments(&args);
+        let mut show = |call| {
+            let shown = adapter.incoming(update(call))?;
+            Some(shown["params"]["update"].clone())
+        };
+        let steps = json!({"steps": [{"title": "做", "status": "done"}]});
+        let plan = show(agy("update_steps", steps, json!({}))).unwrap();
+        assert_eq!(
+            plan["entries"],
+            json!([{"content": "做", "status": "completed"}])
+        );
+
+        let output = "Command exited with code 3.\n\nCommand output:\n甲";
+        let done = json!({"status": "completed",
+            "rawOutput": {"output": output, "exit_code": 3}});
+        let run = show(agy("run_command", json!({"CommandLine": "ls"}), done)).unwrap();
+        assert_eq!(run["status"], "failed");
+        assert_eq!(run["content"][0]["content"]["text"], "甲");
+
+        let input = json!({"Path": home.join("antigravity-cli/brain/p.md"), "Content": "# 计划"});
+        assert_eq!(show(agy("write_file", input.clone(), json!({}))), None);
+        let done = json!({"status": "completed"});
+        let text = show(agy("write_file", input, done)).unwrap();
+        assert_eq!(text["sessionUpdate"], "agent_message_chunk");
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn antigravity_questions_show_the_question() {
+        let mut adapter = Adapter::new(AgentKind::Antigravity, Path::new("/w"));
+        let form = json!({"id": "1", "method": "elicitation/create", "params": {
+            "mode": "form", "message": "The agent has 1 question.", "requestedSchema": {
+                "properties": {"q1": {"type": "string", "title": "颜色？", "oneOf": [
+                    {"const": "1", "title": "(Recommended) 红"}]},
+                    "q1_other": {"type": "string", "title": "Other"}}}}});
+        let form = adapter.incoming(form).unwrap();
+        let request = crate::question_request(1, &form["params"]).unwrap();
+        assert_eq!(request.message, "颜色？");
+        assert_eq!(request.fields.len(), 1);
+        assert!(request.fields[0].choices[0].label.starts_with('红'));
     }
 
     #[test]

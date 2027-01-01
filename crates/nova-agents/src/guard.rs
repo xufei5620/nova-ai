@@ -1,4 +1,4 @@
-//! 让 Grok Build、DeepSeek 和 WorkBuddy 每次都询问的规则文件。
+//! 让 Grok Build、DeepSeek、WorkBuddy 和 Antigravity 每次都询问的规则文件。
 //!
 //! 用户自己的设置（包括 Claude Code 的）可能已经让它们自动放行，只在启动参数里要求询问并不够，
 //! 所以另外带上一份优先级更高的规则。规则写不进去时不能启动。
@@ -76,6 +76,16 @@ pub(crate) fn prepare(kind: AgentKind, dir: &Path) -> io::Result<Option<PathBuf>
             write(&patch, DEEPSEEK)?;
             patch
         }
+        AgentKind::Antigravity => {
+            // 会话记录也在这里，所以不随版本更换。
+            let home = dir.with_file_name("antigravity-data");
+            write(&home.join("config/hooks.json"), &antigravity_hooks())?;
+            write(
+                &home.join("antigravity-cli/settings.json"),
+                r#"{"permissions":{"ask":["command(*)","write_file(*)"]}}"#,
+            )?;
+            home
+        }
     };
     Ok(Some(target))
 }
@@ -114,6 +124,25 @@ fn workbuddy_hooks() -> String {
     .to_string()
 }
 
+/// 存放 Antigravity 钩子回答的环境变量。
+pub(crate) const ANSWER: &str = "NOVA_GUARD_ANSWER";
+pub(crate) const FORCE_ASK: &str = r#"{"decision":"force_ask"}"#;
+
+/// 每个工具都先问 Nova，不改动东西的由 `adapt.rs` 直接同意。它的匹配写法不能排除个别工具。
+fn antigravity_hooks() -> String {
+    // 回答放在环境变量里，命令里就没有引号，不受各系统转义方式的影响。
+    let command = if cfg!(windows) {
+        format!("echo %{ANSWER}%")
+    } else {
+        format!("echo \"${ANSWER}\"")
+    };
+    json!({"nova-guard": {"PreToolUse": [{
+        "matcher": "*",
+        "hooks": [{"type": "command", "command": command}],
+    }]}})
+    .to_string()
+}
+
 /// 内容没变就不写，正在运行的会话可能在用。
 fn write(path: &Path, text: &str) -> io::Result<()> {
     if fs::read_to_string(path).is_ok_and(|current| current == text) {
@@ -131,21 +160,21 @@ mod tests {
 
     #[test]
     fn rules_are_restored_when_changed() {
-        let dir = std::env::temp_dir().join(format!("nova-guard-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("nova-guard-{}/tool", std::process::id()));
         for kind in AgentKind::ALL {
             let Some(path) = prepare(kind, &dir).unwrap() else {
                 continue;
             };
-            let file = if path.is_dir() {
-                path.join("hooks/hooks.json")
-            } else {
-                path
+            let file = match kind {
+                AgentKind::DeepSeek => path,
+                AgentKind::Antigravity => path.join("config/hooks.json"),
+                _ => path.join("hooks/hooks.json"),
             };
             let text = fs::read_to_string(&file).unwrap();
             fs::write(&file, "").unwrap();
             prepare(kind, &dir).unwrap();
             assert_eq!(fs::read_to_string(&file).unwrap(), text);
         }
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 }
