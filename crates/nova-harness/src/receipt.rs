@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use nova_core::tr;
 
-use crate::{Document, Estimate, Money, Outcome};
+use crate::{Document, Estimate, Independence, Money, Outcome, Status};
 
 /// 金额。不准时注明。
 pub fn show_money(money: Money, currency: &str) -> String {
@@ -24,6 +24,11 @@ pub fn show_money(money: Money, currency: &str) -> String {
 
 pub fn show_amount(amount: f64, currency: &str) -> String {
     format!("{amount:.3} {currency}")
+}
+
+fn list(pages: &[usize]) -> String {
+    let pages: Vec<_> = pages.iter().map(usize::to_string).collect();
+    pages.join(", ")
 }
 
 impl Outcome {
@@ -82,18 +87,29 @@ impl Outcome {
 
     /// 验收单。
     pub fn receipt_markdown(&self, estimate: &Estimate, currency: &str) -> String {
-        let light = if self.is_done() {
-            tr("🟢 做完了", "🟢 Done")
-        } else {
-            tr(
-                "🟡 做完了，但有地方要你看一眼",
-                "🟡 Done, but some things need a look",
-            )
+        let light = match self.status() {
+            Status::Clear => tr(
+                "🟢 查过了，没发现问题",
+                "🟢 Checked, and no problems were found",
+            ),
+            Status::Disputed => tr(
+                "🟡 查完了，有的地方两家说法不同，要你看一眼",
+                "🟡 Checked, but the two AIs disagree on some points",
+            ),
+            Status::Incomplete => tr(
+                "⚪ 没有查完，先别当作都对",
+                "⚪ Not fully checked, so don't rely on it yet",
+            ),
         };
         let quotes: usize = self.claims().map(|state| state.claim.places.len()).sum();
         let kept = self.claims().count();
-        let corrected = self.changes.iter().filter(|c| c.after.is_some()).count();
-        let removed = self.changes.len() - corrected;
+        let count = |unfounded: bool, kept: bool| {
+            self.changes
+                .iter()
+                .filter(|change| change.unfounded == unfounded && change.after.is_some() == kept)
+                .count()
+                .to_string()
+        };
         let mut out = format!("# {}\n\n{light}\n\n", tr("验收单", "Receipt"));
         let mut row = |name: &str, text: String| {
             let _ = writeln!(out, "- **{name}**{}{text}", tr("：", ": "));
@@ -108,21 +124,22 @@ impl Outcome {
             .replace("{writer}", &self.writer)
             .replace(
                 "{pages}",
-                &(self.pages - self.unreadable_pages.len()).to_string(),
+                &(self.pages - self.garbled_pages.len() - self.sparse_pages.len()).to_string(),
             )
             .replace("{n}", &kept.to_string()),
         );
         row(
             tr("查过什么", "What was checked"),
             tr(
-                "{quotes} 处出处都在原文里找到了；{checker} 核对了 {n} 条，改正 {fixed} 条，去掉 {removed} 条",
-                "All {quotes} quotes were found in the paper. {checker} checked {n} points; {fixed} corrected, {removed} removed",
+                "{quotes} 处引文在原文里都有（这只说明原文有这句话，不说明讲对了），另有 {lost} 条找不到引文，已去掉；{checker} 对照引文核对了 {n} 条，改正 {fixed} 条，去掉 {removed} 条",
+                "All {quotes} quotes are in the paper (this shows the words are there, not that the point is right); {lost} points without a real quote were removed. {checker} compared {n} points with their quotes; {fixed} corrected, {removed} removed",
             )
             .replace("{quotes}", &quotes.to_string())
+            .replace("{lost}", &count(true, false))
             .replace("{checker}", &self.checker)
             .replace("{n}", &self.checked.to_string())
-            .replace("{fixed}", &corrected.to_string())
-            .replace("{removed}", &removed.to_string()),
+            .replace("{fixed}", &count(false, true))
+            .replace("{removed}", &count(false, false)),
         );
         let mut look = Vec::new();
         if self.disputes() > 0 {
@@ -148,27 +165,45 @@ impl Outcome {
                 .replace("{reason}", reason),
             );
         }
-        if !self.independent {
-            look.push(
+        match self.independence {
+            Independence::Different => {}
+            Independence::Same => look.push(
                 tr(
                     "写和查是同一家 AI，可能犯同样的错",
                     "The same company's AI wrote and checked this, so both may share a mistake",
                 )
                 .into(),
-            );
+            ),
+            Independence::Unknown => look.push(
+                tr(
+                    "不能确定写和查是两家不同的 AI",
+                    "It is not certain that two different companies' AIs wrote and checked this",
+                )
+                .into(),
+            ),
         }
-        if !self.unreadable_pages.is_empty() {
-            let pages: Vec<_> = self.unreadable_pages.iter().map(usize::to_string).collect();
+        if !self.garbled_pages.is_empty() {
             look.push(
                 tr(
-                    "这些页没有读出文字：{pages}",
-                    "No text could be read from these pages: {pages}",
+                    "这些页读出来是乱码：{pages}",
+                    "The text of these pages came out garbled: {pages}",
                 )
-                .replace("{pages}", &pages.join(", ")),
+                .replace("{pages}", &list(&self.garbled_pages)),
             );
         }
         if !look.is_empty() {
             row(tr("要你看一眼", "Needs a look"), look.join(tr("；", "; ")));
+        }
+        let mut not_checked = self.not_checked.to_string();
+        if !self.sparse_pages.is_empty() {
+            not_checked.push_str(tr("；", "; "));
+            not_checked.push_str(
+                &tr(
+                    "第 {pages} 页几乎没有文字，可能是封面、空白页或整页的图",
+                    "pages with almost no text, such as covers, blanks or full-page images: {pages}",
+                )
+                .replace("{pages}", &list(&self.sparse_pages)),
+            );
         }
         row(
             tr("没查什么", "What was not checked"),

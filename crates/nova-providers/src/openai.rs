@@ -43,6 +43,7 @@ struct Chunk {
     choices: Vec<Choice>,
     error: Option<ApiError>,
     usage: Option<Tokens>,
+    model: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +77,7 @@ pub fn parse(data: &str) -> Result<Progress, String> {
     if let Some(error) = chunk.error {
         return Err(error.message);
     }
+    progress.model = chunk.model;
     if let Some(tokens) = chunk.usage {
         progress.usage = Usage {
             input: tokens.prompt_tokens,

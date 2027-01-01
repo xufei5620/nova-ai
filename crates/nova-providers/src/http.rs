@@ -225,6 +225,8 @@ pub struct Progress {
     pub error: Option<&'static str>,
     /// 到目前为止的用量。没有给出的部分是 0。
     pub usage: Usage,
+    /// 接口说是哪个模型在回答，不一定等于请求的那个。
+    pub model: Option<String>,
 }
 
 /// 接口报告的用量，单位是 token。

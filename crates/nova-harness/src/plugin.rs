@@ -9,6 +9,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use crate::{
     Document, Place, StopReason, Worker,
     budget::{Meter, OverLimit},
+    vendor_of,
 };
 
 /// 由哪一边的 AI 回答。具体是哪家由用户选，插件不用知道。
@@ -168,6 +169,9 @@ pub(crate) struct Host<'a> {
     pub writer: &'a dyn Worker,
     pub checker: &'a dyn Worker,
     pub meter: Meter,
+    /// 回答过的模型各是哪家。认不出的是 `None`。
+    pub writers: Vec<Option<&'static str>>,
+    pub checkers: Vec<Option<&'static str>>,
 }
 
 impl<'a> Host<'a> {
@@ -222,18 +226,28 @@ impl<'a> Access<'_, 'a> {
     ) -> Result<T, StopReason> {
         self.allow(Need::Ask(role))?;
         let worker = self.host.worker(role);
+        let mut prompt = prompt.to_string();
         for _ in 0..2 {
             let reply = self
                 .host
                 .meter
-                .ask(worker, prompt, least, most)
+                .ask(worker, &prompt, least, most)
                 .map_err(|OverLimit| StopReason::OverLimit)?;
+            if !reply.text.is_empty() {
+                // 平台可能换了模型，以它报告的为准。
+                let vendor = vendor_of(reply.model.as_deref().unwrap_or(worker.name()));
+                match role {
+                    Role::Writer => self.host.writers.push(vendor),
+                    Role::Checker => self.host.checkers.push(vendor),
+                }
+            }
             if let Some(reason) = reply.error {
                 return Err(StopReason::Worker(reason));
             }
             if let Some(parsed) = parse(&reply.text) {
                 return Ok(parsed);
             }
+            prompt.push_str("\n\nReply with the JSON object only, complete and valid.");
         }
         Err(StopReason::Worker(
             tr(
@@ -245,8 +259,37 @@ impl<'a> Access<'_, 'a> {
     }
 }
 
-/// 取出回复里的 JSON。模型常在前后加说明或代码框。
+/// 取出回复里的 JSON。模型常在前后加说明、代码框或思考过程，里面也可能有大括号。
+/// 有几段都符合时用最后一段，前面的多半是草稿。
 fn parse<T: DeserializeOwned>(reply: &str) -> Option<T> {
-    let json = reply.get(reply.find('{')?..=reply.rfind('}')?)?;
-    serde_json::from_str(json).ok()
+    let mut found = None;
+    let mut from = 0;
+    while let Some(start) = reply[from..].find('{').map(|at| from + at) {
+        let mut values = serde_json::Deserializer::from_str(&reply[start..]).into_iter::<T>();
+        if let Some(Ok(value)) = values.next() {
+            found = Some(value);
+            from = start + values.byte_offset();
+        } else {
+            from = start + 1;
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_json_among_other_text() {
+        #[derive(Deserialize)]
+        struct Reply {
+            points: Vec<u32>,
+        }
+        let points = |text: &str| parse::<Reply>(text).map(|reply| reply.points);
+        let draft = r#"<think>格式是 {"points": [...]}，先写 {"points": [1]}</think>"#;
+        let reply = format!("{draft}\n```json\n{{\"points\": [2, 3]}}\n```\n以上 {{完}}");
+        assert_eq!(points(&reply), Some(vec![2, 3]));
+        assert_eq!(points(r#"{"points": [2, 3"#), None, "截断的不能当完整的用");
+    }
 }

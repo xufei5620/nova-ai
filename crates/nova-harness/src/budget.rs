@@ -114,9 +114,6 @@ mod tests {
         fn name(&self) -> &str {
             "m"
         }
-        fn vendor(&self) -> &str {
-            "v"
-        }
         fn price(&self) -> Price {
             Price {
                 input: 0.0,
@@ -131,7 +128,7 @@ mod tests {
                     input: 1,
                     output: max_output.into(),
                 }),
-                error: None,
+                ..Reply::default()
             }
         }
     }

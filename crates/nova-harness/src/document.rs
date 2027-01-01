@@ -17,16 +17,35 @@ pub struct Page {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Content {
+    Text,
+    /// 没有字或很少：封面、空白页，或者整页是图。
+    Sparse,
+    /// 大量乱码。
+    Garbled,
+}
+
 impl Page {
-    /// 扫描件、纯图片或乱码的页，读不出能用的文字。
+    /// 有足够的、能用的文字。
     pub fn is_readable(&self) -> bool {
+        self.content() == Content::Text
+    }
+
+    fn content(&self) -> Content {
         let (mut all, mut bad) = (0, 0);
         for c in self.text.chars().filter(|c| !c.is_whitespace()) {
             all += 1;
             let private = matches!(c, '\u{e000}'..='\u{f8ff}');
             bad += usize::from(c == char::REPLACEMENT_CHARACTER || c.is_control() || private);
         }
-        all >= MIN_CHARS && bad * 20 <= all
+        if bad * 20 > all {
+            Content::Garbled
+        } else if all < MIN_CHARS {
+            Content::Sparse
+        } else {
+            Content::Text
+        }
     }
 }
 
@@ -130,11 +149,20 @@ impl Document {
         &self.pages[place.page - 1].text[place.range.clone()]
     }
 
-    /// 读不出文字的页码。
-    pub fn unreadable_pages(&self) -> Vec<usize> {
+    /// 乱码的页。上面有字，但读错了。
+    pub fn garbled_pages(&self) -> Vec<usize> {
+        self.pages_with(Content::Garbled)
+    }
+
+    /// 没有字或很少的页：封面、空白页，或者整页是图。
+    pub fn sparse_pages(&self) -> Vec<usize> {
+        self.pages_with(Content::Sparse)
+    }
+
+    fn pages_with(&self, content: Content) -> Vec<usize> {
         self.pages
             .iter()
-            .filter(|page| !page.is_readable())
+            .filter(|page| page.content() == content)
             .map(|page| page.number)
             .collect()
     }
@@ -165,12 +193,9 @@ mod tests {
                 unreadable: 2
             })
         );
-        assert_eq!(read([&text, "", &text]).unwrap().unreadable_pages(), [2]);
+        assert_eq!(read([&text, "", &text]).unwrap().sparse_pages(), [2]);
         let garbled = "\u{fffd}x".repeat(60);
-        assert_eq!(
-            read([&text, &garbled, &text]).unwrap().unreadable_pages(),
-            [2]
-        );
+        assert_eq!(read([&text, &garbled, &text]).unwrap().garbled_pages(), [2]);
     }
 
     #[test]

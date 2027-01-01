@@ -91,6 +91,7 @@ enum Delta {
 
 #[derive(Deserialize)]
 struct Start {
+    model: Option<String>,
     #[serde(default)]
     usage: Tokens,
 }
@@ -126,7 +127,10 @@ struct Stop {
 pub fn parse(data: &str) -> Result<Progress, String> {
     let mut progress = Progress::default();
     match serde_json::from_str(data).map_err(|_| unreadable())? {
-        Event::MessageStart { message } => progress.usage = message.usage.into(),
+        Event::MessageStart { message } => {
+            progress.usage = message.usage.into();
+            progress.model = message.model;
+        }
         Event::ContentBlockDelta { delta } => match delta {
             Delta::Text { text } if !text.is_empty() => {
                 progress.events.push(SessionEvent::TextDelta(text));
