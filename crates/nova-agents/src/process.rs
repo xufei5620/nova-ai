@@ -38,7 +38,7 @@ pub(crate) fn spawn(command: &AgentCommand, cwd: &Path) -> std::io::Result<Box<d
     {
         use process_wrap::tokio::{CreationFlags, JobObject};
         use windows::Win32::System::Threading::CREATE_NO_WINDOW;
-        wrap.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(JobObject);
+        wrap.wrap(CreationFlags(CREATE_NO_WINDOW.0)).wrap(JobObject);
     }
     #[cfg(unix)]
     wrap.wrap(process_wrap::tokio::ProcessGroup::leader());

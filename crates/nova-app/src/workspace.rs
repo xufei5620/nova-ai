@@ -892,6 +892,7 @@ mod tests {
         };
         let reopened = view.read_with(cx, |view, _| view.agents[&id].clone());
         assert_eq!(count(&reopened, cx), count(&agent, cx));
-        std::fs::remove_dir_all(&dir).unwrap();
+        // 后台可能还在对比文件夹，Windows 上这时删不掉。
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
