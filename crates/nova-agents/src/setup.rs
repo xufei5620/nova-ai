@@ -33,6 +33,8 @@ pub enum Setup {
     },
     NodeMissing,
     NodeTooOld(String),
+    /// 找到的 Node.js 都不带 npm，没法下载适配器。
+    NpmMissing,
 }
 
 struct Node {
@@ -41,8 +43,33 @@ struct Node {
 }
 
 impl Node {
+    /// 电脑上可能有好几份 Node.js，别的软件自带的往往较旧或不带 npm。
     fn find() -> Option<Self> {
-        find_program("node").find_map(|candidate| {
+        Self::best(Self::candidates())
+    }
+
+    /// 优先用版本够新又带 npm 的，其次是版本够新的。找到最合适的就不再往后看。
+    fn best(nodes: impl Iterator<Item = Self>) -> Option<Self> {
+        let mut best: Option<(u8, Self)> = None;
+        for node in nodes {
+            let rank = match (node.is_supported(), node.npm()) {
+                (true, Some(_)) => return Some(node),
+                (true, None) => 1,
+                (false, _) => 0,
+            };
+            if best.as_ref().is_none_or(|(known, _)| rank > *known) {
+                best = Some((rank, node));
+            }
+        }
+        best.map(|(_, node)| node)
+    }
+
+    fn is_supported(&self) -> bool {
+        parse_version(&self.version).is_some_and(|version| version[0] >= MIN_NODE)
+    }
+
+    fn candidates() -> impl Iterator<Item = Self> {
+        find_program("node").filter_map(|candidate| {
             // 版本管理工具放在 PATH 里的可能只是转发程序，问出真正的位置。
             let output = process::run(
                 Command::new(candidate)
@@ -137,7 +164,7 @@ pub fn check(kind: AgentKind, root: &Path) -> Setup {
     let Some(node) = Node::find() else {
         return Setup::NodeMissing;
     };
-    if parse_version(&node.version).is_none_or(|version| version[0] < MIN_NODE) {
+    if !node.is_supported() {
         return Setup::NodeTooOld(node.version);
     }
     let command = |script: PathBuf, env| {
@@ -157,6 +184,7 @@ pub fn check(kind: AgentKind, root: &Path) -> Setup {
         Some(cli) if slim.is_file() => {
             command(slim, vec![(kind.cli().2.into(), cli.into_os_string())])
         }
+        _ if node.npm().is_none() => Setup::NpmMissing,
         cli => Setup::NeedsInstall {
             reuse: cli.is_some(),
         },
@@ -237,6 +265,30 @@ mod tests {
         );
         assert_eq!(parse_version("22.24.0"), Some([22, 24, 0]));
         assert_eq!(parse_version("未知"), None);
+    }
+
+    #[test]
+    fn prefers_a_supported_node_with_npm() {
+        let root = std::env::temp_dir().join(format!("nova-node-{}", std::process::id()));
+        let npm = root.join("full/node_modules/npm/bin");
+        fs::create_dir_all(&npm).unwrap();
+        fs::write(npm.join("npm-cli.js"), "").unwrap();
+        let node = |dir: &str, version: &str| Node {
+            program: root.join(dir).join("node"),
+            version: version.into(),
+        };
+        let pick = |nodes: Vec<Node>| Node::best(nodes.into_iter()).map(|node| node.version);
+
+        let all = vec![
+            node("full", "18.0.0"),
+            node("bare", "22.1.0"),
+            node("full", "24.0.0"),
+        ];
+        assert_eq!(pick(all).as_deref(), Some("24.0.0"));
+        let without_npm = vec![node("full", "18.0.0"), node("bare", "22.1.0")];
+        assert_eq!(pick(without_npm).as_deref(), Some("22.1.0"));
+        assert_eq!(pick(Vec::new()), None);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
