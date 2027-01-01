@@ -55,6 +55,8 @@ installer\pack.ps1 -Version 0.2.0-alpha.1 -Channel beta
 
 GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时读的，不要删除。测试更新时，可以用环境变量 `NOVA_UPDATE_URL` 换成本地服务器。
 
+设了仓库变量 `NOVA_UPDATE_PUBLIC_KEY` 后，发布时还会把文件复制到 Cloudflare R2 和腾讯云 COS（`.github/mirror.sh`），没设某一家的桶就跳过它。程序依次试 R2、COS 和 GitHub。两个镜像上的更新清单带 Ed25519 签名，程序核对不过就换下一处。复制失败时，单独重跑 `mirror` 里失败的那一项。
+
 ## 数据
 
 - 会话、附件和设置：`%LOCALAPPDATA%\nova-ai\nova.db`，未加密。
