@@ -22,6 +22,8 @@ pub struct Message {
     /// 只有用户消息会带附件。
     pub attachments: Vec<Attachment>,
     pub status: MessageStatus,
+    /// 写这条回复的模型。用户消息和旧版本留下的回复没有。
+    pub model: Option<String>,
 }
 
 impl Message {
@@ -32,6 +34,7 @@ impl Message {
             reasoning: String::new(),
             attachments: Vec::new(),
             status: MessageStatus::Done,
+            model: None,
         }
     }
 
@@ -42,6 +45,7 @@ impl Message {
             reasoning: String::new(),
             attachments: Vec::new(),
             status: MessageStatus::Done,
+            model: None,
         }
     }
 }
@@ -111,6 +115,13 @@ impl ChatSession {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// 记下正在生成的回复出自哪个模型。
+    pub fn set_model(&mut self, model: Option<String>) {
+        if let Some(message) = self.streaming_mut() {
+            message.model = model;
         }
     }
 

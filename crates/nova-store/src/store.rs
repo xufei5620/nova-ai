@@ -94,8 +94,8 @@ impl Store {
             let (status, error) = encode_status(&message.status);
             tx.execute(
                 "INSERT OR REPLACE INTO messages
-                 (session, idx, role, text, reasoning, status, error)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (session, idx, role, text, reasoning, status, error, model)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     session,
                     index as i64,
@@ -103,7 +103,8 @@ impl Store {
                     message.text,
                     message.reasoning,
                     status,
-                    error
+                    error,
+                    message.model
                 ],
             )?;
             tx.execute(
@@ -221,7 +222,7 @@ impl Store {
                  WHERE session = ?1 AND idx = ?2 ORDER BY pos",
             )?;
             db.prepare(
-                "SELECT role, text, reasoning, status, error, idx FROM messages
+                "SELECT role, text, reasoning, status, error, idx, model FROM messages
                  WHERE session = ?1 ORDER BY idx",
             )?
             .query_map(params![session], |row| {
@@ -230,6 +231,7 @@ impl Store {
                     text: row.get(1)?,
                     reasoning: row.get(2)?,
                     status: decode_status(&row.get::<_, String>(3)?, row.get(4)?),
+                    model: row.get(6)?,
                     attachments: attachments
                         .query_map(params![session, row.get::<_, i64>(5)?], decode_attachment)?
                         .collect::<Result<_, _>>()?,
@@ -309,6 +311,11 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
                  PRIMARY KEY (session, idx)) WITHOUT ROWID;
              PRAGMA user_version = 3;",
         )?;
+        tx.commit()?;
+    }
+    if version < 4 {
+        let tx = db.transaction()?;
+        tx.execute_batch("ALTER TABLE messages ADD COLUMN model TEXT; PRAGMA user_version = 4;")?;
         tx.commit()?;
     }
     Ok(())
@@ -415,6 +422,7 @@ mod tests {
                 Attachment::from_bytes("图.png", png).unwrap(),
                 Attachment::from_bytes("b.txt", "内容".into()).unwrap(),
             ],
+            model: Some("m".into()),
             ..Message::user("看图")
         };
         for index in [0, 1, 1] {
@@ -434,6 +442,7 @@ mod tests {
         migrate(&mut db).unwrap();
         db.execute_batch(
             "DROP TABLE attachments; DROP TABLE agent_entries; DROP TABLE agent_sessions;
+             ALTER TABLE messages DROP COLUMN model;
              PRAGMA user_version = 1;
              INSERT INTO sessions VALUES ('a', '旧', 1);
              INSERT INTO messages VALUES ('a', 0, 'user', '你好', '', 'done', NULL);",

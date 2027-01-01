@@ -85,6 +85,14 @@ pub struct Models {
     pub available: BTreeMap<Provider, Vec<String>>,
 }
 
+impl Models {
+    /// 当前选中的模型，例如“OpenAI · gpt-6.2-sol”。
+    pub fn active_label(&self) -> Option<String> {
+        let config = self.ready.get(&self.active)?;
+        Some(format!("{} · {}", self.active.label(), config.model()))
+    }
+}
+
 pub type SharedModels = Rc<RefCell<Models>>;
 
 pub struct ModelBackend {
@@ -98,6 +106,10 @@ impl ModelBackend {
 }
 
 impl Backend for ModelBackend {
+    fn model(&self) -> Option<String> {
+        self.models.borrow().active_label()
+    }
+
     fn start(&self, history: &[Message]) -> EventStream {
         let models = self.models.borrow();
         if let Some(config) = models.ready.get(&models.active) {

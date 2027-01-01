@@ -1,6 +1,10 @@
 //! 查询一个密钥可以使用的模型。
 
-use std::{cmp::Reverse, collections::HashSet, time::Duration};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use nova_core::tr;
 use reqwest::StatusCode;
@@ -29,6 +33,9 @@ struct Model {
     created: Option<f64>,
     #[serde(default)]
     output_modalities: Option<Vec<String>>,
+    /// new-api 一类的中转站会注明模型支持哪些接口，主要的在前。
+    #[serde(default)]
+    supported_endpoint_types: Option<Vec<String>>,
 }
 
 /// 向接口查询模型，去掉不能聊天的，新的在前。可以在任何线程上等待。
@@ -47,6 +54,7 @@ pub async fn list_models(
         return Err(ConfigError::EmptyKey.to_string());
     }
     let official_openai = url.host_str() == Some("api.openai.com");
+    let official_anthropic = url.host_str() == Some("api.anthropic.com");
     let request = async move {
         let request = client()?.get(url).timeout(TIMEOUT);
         let request = match protocol {
@@ -66,7 +74,7 @@ pub async fn list_models(
             _ => {
                 let body = response.bytes().await.map_err(describe_network)?;
                 let list: ModelList = serde_json::from_slice(&body).map_err(|_| unreadable())?;
-                Ok(chat_models(list.data, official_openai))
+                Ok(chat_models(list.data, official_openai, official_anthropic))
             }
         }
     };
@@ -76,8 +84,11 @@ pub async fn list_models(
         .unwrap_or_else(|_| Err(unreadable()))
 }
 
-fn chat_models(mut models: Vec<Model>, official_openai: bool) -> Vec<String> {
-    models.sort_by_key(|model| Reverse(model.created.unwrap_or_default() as i64));
+/// `sorted` 表示接口给的顺序已经是从新到旧。
+fn chat_models(mut models: Vec<Model>, official_openai: bool, sorted: bool) -> Vec<String> {
+    if !sorted {
+        sort_newest_first(&mut models);
+    }
     let all: HashSet<String> = models.iter().map(|model| model.id.clone()).collect();
     let mut seen = HashSet::new();
     models
@@ -85,6 +96,13 @@ fn chat_models(mut models: Vec<Model>, official_openai: bool) -> Vec<String> {
         .filter(|model| match &model.output_modalities {
             Some(output) => output.iter().any(|kind| kind == "text"),
             None => true,
+        })
+        .filter(|model| {
+            let main = model
+                .supported_endpoint_types
+                .as_ref()
+                .and_then(|t| t.first());
+            main.is_none_or(|kind| !OTHER_ENDPOINTS.contains(&kind.as_str()))
         })
         .map(|model| model.id)
         .filter(|id| can_chat(id, official_openai))
@@ -94,10 +112,82 @@ fn chat_models(mut models: Vec<Model>, official_openai: bool) -> Vec<String> {
         .collect()
 }
 
+/// 中转站标注的、不能聊天的接口类型。
+const OTHER_ENDPOINTS: [&str; 6] = [
+    "image-generation",
+    "embeddings",
+    "jina-rerank",
+    "openai-video",
+    "deepseek-tools-search",
+    "deepseek-tools-fetch",
+];
+
+/// 官方接口的 `created` 是推出时间。中转站常给所有模型填同一个值，这时改按名称里的版本号排。
+fn sort_newest_first(models: &mut [Model]) {
+    let times: HashSet<i64> = models
+        .iter()
+        .filter_map(|model| model.created.map(|time| time as i64))
+        .collect();
+    if times.len() > 1 && times.len() * 2 > models.len() {
+        models.sort_by_key(|model| Reverse(model.created.unwrap_or_default() as i64));
+        return;
+    }
+    // 不同系列的版本号不能比较，同系列放在一起，型号多的系列在前。
+    let mut sizes: HashMap<String, usize> = HashMap::new();
+    for model in models.iter() {
+        *sizes.entry(name_version(&model.id).0).or_default() += 1;
+    }
+    models.sort_by_cached_key(|model| {
+        let (family, version) = name_version(&model.id);
+        let size = sizes[&family];
+        (Reverse(size), family, Reverse(version), model.id.clone())
+    });
+}
+
+/// 从名称里认出系列和版本号，例如 `gpt-5.4-2026-03-05` 是 `gpt` 的 5.4。没有版本号的当作最旧。
+fn name_version(id: &str) -> (String, (u32, u32)) {
+    let id = id.to_lowercase();
+    // 有的中转站带上游的名字，例如 `openai/gpt-5`。
+    let name = id.rsplit('/').next().unwrap_or(&id);
+    let name = without_date(name).unwrap_or(name);
+    let words: Vec<&str> = name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let first = words.first().copied().unwrap_or_default();
+    let letters = first.trim_end_matches(|c: char| c.is_ascii_digit());
+    let family = match letters {
+        // OpenAI 的 o1、o3 和 chatgpt-4o 与 gpt 是同一条产品线，推出时间在 gpt-4 和 gpt-5 之间。
+        "o" => return ("gpt".into(), (4, first[1..].parse().unwrap_or(0) + 1)),
+        "chatgpt" => "gpt",
+        other => other,
+    };
+    let numbers: Vec<Option<u32>> = words.iter().map(|word| version_number(word)).collect();
+    let version = numbers.iter().position(Option::is_some).map(|at| {
+        let minor = words
+            .get(at + 1)
+            .filter(|next| next.bytes().all(|b| b.is_ascii_digit()));
+        let minor = minor.and_then(|_| numbers[at + 1]).unwrap_or(0);
+        (numbers[at].unwrap_or(0), minor)
+    });
+    (family.into(), version.unwrap_or_default())
+}
+
+/// `5`、`v4`、`k2`、`qwen3`、`4o` 里的数字。`70b`、`32k` 是大小，`1106` 是日期，都不算。
+fn version_number(word: &str) -> Option<u32> {
+    let digits = word.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+    let (number, tail) = match digits.find(|c: char| !c.is_ascii_digit()) {
+        Some(end) => digits.split_at(end),
+        None => (digits, ""),
+    };
+    let version = matches!(number.len(), 1 | 2) && matches!(tail, "" | "o");
+    version.then(|| number.parse().ok()).flatten()
+}
+
 /// 接口不说明模型的用途，只能按名称判断。认不出的都保留。
 fn can_chat(id: &str, official_openai: bool) -> bool {
     /// 各家通用的非聊天类型。
-    const OTHER_KINDS: [&str; 8] = [
+    const OTHER_KINDS: [&str; 9] = [
         "embedding",
         "rerank",
         "moderation",
@@ -106,7 +196,11 @@ fn can_chat(id: &str, official_openai: bool) -> bool {
         "dall-e",
         "gpt-image",
         "realtime",
+        // Codex 内部用来审核操作的模型。
+        "auto-review",
     ];
+    /// 名称里单独成词时，说明它处理的是声音、图片或视频。
+    const OTHER_WORDS: [&str; 6] = ["audio", "image", "live", "sora", "tts", "video"];
     /// OpenAI 自家的其他类型，以及只支持 Responses 接口的型号。
     const OPENAI_OTHER: [&str; 15] = [
         "audio",
@@ -131,8 +225,11 @@ fn can_chat(id: &str, official_openai: bool) -> bool {
     }
     let mut words = id.split(|c: char| !c.is_ascii_alphanumeric());
     // 微调模型的名称里有用户自己起的词，不按词判断。
-    if !official_openai || id.starts_with("ft:") {
-        return !words.any(|word| word == "tts");
+    if id.starts_with("ft:") {
+        return true;
+    }
+    if !official_openai {
+        return !words.any(|word| OTHER_WORDS.contains(&word));
     }
     !words.any(|word| OPENAI_OTHER.contains(&word))
 }
@@ -161,6 +258,7 @@ mod tests {
             id: id.into(),
             created: Some(created),
             output_modalities: None,
+            supported_endpoint_types: None,
         }
     }
 
@@ -186,7 +284,7 @@ mod tests {
                 .zip(1u8..)
                 .map(|(id, n)| model(id, n.into()))
                 .collect();
-            chat_models(list, official)
+            chat_models(list, official, false)
         };
         assert_eq!(
             models(true),
@@ -203,7 +301,69 @@ mod tests {
         );
         let mut drawing = model("draws", 1.);
         drawing.output_modalities = Some(vec!["image".into()]);
-        assert!(chat_models(vec![drawing], false).is_empty());
+        assert!(chat_models(vec![drawing], false, false).is_empty());
+    }
+
+    /// 中转站给所有模型填同一个时间，顺序也是乱的。
+    #[test]
+    fn sorts_by_version_when_times_are_useless() {
+        let sorted = |ids: &[&str]| {
+            let list = ids.iter().map(|id| model(id, 1626777600.)).collect();
+            chat_models(list, false, false)
+        };
+        assert_eq!(
+            sorted(&[
+                "gpt-4o-audio-preview",
+                "gpt-6-sol",
+                "gpt-5.4-2026-03-05",
+                "gpt-reserve",
+                "gpt-6.1-terra",
+                "deepseek-v4-pro",
+                "gpt-6.2-sol",
+                "gpt-5.2-chat-latest",
+                "codex-auto-review",
+                "o3",
+                "gpt-5.6-terra",
+                "gpt-5.6",
+                "gpt-4-32k",
+                "gpt-6.3-astra",
+            ]),
+            [
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6-sol",
+                "gpt-5.6",
+                "gpt-5.6-terra",
+                "gpt-5.4-2026-03-05",
+                "gpt-5.2-chat-latest",
+                "o3",
+                "gpt-4-32k",
+                "gpt-reserve",
+                "deepseek-v4-pro",
+            ]
+        );
+        assert_eq!(
+            sorted(&[
+                "claude-3-5-sonnet-20241022",
+                "claude-haiku-4-5-20251001",
+                "claude-opus-5-6",
+                "claude-opus-5",
+            ]),
+            [
+                "claude-opus-5-6",
+                "claude-opus-5",
+                "claude-haiku-4-5-20251001",
+                "claude-3-5-sonnet-20241022",
+            ]
+        );
+        assert_eq!(
+            sorted(&["qwen2.5-72b", "qwen3-max", "qwen-vl-70b"]),
+            ["qwen3-max", "qwen2.5-72b", "qwen-vl-70b"]
+        );
+        let mut drawing = model("some-painter", 1.);
+        drawing.supported_endpoint_types = Some(vec!["image-generation".into(), "openai".into()]);
+        assert!(chat_models(vec![drawing], false, false).is_empty());
     }
 
     #[test]
