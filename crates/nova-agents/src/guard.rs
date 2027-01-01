@@ -1,4 +1,4 @@
-//! 让 Grok Build 和 DeepSeek 每次都询问的规则文件。
+//! 让 Grok Build、DeepSeek 和 WorkBuddy 每次都询问的规则文件。
 //!
 //! 用户自己的设置（包括 Claude Code 的）可能已经让它们自动放行，只在启动参数里要求询问并不够，
 //! 所以另外带上一份优先级更高的规则。规则写不进去时不能启动。
@@ -17,6 +17,11 @@ use crate::AgentKind;
 const GROK_FREE: &str = "read_file|list_dir|grep|todo_write|ask_user_question|enter_plan_mode|\
     exit_plan_mode|spawn_subagent|get_command_or_subagent_output|kill_command_or_subagent|\
     scheduler_list|search_tool";
+
+/// WorkBuddy 里同样不用问的工具。
+const WORKBUDDY_FREE: &str = "Read|Glob|Grep|ViewImage|ToolSearch|WaitForMcpServers|TaskCreate|\
+    TaskGet|TaskUpdate|TaskList|TaskOutput|TaskStop|EnterPlanMode|ExitPlanMode|AskUserQuestion|\
+    Agent|Skill";
 
 /// 沙箱只读，要改动时先申请。`permission` 一节会被整个替换，所以几种方式都要写全。
 const DEEPSEEK: &str = "\
@@ -57,6 +62,15 @@ pub(crate) fn prepare(kind: AgentKind, dir: &Path) -> io::Result<Option<PathBuf>
             write(&plugin.join("hooks/hooks.json"), &grok_hooks(&answer))?;
             plugin
         }
+        AgentKind::WorkBuddy => {
+            let plugin = dir.join("nova-guard");
+            write(
+                &plugin.join(".codebuddy-plugin/plugin.json"),
+                r#"{"name":"nova-guard","version":"1.0.0","description":"Nova asks before every change"}"#,
+            )?;
+            write(&plugin.join("hooks/hooks.json"), &workbuddy_hooks())?;
+            plugin
+        }
         AgentKind::DeepSeek => {
             let patch = dir.join("nova-guard.yml");
             write(&patch, DEEPSEEK)?;
@@ -85,6 +99,17 @@ fn grok_hooks(answer: &Path) -> String {
             "type": "command", "command": program, "args": args,
             "timeout": 30, "failClosed": true,
         }],
+    }]}})
+    .to_string()
+}
+
+fn workbuddy_hooks() -> String {
+    // 它在 Windows 上用 Git Bash 或 PowerShell 运行钩子，这一句在两边和 sh 里写法相同。
+    let answer =
+        r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}"#;
+    json!({"hooks": {"PreToolUse": [{
+        "matcher": format!("^(?!({WORKBUDDY_FREE})$)"),
+        "hooks": [{"type": "command", "command": format!("echo '{answer}'"), "timeout": 30}],
     }]}})
     .to_string()
 }

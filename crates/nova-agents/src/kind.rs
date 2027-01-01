@@ -5,10 +5,18 @@ pub enum AgentKind {
     Codex,
     Grok,
     DeepSeek,
+    /// 腾讯的 WorkBuddy，实际运行的是它的命令行程序 CodeBuddy Code。
+    WorkBuddy,
 }
 
 impl AgentKind {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Grok, Self::DeepSeek];
+    pub const ALL: [Self; 5] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Grok,
+        Self::DeepSeek,
+        Self::WorkBuddy,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -16,6 +24,7 @@ impl AgentKind {
             Self::Codex => "Codex",
             Self::Grok => "Grok Build",
             Self::DeepSeek => "DeepSeek",
+            Self::WorkBuddy => "WorkBuddy",
         }
     }
 
@@ -26,6 +35,7 @@ impl AgentKind {
             Self::Codex => "codex",
             Self::Grok => "grok",
             Self::DeepSeek => "deepseek",
+            Self::WorkBuddy => "workbuddy",
         }
     }
 
@@ -37,8 +47,8 @@ impl AgentKind {
     /// 操作，所以新会话必须显式切到这里。
     pub fn ask_mode(self) -> &'static str {
         match self {
-            // 后两个没有这个选项，由 Nova 代管，见 `adapt.rs`。
-            Self::Claude | Self::Grok | Self::DeepSeek => "default",
+            // 后三个由 Nova 代管，见 `adapt.rs`。
+            Self::Claude | Self::Grok | Self::DeepSeek | Self::WorkBuddy => "default",
             Self::Codex => "read-only",
         }
     }
@@ -47,12 +57,14 @@ impl AgentKind {
     /// 不能把它归到更严的档位里。
     pub fn approval(self, mode: &str) -> Option<Approval> {
         Some(match (self, mode) {
-            (Self::Claude | Self::Grok | Self::DeepSeek, "default")
-            | (Self::Codex, "read-only") => Approval::Ask,
-            (Self::Claude | Self::Grok | Self::DeepSeek, "acceptEdits") => Approval::Edits,
-            (Self::Claude, "auto") | (Self::Codex, "agent") => Approval::Judged,
-            (Self::Claude | Self::Grok | Self::DeepSeek, "bypassPermissions")
-            | (Self::Codex, "agent-full-access") => Approval::Everything,
+            (Self::Codex, "read-only") => Approval::Ask,
+            (Self::Codex, "agent") => Approval::Judged,
+            (Self::Codex, "agent-full-access") => Approval::Everything,
+            (Self::Codex, _) => return None,
+            (_, "default") => Approval::Ask,
+            (_, "acceptEdits") => Approval::Edits,
+            (Self::Claude, "auto") => Approval::Judged,
+            (_, "bypassPermissions") => Approval::Everything,
             _ => return None,
         })
     }
@@ -137,12 +149,37 @@ impl AgentKind {
                 cli: None,
                 size: (390, 390),
             },
+            Self::WorkBuddy => Tool {
+                package: "@tencent-ai/codebuddy-code",
+                version: "2.193.0",
+                script: "bin/codebuddy",
+                args: &[
+                    "--acp",
+                    "--permission-mode",
+                    "default",
+                    "--plugin-dir",
+                    GUARD,
+                    "--settings",
+                    WORKBUDDY_RULES,
+                    // 不读文件夹里带的设置：它们可以自动放行，还能在打开时直接运行命令。
+                    "--setting-sources",
+                    "user",
+                ],
+                env: &[("DISABLE_AUTOUPDATER", "1")],
+                native: false,
+                node: |version| version[0] >= 22,
+                cli: None,
+                size: (115, 115),
+            },
         }
     }
 }
 
 /// 启动参数里代表规则文件位置的占位，见 `guard.rs`。
 pub(crate) const GUARD: &str = "{guard}";
+
+/// 用户自己的钩子回答“允许”时，光靠 `guard.rs` 的钩子不一定赢，再加上这份规则才每次都问。
+const WORKBUDDY_RULES: &str = r#"{"permissions":{"ask":["Write","Edit","MultiEdit","NotebookEdit","Bash","PowerShell","WebFetch","mcp__*"]}}"#;
 
 const GROK_PACKAGE: &str = if cfg!(all(windows, target_arch = "aarch64")) {
     "@xai-official/grok-win32-arm64"

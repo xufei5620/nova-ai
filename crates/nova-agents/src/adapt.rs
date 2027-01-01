@@ -1,11 +1,13 @@
-//! Grok Build 和 DeepSeek 与标准 ACP 不同的地方，在这里换成标准消息，客户端和界面不用区分。
+//! Grok Build、DeepSeek 和 WorkBuddy 与标准 ACP 不同的地方，在这里换成标准消息，客户端和界面
+//! 不用区分。
 //!
-//! 这两家都没有“权限方式”选项。程序一律以每次询问的方式启动（见 `guard.rs`），
+//! 这几家的权限方式都由 Nova 代管：前两家没有这个选项，WorkBuddy 有，但会被用户以前的设置绕过。
+//! 程序一律以每次询问的方式启动（见 `guard.rs`），
 //! 要不要自动同意由 Nova 在这里决定。
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
+    env, fs,
     path::{Component, Path, PathBuf},
 };
 
@@ -18,21 +20,63 @@ use crate::{AgentKind, ConfigChoice, ConfigOption};
 const MAX_COMPARED: u64 = 1024 * 1024;
 /// 沙箱拒绝时，DeepSeek 写给模型看的说明都以它开头。
 const SANDBOX_NOTE: &str = "[sandbox: ";
+const PLAN: &str = "plan";
+/// WorkBuddy 放工具原名和原始结果的字段。
+const TOOL_NAME: &str = "codebuddy.ai/toolName";
+const RESPONSE: &str = "codebuddy.ai/rawResponse";
 
 pub(crate) struct Adapter {
     kind: AgentKind,
     cwd: PathBuf,
     mode: Mode,
-    /// DeepSeek 正在做的步骤。它的审批消息只有编号，内容要从这里补上。
+    /// WorkBuddy 正在只做计划，这时不自动同意任何操作。
+    planning: bool,
+    /// 正在做的步骤。DeepSeek 和 WorkBuddy 的审批消息只有编号，内容要从这里补上。
     calls: HashMap<String, Value>,
-    /// 等待回答的提问：消息编号和各个问题的原文。
-    questions: HashMap<String, Vec<String>>,
+    /// 等待回答的提问，按消息编号存放。
+    questions: HashMap<String, Asked>,
+    /// 要赶在下一条回答之前发出的请求：方法和参数。
+    requests: Vec<(&'static str, Value)>,
     /// 等待确认的计划的消息编号。
     plans: Vec<String>,
     /// 有专门界面、不单独显示的步骤。完成时的消息只有编号，要靠它认出来。
     separate: HashSet<String>,
     /// Grok 存放计划的文件，写它不算改用户的文件。
     plan_file: Option<PathBuf>,
+}
+
+/// 会离开 Nova 的会话、另开后台或远程控制，或只对终端界面有用的命令。后台会话不带 `guard.rs` 的
+/// 规则，可以不经询问改文件，所以菜单里不列，手动输入也不发。
+const WORKBUDDY_OUTSIDE: [&str; 22] = [
+    "agent-mode",
+    "background",
+    "bg",
+    "branch",
+    "btw",
+    "clear",
+    "copy",
+    "debug",
+    "delegate",
+    "fork",
+    "fork-bg",
+    "gateway",
+    "keybindings",
+    "login",
+    "logout",
+    "multitask",
+    "new",
+    "reload-plugins",
+    "remote-control",
+    "statusline",
+    "tool-mode",
+    "web",
+];
+
+struct Asked {
+    /// 各个问题的原文。
+    questions: Vec<String>,
+    session: Value,
+    call: Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,37 +112,103 @@ impl Adapter {
             kind,
             cwd: cwd.to_path_buf(),
             mode: Mode::Ask,
+            planning: false,
             calls: HashMap::new(),
             questions: HashMap::new(),
+            requests: Vec::new(),
             plans: Vec::new(),
             separate: HashSet::new(),
             plan_file: None,
         }
     }
 
-    /// 权限方式由 Nova 管理，程序自己没有这个选项。
+    /// 权限方式由 Nova 管理。
     pub fn owns_mode(&self) -> bool {
-        matches!(self.kind, AgentKind::Grok | AgentKind::DeepSeek)
+        matches!(
+            self.kind,
+            AgentKind::Grok | AgentKind::DeepSeek | AgentKind::WorkBuddy
+        )
     }
 
-    /// 切换权限方式。不认识的值不改。
-    pub fn set_mode(&mut self, value: &str) {
-        if let Some(mode) = Mode::ALL.into_iter().find(|mode| mode.value() == value) {
-            self.mode = mode;
+    /// 程序自己也有权限方式，打开会话后要先切到每次询问。
+    pub fn has_own_mode(&self) -> bool {
+        !matches!(self.kind, AgentKind::Grok | AgentKind::DeepSeek)
+    }
+
+    /// 切换权限方式，不认识的值不改。返回程序自己也要切到的方式。
+    pub fn set_mode(&mut self, value: &str) -> Option<&'static str> {
+        if self.kind == AgentKind::WorkBuddy && value == PLAN {
+            return Some(PLAN);
         }
+        let mode = Mode::ALL.into_iter().find(|mode| mode.value() == value)?;
+        self.mode = mode;
+        self.planning.then_some(Mode::Ask.value())
+    }
+
+    /// 程序自己换到了既不询问、也不是只做计划的方式，要切回去。
+    pub fn strayed(&self, options: &[ConfigOption]) -> bool {
+        self.kind == AgentKind::WorkBuddy
+            && options.iter().any(|option| {
+                option.category == "mode"
+                    && ![Mode::Ask.value(), PLAN].contains(&option.current.as_str())
+            })
+    }
+
+    /// 声明 Nova 支持的扩展。
+    pub fn initialize(&self, mut params: Value) -> Value {
+        if self.kind == AgentKind::WorkBuddy {
+            // 不声明的话，它不会向用户提问。
+            params["clientCapabilities"]["_meta"]["codebuddy.ai"] = json!({"question": true});
+        }
+        params
+    }
+
+    /// 能不能接着以前的会话。WorkBuddy 找不到记录时不报错，会悄悄开一个空的，所以先看记录在不在。
+    pub fn remembers(&self, session: &str) -> bool {
+        self.kind != AgentKind::WorkBuddy
+            || workbuddy_dir().is_some_and(|dir| has_record(&dir, session))
+    }
+
+    /// 不能发给程序的命令。返回命令的名字。
+    pub fn refused<'a>(&self, text: &'a str) -> Option<&'a str> {
+        let name = text.trim_start().strip_prefix('/')?;
+        let name = name.split_whitespace().next()?;
+        let outside = WORKBUDDY_OUTSIDE.contains(&name.to_lowercase().as_str());
+        (self.kind == AgentKind::WorkBuddy && outside).then_some(name)
+    }
+
+    /// 取出要赶在回答之前发出的请求。
+    pub fn take_requests(&mut self) -> Vec<(&'static str, Value)> {
+        std::mem::take(&mut self.requests)
     }
 
     /// 给程序报告的选项补上权限方式。
-    pub fn options(&self, mut options: Vec<ConfigOption>) -> Vec<ConfigOption> {
+    pub fn options(&mut self, mut options: Vec<ConfigOption>) -> Vec<ConfigOption> {
+        if self.kind == AgentKind::WorkBuddy {
+            self.planning = options
+                .iter()
+                .any(|option| option.category == "mode" && option.current == PLAN);
+            // 沙箱等选项没有合适的说明，也不影响询问，先不显示。
+            options.retain(|option| ["model", "thought_level"].contains(&option.category.as_str()));
+        }
         if self.owns_mode() {
             options.retain(|option| option.category != "mode");
+            let plan = (self.kind == AgentKind::WorkBuddy).then(|| ConfigChoice {
+                value: PLAN.into(),
+                name: "Plan".into(),
+                description: String::new(),
+            });
             options.insert(
                 0,
                 ConfigOption {
                     id: "mode".into(),
                     name: "Mode".into(),
                     category: "mode".into(),
-                    current: self.mode.value().into(),
+                    current: if self.planning {
+                        PLAN.into()
+                    } else {
+                        self.mode.value().into()
+                    },
                     choices: Mode::ALL
                         .into_iter()
                         .map(|mode| ConfigChoice {
@@ -106,6 +216,7 @@ impl Adapter {
                             name: mode.name().into(),
                             description: String::new(),
                         })
+                        .chain(plan)
                         .collect(),
                 },
             );
@@ -128,6 +239,7 @@ impl Adapter {
             AgentKind::Claude | AgentKind::Codex => Some(message),
             AgentKind::Grok => self.grok(message),
             AgentKind::DeepSeek => self.deepseek(message),
+            AgentKind::WorkBuddy => self.workbuddy(message),
         }
     }
 
@@ -144,6 +256,7 @@ impl Adapter {
         let plan = self.plan_file.as_deref();
         let allowed = match self.mode {
             _ if !paths.is_empty() && paths.iter().all(|path| Some(path.as_path()) == plan) => true,
+            _ if self.planning => !paths.is_empty() && paths.iter().all(|path| is_plan(path)),
             Mode::Ask => false,
             Mode::AcceptEdits => {
                 !paths.is_empty() && paths.iter().all(|path| is_inside(path, &self.cwd))
@@ -163,23 +276,28 @@ impl Adapter {
         let key = id.to_string();
         if let Some(index) = self.plans.iter().position(|plan| *plan == key) {
             self.plans.remove(index);
+            if self.kind == AgentKind::WorkBuddy {
+                if result["outcome"]["optionId"] == "allow" {
+                    // 按钮上写的是“每一步都问我”。
+                    self.mode = Mode::Ask;
+                }
+                return result;
+            }
             let approved = result["outcome"]["optionId"] == "approve";
             return json!({"outcome": if approved { "approved" } else { "cancelled" }});
         }
-        let Some(questions) = self.questions.remove(&key) else {
+        let Some(asked) = self.questions.remove(&key) else {
             return result;
         };
+        if self.kind == AgentKind::WorkBuddy {
+            return self.workbuddy_answer(asked, &result);
+        }
         if result["action"] != "accept" {
             return json!({"outcome": "cancelled"});
         }
         let mut answers = Map::new();
-        for (index, question) in questions.into_iter().enumerate() {
-            let content = |suffix: &str| match &result["content"][format!("q{index:02}{suffix}")] {
-                Value::Array(many) => many.clone(),
-                Value::Null => Vec::new(),
-                one => vec![one.clone()],
-            };
-            let chosen = [content(""), content("_other")].concat();
+        for (index, question) in asked.questions.into_iter().enumerate() {
+            let chosen = chosen(&result, index);
             if !chosen.is_empty() {
                 answers.insert(question, chosen.into());
             }
@@ -189,7 +307,10 @@ impl Adapter {
 
     fn grok(&mut self, mut message: Value) -> Option<Value> {
         match message["method"].as_str() {
-            Some("_x.ai/ask_user_question") => Some(self.ask_question(message)),
+            Some("_x.ai/ask_user_question") => {
+                let asked = message["params"]["questions"].clone();
+                Some(self.ask_question(&message, &asked))
+            }
             Some("_x.ai/exit_plan_mode") => {
                 self.plans.push(message["id"].to_string());
                 let params = &message["params"];
@@ -288,12 +409,11 @@ impl Adapter {
         true
     }
 
-    /// 把 Grok 的提问换成标准表单。
-    fn ask_question(&mut self, message: Value) -> Value {
+    /// 把提问换成标准表单。
+    fn ask_question(&mut self, message: &Value, asked: &Value) -> Value {
         let mut properties = Map::new();
         let mut questions = Vec::new();
-        let list = message["params"]["questions"].as_array();
-        for (index, item) in list.into_iter().flatten().enumerate() {
+        for (index, item) in asked.as_array().into_iter().flatten().enumerate() {
             let choices: Vec<_> = item["options"]
                 .as_array()
                 .into_iter()
@@ -315,7 +435,12 @@ impl Adapter {
         }
         // 只有一个短问题时，界面显示的是这一句，不是字段的标题。
         let heading = questions.first().cloned();
-        self.questions.insert(message["id"].to_string(), questions);
+        let asked = Asked {
+            questions,
+            session: message["params"]["sessionId"].clone(),
+            call: message["params"]["toolCall"]["toolCallId"].clone(),
+        };
+        self.questions.insert(message["id"].to_string(), asked);
         json!({
             "jsonrpc": "2.0", "id": message["id"], "method": "elicitation/create",
             "params": {"mode": "form", "message": heading, "requestedSchema": {"properties": properties}},
@@ -445,6 +570,211 @@ impl Adapter {
             json!([{"type": "content", "content": {"type": "text", "text": output.trim()}}]);
         Some(())
     }
+
+    fn workbuddy(&mut self, mut message: Value) -> Option<Value> {
+        match message["method"].as_str() {
+            Some("session/update") => {
+                let update = &mut message["params"]["update"];
+                if let Some(commands) = update["availableCommands"].as_array_mut() {
+                    commands.retain(|command| {
+                        let name = command["name"].as_str().unwrap_or_default();
+                        !WORKBUDDY_OUTSIDE.contains(&name)
+                    });
+                }
+                let kind = update["sessionUpdate"].as_str().unwrap_or_default();
+                let shown = !kind.starts_with("tool_call") || self.workbuddy_call(update);
+                shown.then_some(message)
+            }
+            Some("session/request_permission") => self.workbuddy_permission(message),
+            Some(_) => Some(message),
+            None => {
+                if let Some(methods) = message["result"]["authMethods"].as_array_mut() {
+                    // 另外两种是腾讯内部和企业自建的，需要先填域名。
+                    methods
+                        .retain(|method| method["id"] == "internal" || method["id"] == "external");
+                    for method in methods {
+                        let name = if method["id"] == "internal" {
+                            tr("用微信登录（国内版）", "WeChat (China edition)")
+                        } else {
+                            tr(
+                                "用 Google 或 GitHub 登录（国际版）",
+                                "Google or GitHub (global edition)",
+                            )
+                        };
+                        method["name"] = name.into();
+                    }
+                    // 它能恢复会话，只是没有声明。
+                    message["result"]["agentCapabilities"]["sessionCapabilities"]["resume"] =
+                        json!({});
+                }
+                Some(message)
+            }
+        }
+    }
+
+    /// 整理 WorkBuddy 的一个步骤。返回 `false` 表示不单独显示。
+    fn workbuddy_call(&mut self, call: &mut Value) -> bool {
+        let Some(id) = call["toolCallId"].as_str().map(str::to_string) else {
+            return true;
+        };
+        let tool = call["_meta"][TOOL_NAME].as_str().unwrap_or_default();
+        let separate = tool == "EnterPlanMode"
+            || tool == "AskUserQuestion"
+            || (tool.starts_with("Task") && tool != "TaskStop");
+        if separate {
+            return false;
+        }
+        if tool == "ExitPlanMode" {
+            // 计划在审批里显示，这里只要结果，说明是写给模型看的。
+            call["content"] = Value::Null;
+            call["rawOutput"] = Value::Null;
+            return matches!(call["status"].as_str(), Some("completed" | "failed"));
+        }
+        match call["status"].as_str() {
+            // 参数还没写完，这时的内容是参数的原文。
+            None | Some("in_progress") if call["rawOutput"].is_null() => {
+                // 还不知道种类和完整的标题，等下一条。
+                return false;
+            }
+            Some("completed" | "failed") => {
+                let known = self.calls.remove(&id);
+                if known.is_some_and(|known| known["kind"] == "edit")
+                    && call["status"] == "completed"
+                {
+                    // 写给模型看的套话，改动本身已经显示了。
+                    call["content"] = Value::Null;
+                    call["rawOutput"] = Value::Null;
+                } else if let Some(text) = call["rawOutput"]["text"].as_str() {
+                    let text = command_output(text);
+                    if call["_meta"][RESPONSE]["exitCode"].as_i64().unwrap_or(0) != 0 {
+                        call["status"] = "failed".into();
+                    }
+                    call["content"] =
+                        json!([{"type": "content", "content": {"type": "text", "text": text}}]);
+                }
+            }
+            _ => {
+                if call["kind"] == "execute" {
+                    // 这时的内容是命令的说明，不是输出。
+                    call["content"] = Value::Null;
+                }
+                absolute_paths(call, &self.cwd);
+                self.calls.insert(id, call.clone());
+            }
+        }
+        true
+    }
+
+    fn workbuddy_permission(&mut self, mut message: Value) -> Option<Value> {
+        let call = &message["params"]["toolCall"];
+        let tool = call["_meta"][TOOL_NAME].as_str().unwrap_or_default();
+        if tool == "AskUserQuestion" {
+            let asked = call["rawInput"]["questions"].clone();
+            return Some(self.ask_question(&message, &asked));
+        }
+        if tool == "ExitPlanMode" {
+            self.plans.push(message["id"].to_string());
+            let written = [
+                &call["_meta"]["codebuddy.ai/plan"],
+                &call["rawInput"]["plan"],
+            ];
+            let plan = written
+                .into_iter()
+                .find_map(Value::as_str)
+                .unwrap_or_default();
+            let content = json!([{"type": "content", "content": {"type": "text", "text": plan}}]);
+            message["params"]["toolCall"] = json!({
+                "toolCallId": call["toolCallId"], "kind": "switch_mode",
+                "title": "", "content": content,
+            });
+            // 另一个“退出计划模式”用输入框里的开关代替。
+            if let Some(options) = message["params"]["options"].as_array_mut() {
+                options.retain(|option| option["optionId"] != "reject_and_exit_plan");
+            }
+        } else if let Some(known) = call["toolCallId"].as_str().and_then(|id| self.calls.get(id))
+            // 内容对不上时不能拿之前的来判断，只显示这一次的。
+            && known["rawInput"] == call["rawInput"]
+        {
+            message["params"]["toolCall"] = known.clone();
+        }
+        keep_one_time_choices(&mut message["params"]["options"]);
+        Some(message)
+    }
+
+    /// 回答 WorkBuddy 的提问。答案要用单独的请求先交给它，再同意这一步。
+    fn workbuddy_answer(&mut self, asked: Asked, result: &Value) -> Value {
+        if result["action"] == "cancel" {
+            return json!({"outcome": {"outcome": "cancelled"}});
+        }
+        let mut answers = Map::new();
+        for index in 0..asked.questions.len() {
+            let chosen = chosen(result, index);
+            let answer = if chosen.is_empty() {
+                json!("(The user skipped this question)")
+            } else {
+                chosen.into()
+            };
+            answers.insert(format!("q_{index}"), answer);
+        }
+        self.requests.push((
+            "_codebuddy.ai/resolveInterruption",
+            json!({"sessionId": asked.session, "toolCallId": asked.call,
+                "decision": "allow", "answers": answers}),
+        ));
+        json!({"outcome": {"outcome": "selected", "optionId": "allow"}})
+    }
+}
+
+/// 表单里一个问题选的和自己写的内容。
+fn chosen(result: &Value, index: usize) -> Vec<Value> {
+    let content = |suffix: &str| match &result["content"][format!("q{index:02}{suffix}")] {
+        Value::Array(many) => many.clone(),
+        Value::Null => Vec::new(),
+        one => vec![one.clone()],
+    };
+    [content(""), content("_other")].concat()
+}
+
+/// 去掉 WorkBuddy 写给模型看的格式，只留命令的输出。不是这个格式时原样返回。
+fn command_output(text: &str) -> String {
+    let parts = text.strip_prefix("Stdout: ").and_then(|rest| {
+        let (rest, _) = rest.rsplit_once("\nExit Code: ")?;
+        rest.rsplit_once("\nStderr: ")
+    });
+    let Some((out, err)) = parts else {
+        return text.into();
+    };
+    let kept = [out, err].map(str::trim_end);
+    let kept = kept.into_iter().filter(|part| *part != "(empty)");
+    kept.collect::<Vec<_>>().join("\n")
+}
+
+/// WorkBuddy 存放设置和会话记录的文件夹。
+fn workbuddy_dir() -> Option<PathBuf> {
+    match env::var_os("CODEBUDDY_CONFIG_DIR") {
+        Some(dir) => Some(dir.into()),
+        None => Some(env::home_dir()?.join(".codebuddy")),
+    }
+}
+
+/// 会话记录在 `projects/<文件夹>/<编号>.jsonl`。
+fn has_record(dir: &Path, session: &str) -> bool {
+    let name = format!("{session}.jsonl");
+    let projects = fs::read_dir(dir.join("projects"));
+    projects.is_ok_and(|projects| {
+        projects
+            .flatten()
+            .any(|project| project.path().join(&name).is_file())
+    })
+}
+
+/// 是不是 WorkBuddy 的计划文件，写它不算改用户的文件。
+fn is_plan(path: &Path) -> bool {
+    workbuddy_dir().is_some_and(|dir| {
+        path.parent() == Some(&dir.join("plans"))
+            && path.extension().is_some_and(|extension| extension == "md")
+            && !path.is_symlink()
+    })
 }
 
 /// “始终允许”会被程序自己记住，而 Nova 仍然每次都问，留着只会误导。
@@ -712,6 +1042,147 @@ mod tests {
         let done = json!({"sessionUpdate": "tool_call_update", "toolCallId": "t",
             "status": "completed"});
         assert_eq!(adapter.incoming(update(done)), None);
+    }
+
+    fn buddy(name: &str, update: Value) -> Value {
+        let mut update = update;
+        update["toolCallId"] = "t".into();
+        update["_meta"][TOOL_NAME] = name.into();
+        super::tests::update(update)
+    }
+
+    /// WorkBuddy 的一次写文件：先是步骤，再是只有编号和参数的审批。
+    fn buddy_write(adapter: &mut Adapter, path: &Path) -> Value {
+        let input = json!({"file_path": path, "content": "新"});
+        let early = json!({"sessionUpdate": "tool_call_update", "rawInput": input,
+            "content": [{"type": "content", "content": {"type": "text", "text": "{}"}}]});
+        assert_eq!(adapter.incoming(buddy("Write", early)), None);
+        let call = json!({"sessionUpdate": "tool_call", "status": "pending", "kind": "edit",
+            "title": "Write", "rawInput": input, "locations": [{"path": path}],
+            "content": [{"type": "diff", "path": path, "oldText": null, "newText": "新"}]});
+        adapter.incoming(buddy("Write", call)).unwrap();
+        let call = json!({"toolCallId": "t", "rawInput": input, "_meta": {TOOL_NAME: "Write"}});
+        adapter.incoming(ask(call)).unwrap()["params"].take()
+    }
+
+    fn mode_option(current: &str) -> Vec<ConfigOption> {
+        vec![ConfigOption {
+            id: "mode".into(),
+            name: String::new(),
+            category: "mode".into(),
+            current: current.into(),
+            choices: Vec::new(),
+        }]
+    }
+
+    #[test]
+    fn workbuddy_approvals_follow_the_chosen_mode() {
+        let cwd = temp("workbuddy");
+        let mut adapter = Adapter::new(AgentKind::WorkBuddy, &cwd);
+        let params = buddy_write(&mut adapter, &cwd.join("a"));
+        assert_eq!(params["toolCall"]["content"][0]["newText"], "新");
+        assert_eq!(params["options"].as_array().unwrap().len(), 2);
+        assert_eq!(adapter.approve(&params), None);
+        assert_eq!(adapter.set_mode("acceptEdits"), None);
+        assert!(adapter.approve(&params).is_some());
+        let outside = buddy_write(&mut adapter, Path::new("/elsewhere/a"));
+        assert_eq!(adapter.approve(&outside), None);
+
+        // 审批的参数和之前的步骤对不上时，不按之前的放行。
+        buddy_write(&mut adapter, &cwd.join("a"));
+        let other = json!({"toolCallId": "t", "rawInput": {"file_path": "/etc/hosts"},
+            "_meta": {TOOL_NAME: "Write"}});
+        let message = adapter.incoming(ask(other)).unwrap();
+        assert_eq!(adapter.approve(&message["params"]), None);
+        fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[test]
+    fn workbuddy_planning_never_approves_on_its_own() {
+        let cwd = temp("planning");
+        let mut adapter = Adapter::new(AgentKind::WorkBuddy, &cwd);
+        adapter.set_mode("bypassPermissions");
+        assert_eq!(adapter.set_mode("plan"), Some("plan"));
+        let options = adapter.options(mode_option("plan"));
+        assert_eq!(options[0].current, "plan");
+        assert_eq!(options[0].choices.len(), 4);
+        let params = buddy_write(&mut adapter, &cwd.join("a"));
+        assert_eq!(adapter.approve(&params), None);
+
+        let plan = json!({"toolCallId": "p", "rawInput": {},
+            "_meta": {TOOL_NAME: "ExitPlanMode", "codebuddy.ai/plan": "# 计划"}});
+        let message = adapter.incoming(ask(plan)).unwrap();
+        let call = &message["params"]["toolCall"];
+        assert_eq!(call["kind"], "switch_mode");
+        assert_eq!(call["content"][0]["content"]["text"], "# 计划");
+        let answer = json!({"outcome": {"outcome": "selected", "optionId": "allow"}});
+        assert_eq!(adapter.outgoing(&json!(1), answer.clone()), answer);
+        assert_eq!(
+            adapter.options(mode_option("default"))[0].current,
+            "default"
+        );
+
+        assert!(adapter.strayed(&mode_option("fullAccess")));
+        assert!(!adapter.strayed(&mode_option("plan")));
+        fs::remove_dir_all(cwd).unwrap();
+    }
+
+    #[test]
+    fn workbuddy_answers_are_sent_before_the_approval() {
+        let mut adapter = Adapter::new(AgentKind::WorkBuddy, Path::new("/w"));
+        let question = json!({"toolCallId": "q", "_meta": {TOOL_NAME: "AskUserQuestion"},
+            "rawInput": {"questions": [
+                {"question": "颜色？", "options": [{"label": "红"}]}, {"question": "还有？"}]}});
+        let form = adapter.incoming(ask(question.clone())).unwrap();
+        assert_eq!(form["method"], "elicitation/create");
+        let accepted = json!({"action": "accept", "content": {"q00": "红"}});
+        let result = adapter.outgoing(&json!(1), accepted);
+        assert_eq!(result["outcome"]["optionId"], "allow");
+        let requests = adapter.take_requests();
+        assert_eq!(requests[0].1["toolCallId"], "q");
+        assert_eq!(requests[0].1["answers"]["q_0"], json!(["红"]));
+        assert!(requests[0].1["answers"]["q_1"].is_string());
+
+        adapter.incoming(ask(question)).unwrap();
+        let result = adapter.outgoing(&json!(1), json!({"action": "cancel"}));
+        assert_eq!(result["outcome"]["outcome"], "cancelled");
+        assert!(adapter.take_requests().is_empty());
+    }
+
+    #[test]
+    fn workbuddy_commands_that_escape_the_rules_are_refused() {
+        let adapter = Adapter::new(AgentKind::WorkBuddy, Path::new("/w"));
+        assert_eq!(adapter.refused(" /BG 做"), Some("BG"));
+        assert_eq!(adapter.refused("/compact"), None);
+        assert_eq!(adapter.refused("说说 /bg"), None);
+        let commands = json!({"sessionUpdate": "available_commands_update",
+            "availableCommands": [{"name": "bg"}, {"name": "compact"}]});
+        let mut adapter = adapter;
+        let shown = adapter.incoming(update(commands)).unwrap();
+        let shown = &shown["params"]["update"]["availableCommands"];
+        assert_eq!(*shown, json!([{"name": "compact"}]));
+    }
+
+    #[test]
+    fn workbuddy_output_is_readable() {
+        let text = "Stdout: 甲\n乙\r\n\nStderr: (empty)\nExit Code: 3\nSignal: (none)";
+        assert_eq!(command_output(text), "甲\n乙");
+        assert_eq!(command_output("别的"), "别的");
+        let mut adapter = Adapter::new(AgentKind::WorkBuddy, Path::new("/w"));
+        let done = json!({"sessionUpdate": "tool_call_update", "status": "completed",
+            "rawOutput": {"type": "text", "text": text}, "_meta": {RESPONSE: {"exitCode": 3}}});
+        let shown = adapter.incoming(buddy("Bash", done)).unwrap();
+        assert_eq!(shown["params"]["update"]["status"], "failed");
+    }
+
+    #[test]
+    fn workbuddy_sessions_need_their_record() {
+        let dir = temp("records");
+        fs::create_dir_all(dir.join("projects/w")).unwrap();
+        fs::write(dir.join("projects/w/有.jsonl"), "").unwrap();
+        assert!(has_record(&dir, "有"));
+        assert!(!has_record(&dir, "没有"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
