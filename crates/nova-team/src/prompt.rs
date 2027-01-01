@@ -31,6 +31,14 @@ fn copy_note() -> &'static str {
     )
 }
 
+/// 命令每次都要用户点同意，能不用就不用。
+fn command_note() -> &'static str {
+    tr(
+        "改文件用你自带的改文件工具。看文件用自带的读取工具，没有的话就用 cat、ls、rg 这类简单的只读命令，不要拼成脚本。其他命令都要停下来等用户同意，只在真的要运行什么时才用。",
+        "Change files with your built-in editing tool. Read files with your built-in reading tool or, if you have none, with simple read-only commands such as cat, ls and rg, not combined into scripts. Every other command stops to wait for the user's approval, so use one only when something really has to run.",
+    )
+}
+
 /// 主 AI：看一遍文件夹，把活分好。
 pub fn plan(team: &Team) -> String {
     let who: String = if team.roster.members.is_empty() {
@@ -57,19 +65,20 @@ pub fn plan(team: &Team) -> String {
         )
     };
     format!(
-        "{}\n\n{}\n{}\n\n{}\n{who}{own}\n{}",
+        "{}\n{}\n\n{}\n{}\n\n{}\n{who}{own}\n{}",
         tr(
             "你是这次任务的主 AI，只负责安排，不要自己动手改文件。先看一遍当前文件夹里和任务有关的内容。需求里有会影响结果、又猜不出来的地方，先问用户。",
             "You lead this task. Only plan it; do not change any files yourself. First look through the parts of the current folder that matter. If something is unclear, cannot be guessed and would change the result, ask the user first.",
         ),
+        command_note(),
         tr("任务：", "Task:"),
         team.goal,
         tr("可以派活给：", "You can assign work to:"),
         format_args!(
             "{}\n\n{}\n\n```json\n{{\"jobs\": [{{\"title\": \"\", \"who\": \"{}\", \"task\": \"\", \"after\": []}}]}}\n```",
             tr(
-                "怎么分：\n- 件数越少越好，最多 5 件。一个人就能顺手做完的，只分 1 件。\n- 同时做的几件不要改同一个文件。后一件要用到前一件的结果时，写进 after。\n- 对方看不到这段对话，task 里要写全：做什么、涉及哪些文件、做到什么程度算完、几个人之间要对上的名字和格式。",
-                "How to split:\n- Use as few jobs as possible, 5 at most. If one person can easily do it all, give just 1 job.\n- Jobs that run at the same time must not change the same file. When a job needs the result of another, list it in after.\n- They cannot see this conversation, so each task must say everything: what to do, which files, when it counts as done, and any names or formats that must match between people.",
+                "怎么分：\n- 件数越少越好，最多 5 件。一个人就能顺手做完的，只分 1 件。\n- 同时做的几件不要改同一个文件。后一件要用到前一件的结果时，写进 after。\n- 对方看不到这段对话，task 里要写全：做什么、涉及哪些文件、做到什么程度算完、几个人之间要对上的名字和格式。每个人的文件夹位置不同，只写相对路径，不要写完整路径。",
+                "How to split:\n- Use as few jobs as possible, 5 at most. If one person can easily do it all, give just 1 job.\n- Jobs that run at the same time must not change the same file. When a job needs the result of another, list it in after.\n- They cannot see this conversation, so each task must say everything: what to do, which files, when it counts as done, and any names or formats that must match between people. Everyone's folder is in a different place, so give relative paths only, never full ones.",
             ),
             tr(
                 "最后只用下面的格式回答。title 是几个字的名字，用户会看到，用用户的语言写。who 填上面的编号。after 填要先做完的是第几件，从 1 开始，没有就留空。",
@@ -114,8 +123,9 @@ pub fn work(team: &Team, run: &Run) -> String {
         text.push_str(&format!("{}\n{others}\n", tr("其他部分：", "Other parts:")));
     }
     format!(
-        "{text}{}\n\n{}",
+        "{text}{}\n{}\n\n{}",
         copy_note(),
+        command_note(),
         tr(
             "做完后用几句大白话说明：改了什么，检查过什么，还有什么没做到。用用户的语言。",
             "When done, say in a few plain sentences, in the user's language: what you changed, what you checked, and anything left undone.",
@@ -126,7 +136,7 @@ pub fn work(team: &Team, run: &Run) -> String {
 /// 按检查意见或用户的补充要求修改。
 pub fn fix(team: &Team, run: &Run) -> String {
     format!(
-        "{}\n{}\n\n{}\n{}\n\n{}\n\n{}",
+        "{}\n{}\n\n{}\n{}\n\n{}\n{}\n\n{}",
         tr("这个任务已经做了一遍：", "This task has been done once:"),
         team.goal,
         tr(
@@ -135,6 +145,7 @@ pub fn fix(team: &Team, run: &Run) -> String {
         ),
         run.task,
         copy_note(),
+        command_note(),
         tr(
             "先确认每一条是不是真的有问题，确实有的才改，不要顺手改别的。做完后用几句大白话说明改了什么，哪一条没改、为什么。用用户的语言。",
             "First confirm that each point is real, fix only those that are, and change nothing else. Then say in a few plain sentences, in the user's language, what you changed and which points you left and why.",
@@ -150,11 +161,12 @@ pub fn check(team: &Team) -> String {
         .map(|run| format!("## {}\n{}\n\n", run.title, clip(&run.reply)))
         .collect();
     format!(
-        "{}\n\n{}\n{}\n\n{}\n{done}{}\n\n{}\n\n```json\n{{\"ok\": false, \"summary\": \"\", \"problems\": [\"\"]}}\n```",
+        "{}\n{}\n\n{}\n{}\n\n{}\n{done}{}\n\n{}\n\n```json\n{{\"ok\": false, \"summary\": \"\", \"problems\": [\"\"]}}\n```",
         tr(
             "请检查别人做的结果。你只看不改。",
             "Check work done by others. Only look; do not change anything."
         ),
+        command_note(),
         tr("任务：", "Task:"),
         team.goal,
         tr(
@@ -168,8 +180,8 @@ pub fn check(team: &Team) -> String {
                 "The current folder is the result, and every change is in "
             ),
             tr(
-                " 里。先看改动，再看相关的文件。能运行的检查就运行，运行不了的如实说。副本里没有 .git 和被忽略的文件（例如依赖和密钥），缺少它们不算问题。",
-                ". Read the changes first, then the files around them. Run the checks you can and say plainly which you could not. The copy has no .git and no ignored files (such as dependencies and secrets); that is not a problem to report."
+                " 里。先看改动，再看相关的文件。看一遍就能确认的不用写脚本验证；项目自带的测试这类能运行的检查就运行，运行不了的如实说。副本里没有 .git 和被忽略的文件（例如依赖和密钥），缺少它们不算问题。",
+                ". Read the changes first, then the files around them. Do not write scripts to confirm what reading already shows; do run checks such as the project's own tests, and say plainly which you could not run. The copy has no .git and no ignored files (such as dependencies and secrets); that is not a problem to report."
             )
         ),
         tr(
@@ -199,12 +211,20 @@ pub fn conflict(paths: &[String]) -> String {
     )
 }
 
-/// 只看不改的人想改文件。
-pub fn no_edits() -> &'static str {
-    tr(
-        "你这一步不能改文件，刚才的修改没有生效。不要再改，也不要再新建文件，直接接着做完，最后按约定的 JSON 格式回答。",
-        "You cannot change files in this step, and your edit was not applied. Do not edit or create files. Carry on and finish with the agreed JSON format.",
+/// 有操作被拒绝，整轮停下了。
+pub fn refused(duty: Duty) -> String {
+    let mut text = tr(
+        "刚才那个操作没有得到同意，没有执行。不要再提同样的操作，换个不需要它的办法接着做，实在做不到的部分最后如实说明。",
+        "That action was not allowed and did not run. Do not ask for it again. Carry on without it, and say plainly at the end what could not be done.",
     )
+    .to_string();
+    if !duty.edits() {
+        text.push_str(tr(
+            "你这一步不能新建或修改文件。最后仍按约定的 JSON 格式回答。",
+            " In this step you cannot create or change files. Finish with the agreed JSON format.",
+        ));
+    }
+    text
 }
 
 /// 回答的格式不对，再问一次。

@@ -88,6 +88,41 @@ impl Disk {
         self.copies.join((index + 1).to_string())
     }
 
+    /// 去掉话里指向某一份副本的完整路径。每个人的副本位置不同，照着写会写到别人那里。
+    pub fn without_copy_paths(&self, text: &str) -> String {
+        let is_separator = |c: char| c == '/' || c == '\\';
+        let native = self.copies.to_string_lossy().into_owned();
+        let mut text = text.to_string();
+        for copies in [native.replace('\\', "/"), native] {
+            let mut clean = String::new();
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(&copies) {
+                let after = &rest[at + copies.len()..];
+                let name = after.strip_prefix(is_separator).unwrap_or_default();
+                let end = name.find(|c: char| !c.is_ascii_alphanumeric());
+                let (name, inside) = name.split_at(end.unwrap_or(name.len()));
+                if name != "result" && name.parse::<usize>().is_err() {
+                    clean.push_str(&rest[..at + copies.len()]);
+                    rest = after;
+                    continue;
+                }
+                clean.push_str(&rest[..at]);
+                rest = match inside.strip_prefix(is_separator) {
+                    Some(path) if path.starts_with(|c: char| c.is_alphanumeric() || c == '.') => {
+                        path
+                    }
+                    other => {
+                        clean.push_str(tr("当前文件夹", "the current folder"));
+                        other.unwrap_or(inside)
+                    }
+                };
+            }
+            clean.push_str(rest);
+            text = clean;
+        }
+        text
+    }
+
     fn copy(&self, index: usize) -> Snapshot {
         Snapshot::new(self.store.clone(), self.copy_folder(index))
             .named(&format!("copy-{}", index + 1))
@@ -270,6 +305,28 @@ mod tests {
         fn read(&self, path: &str) -> String {
             fs::read_to_string(self.root.join(path)).unwrap_or_else(|_| "没有".into())
         }
+    }
+
+    #[test]
+    fn jobs_do_not_point_at_another_copy() {
+        let t = Test::new("paths");
+        let copies = t.root.join("copies");
+        let path = |rest: &str| format!("{}/{rest}", copies.display());
+        let here = tr("当前文件夹", "the current folder");
+        let text = format!(
+            "在 {} 里新建 {}，参考 {}，别动 {}",
+            path("1"),
+            path("12/a/b.html"),
+            path("result/"),
+            path("other/x"),
+        );
+        assert_eq!(
+            t.disk.without_copy_paths(&text),
+            format!(
+                "在 {here} 里新建 a/b.html，参考 {here}，别动 {}",
+                path("other/x")
+            )
+        );
     }
 
     #[test]

@@ -275,7 +275,8 @@ impl Team {
                     },
                     None => Verdict {
                         ok: None,
-                        summary: self.runs[index].reply.clone(),
+                        summary: parse::unclear(reply)
+                            .unwrap_or_else(|| self.runs[index].reply.clone()),
                         problems: Vec::new(),
                         by,
                     },
@@ -286,13 +287,14 @@ impl Team {
         self.start_ready()
     }
 
-    /// 只看不改的人想改文件，被拒绝后停下了：说明一下，让它接着做。
-    pub fn edit_refused(&mut self, index: usize) -> Vec<Action> {
+    /// 有操作被拒绝后，它停下了整轮：说明一下，让它换个办法接着做。
+    pub fn refused(&mut self, index: usize) -> Vec<Action> {
         let reason = tr(
-            "它总想自己改文件，没有给出结论",
-            "It kept trying to edit files and gave no conclusion",
+            "有操作没得到同意，它没能接着做完",
+            "Something was not allowed, and it could not carry on",
         );
-        self.ask_again(index, prompt::no_edits(), reason)
+        let ask = prompt::refused(self.runs[index].duty);
+        self.ask_again(index, &ask, reason)
     }
 
     fn ask_again(&mut self, index: usize, ask: &str, reason: &str) -> Vec<Action> {
@@ -668,10 +670,10 @@ mod tests {
         team.paused = false;
         assert_eq!(team.skip(0, true), [Action::Start(2)]);
         assert_eq!(team.runs[2].agent, "claude");
-        // 想改文件被拒绝的，再给一次机会，不能当成通过。
+        // 有操作被拒绝的，再给一次机会，不能当成通过。
         let mut editing = team.clone();
-        assert!(say(&editing.edit_refused(2)));
-        assert!(editing.edit_refused(2).is_empty() && editing.verdict.is_none());
+        assert!(say(&editing.refused(2)));
+        assert!(editing.refused(2).is_empty() && editing.verdict.is_none());
         assert!(matches!(editing.runs[2].status, Status::Failed { .. }));
         // 检查的人两次都没按格式回答，不能当成通过。
         assert!(say(&team.replied(2, "看起来不错")));

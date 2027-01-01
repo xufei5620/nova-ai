@@ -12,6 +12,7 @@ use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     process::{ChildStderr, ChildStdin},
     sync::mpsc,
+    task::JoinHandle,
     time::{Instant, sleep_until},
 };
 
@@ -25,6 +26,8 @@ use crate::{
     },
 };
 
+/// 断开后，等最后几行错误输出的时间。
+const STDERR_GRACE: Duration = Duration::from_secs(1);
 /// 点了停止之后，等智能体自己收尾的时间。到时还没停就直接结束进程。
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// 关闭输入后，等适配器自己退出的时间。
@@ -184,7 +187,7 @@ async fn run(
         .map_err(|error| format!("{}: {error}", tr("启动失败", "Could not start")))?;
     let mut stdin = child.stdin().take().expect("已设置管道");
     let stdout = child.stdout().take().expect("已设置管道");
-    let stderr = keep_last_lines(child.stderr().take().expect("已设置管道"));
+    let mut stderr = LastLines::read(child.stderr().take().expect("已设置管道"));
     let mut lines = BufReader::new(stdout).lines();
 
     let mut client = Client {
@@ -210,7 +213,7 @@ async fn run(
 
     let result = loop {
         if let Err(error) = flush(&mut client.outbox, &mut stdin).await {
-            break Err(describe_exit(&error.to_string(), &stderr));
+            break Err(describe_exit(&error.to_string(), &mut stderr).await);
         }
         let kill_at = client.kill_at;
         tokio::select! {
@@ -221,8 +224,8 @@ async fn run(
                 {
                     break Err(reason);
                 },
-                Ok(None) => break Err(describe_exit("", &stderr)),
-                Err(error) => break Err(describe_exit(&error.to_string(), &stderr)),
+                Ok(None) => break Err(describe_exit("", &mut stderr).await),
+                Err(error) => break Err(describe_exit(&error.to_string(), &mut stderr).await),
             },
             request = inbox.recv() => match request {
                 Some(request) => client.handle(request),
@@ -252,24 +255,33 @@ async fn flush(outbox: &mut VecDeque<Value>, stdin: &mut ChildStdin) -> std::io:
 }
 
 /// 持续读走错误输出，只留最后几行，用来说明退出原因。
-fn keep_last_lines(stderr: ChildStderr) -> Arc<Mutex<VecDeque<String>>> {
-    let kept = Arc::new(Mutex::new(VecDeque::new()));
-    let sink = kept.clone();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let mut kept = sink.lock().unwrap();
-            if kept.len() == STDERR_LINES {
-                kept.pop_front();
-            }
-            kept.push_back(line);
-        }
-    });
-    kept
+struct LastLines {
+    kept: Arc<Mutex<VecDeque<String>>>,
+    reading: JoinHandle<()>,
 }
 
-fn describe_exit(error: &str, stderr: &Mutex<VecDeque<String>>) -> String {
-    let lines: Vec<_> = stderr.lock().unwrap().iter().cloned().collect();
+impl LastLines {
+    fn read(stderr: ChildStderr) -> Self {
+        let kept = Arc::new(Mutex::new(VecDeque::new()));
+        let sink = kept.clone();
+        let reading = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut kept = sink.lock().unwrap();
+                if kept.len() == STDERR_LINES {
+                    kept.pop_front();
+                }
+                kept.push_back(line);
+            }
+        });
+        Self { kept, reading }
+    }
+}
+
+async fn describe_exit(error: &str, stderr: &mut LastLines) -> String {
+    // 退出时最后几行可能还在路上。它留下的子进程也可能一直占着，所以不一直等。
+    let _ = tokio::time::timeout(STDERR_GRACE, &mut stderr.reading).await;
+    let lines: Vec<_> = stderr.kept.lock().unwrap().iter().cloned().collect();
     let detail = if lines.is_empty() {
         error.to_string()
     } else {

@@ -266,8 +266,8 @@ pub struct AgentView {
     scroller: Entity<MessageScrollerState>,
     /// 分工协作里的一员：由主 AI 派活，用户只看和审批。
     member: Option<EditRule>,
-    /// 这一轮里替用户拒绝过改文件。Codex 被拒绝后会停下整轮。
-    edit_refused: bool,
+    /// 这一轮里有操作被用户或 `member` 拒绝。Codex 被拒绝后会停下整轮。
+    refused: bool,
     /// 准备好之后要发的话。
     later: Option<Prompt>,
     _subscriptions: [Subscription; 2],
@@ -383,7 +383,7 @@ impl AgentView {
                 state
             }),
             member: None,
-            edit_refused: false,
+            refused: false,
             later: None,
             _subscriptions: subscriptions,
         };
@@ -492,9 +492,9 @@ impl AgentView {
         text.unwrap_or_default()
     }
 
-    /// 最近一轮里想改文件，被规则拒绝了。
-    pub fn edit_refused(&self) -> bool {
-        self.edit_refused
+    /// 最近一轮里有操作被拒绝了。
+    pub fn was_refused(&self) -> bool {
+        self.refused
     }
 
     /// 最近一轮显示过的错误。
@@ -1024,9 +1024,8 @@ impl AgentView {
                 self.failed = false;
                 self.start_turn(prompt, cx);
             }
-            _ => {
-                self.submit(resume_text().into(), cx);
-            }
+            // 重新打开之后可能还没准备好，不能丢掉。
+            _ => self.submit_when_ready(resume_text().to_string().into(), cx),
         }
     }
 
@@ -1076,7 +1075,7 @@ impl AgentView {
 
     fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
         if running && !self.running {
-            self.edit_refused = false;
+            self.refused = false;
             cx.emit(AgentEventKind::Started);
             self.started_at = Some(Instant::now());
             self.took = None;
@@ -1208,7 +1207,7 @@ impl AgentView {
                     && let Some(choice) = rule.decide(tool, &request.choices)
                 {
                     agent.answer(request.key, Some(choice));
-                    self.edit_refused |= *rule == EditRule::Refuse;
+                    self.refused |= *rule == EditRule::Refuse;
                     return;
                 }
                 self.permissions.push_back(request);
@@ -1509,7 +1508,16 @@ impl AgentView {
         if self.permissions.front().is_none_or(|r| r.key != key) {
             return;
         }
-        self.permissions.pop_front();
+        let request = self.permissions.pop_front();
+        self.refused |= request.is_some_and(|request| {
+            request.choices.iter().any(|known| {
+                known.id == choice
+                    && matches!(
+                        known.kind,
+                        ChoiceKind::RejectOnce | ChoiceKind::RejectAlways
+                    )
+            })
+        });
         if let Some(agent) = &self.agent {
             agent.answer(key, Some(choice));
         }
@@ -3106,7 +3114,10 @@ mod tests {
     use nova_store::Store;
     use tokio::sync::mpsc;
 
-    use super::{AgentEventKind, AgentHost, AgentView, Attached, FRAME, Source, Worker};
+    use super::{
+        AgentEventKind, AgentHost, AgentView, Attached, FRAME, SetupState, Source, Worker,
+        resume_text,
+    };
 
     type Connection = (
         mpsc::UnboundedReceiver<AgentRequest>,
@@ -3254,6 +3265,42 @@ mod tests {
             name: id.into(),
             kind,
         }
+    }
+
+    /// 重新打开后马上点“继续”，那时还在检查有没有装好。
+    #[gpui_kit::test]
+    fn retries_once_ready_and_knows_what_was_refused(cx: &mut TestAppContext) {
+        let f = Fixture::new("retry", cx);
+        f.emit(ready(), cx);
+        f.submit("做", cx);
+        f.request(cx);
+        f.emit(
+            AgentEvent::Permission(PermissionRequest {
+                key: 1,
+                tool: ToolUpdate {
+                    id: "t".into(),
+                    ..Default::default()
+                },
+                choices: vec![choice("no", ChoiceKind::RejectOnce)],
+            }),
+            cx,
+        );
+        assert!(!f.view.read_with(cx, |view, _| view.was_refused()));
+        f.view
+            .update(cx, |view, cx| view.answer(1, "no".into(), cx));
+        f.request(cx);
+        f.emit(AgentEvent::TurnEnded(TurnEnd::Cancelled), cx);
+        assert!(f.view.read_with(cx, |view, _| view.was_refused()));
+
+        f.view.update(cx, |view, cx| {
+            view.setup = SetupState::Checking;
+            view.retry(cx);
+            assert!(!view.running);
+            view.check(false, cx);
+        });
+        let text = resume_text();
+        assert!(matches!(f.request(cx), AgentRequest::Prompt(prompt) if prompt.text == text));
+        assert!(!f.view.read_with(cx, |view, _| view.was_refused()));
     }
 
     /// Codex 的审批消息不带修改内容，要从之前的工具调用里取。

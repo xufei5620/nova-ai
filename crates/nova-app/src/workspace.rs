@@ -1237,7 +1237,11 @@ mod tests {
             !written().is_empty() && !team.read_with(cx, |team, _| team.is_running())
         });
         let text = written();
-        assert!(text.contains("欢迎") && text.contains("告别"), "{text}");
+        let both = [
+            nova_core::tr("写一句欢迎的话", "Write a welcome line"),
+            nova_core::tr("写一句告别的话", "Write a goodbye line"),
+        ];
+        assert!(both.iter().all(|line| text.contains(line)), "{text}");
         assert!(!text.contains("nova: "), "{text}");
 
         // 重新打开后还能撤回，成员的会话不单独列出来。

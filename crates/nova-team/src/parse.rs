@@ -58,6 +58,18 @@ pub fn findings(text: &str) -> Option<Findings> {
     (findings.ok == findings.problems.is_empty()).then_some(findings)
 }
 
+/// 结论自相矛盾时给用户看的话，不带 JSON 格式。
+pub fn unclear(text: &str) -> Option<String> {
+    let found = object(text, "problems")?;
+    let problems = found["problems"].as_array().into_iter().flatten();
+    let lines: Vec<_> = std::iter::once(&found["summary"])
+        .chain(problems)
+        .filter_map(|line| line.as_str().map(str::trim))
+        .filter(|line| !line.is_empty())
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,7 +90,10 @@ mod tests {
         let good = findings(r#"{"ok": true, "summary": "好", "problems": []}"#).unwrap();
         assert!(good.ok);
         assert!(findings(r#"{"ok": true, "problems": ["坏了"]}"#).is_none());
-        assert!(findings(r#"{"ok": false, "problems": []}"#).is_none());
+        let unsure = r#"{"ok": false, "summary": "没法检查", "problems": []}"#;
+        assert!(findings(unsure).is_none());
+        assert_eq!(unclear(unsure).as_deref(), Some("没法检查"));
+        assert!(unclear("没有").is_none());
         assert!(findings(r#"{"problems": []}"#).is_none());
     }
 }

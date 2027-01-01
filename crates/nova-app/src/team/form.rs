@@ -274,6 +274,7 @@ impl Form {
             if let Some(kind) = self.lead().filter(|_| self.members.len() < MAX_MEMBERS) {
                 people.push(
                     div()
+                        .flex()
                         .child(
                             Button::new("team-add")
                                 .ghost()

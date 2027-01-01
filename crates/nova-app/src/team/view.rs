@@ -624,7 +624,10 @@ impl TeamView {
 
     fn start_member(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(saved) = &mut self.saved else { return };
-        let text = saved.team.prompt(index);
+        let mut text = saved.team.prompt(index);
+        if let Some(disk) = &self.disk {
+            text = disk.without_copy_paths(&text);
+        }
         let run = &mut saved.team.runs[index];
         let Some(kind) = AgentKind::from_key(&run.agent) else {
             let reason = format!("{}: {}", tr("没有这个 AI", "Unknown AI"), run.agent);
@@ -771,9 +774,9 @@ impl TeamView {
                 saved.team.replied(index, &reply)
             }
             AgentEventKind::Finished(TurnEnd::Cancelled)
-                if !saved.team.paused && member.read(cx).edit_refused() =>
+                if !saved.team.paused && member.read(cx).was_refused() =>
             {
-                saved.team.edit_refused(index)
+                saved.team.refused(index)
             }
             AgentEventKind::Finished(_) => {
                 let reason = member.read(cx).last_error();
@@ -1286,7 +1289,7 @@ impl TeamView {
                     )
                     .children(self.note.clone().map(|note| div().text_sm().child(note)))
                     .children(stuck.then(|| {
-                        div().child(
+                        div().flex().child(
                             Button::new("team-resume")
                                 .primary()
                                 .small()
