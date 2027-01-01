@@ -425,8 +425,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let project = self.planned.remove(&self.active);
-        self.new_agent(window, cx);
+        let project = self
+            .planned
+            .remove(&self.active)
+            .or_else(|| self.project_of(&self.active));
+        // 项目是用过的文件夹时，直接在那里开始。
+        let folder = project
+            .as_ref()
+            .filter(|key| self.agent_records.values().any(|r| r.cwd == **key));
+        // 之前开着的空任务可能有没发的内容，不要盖掉。
+        let unused = self.unused(self.agents.keys());
+        if folder.is_some() || unused.is_some_and(|id| self.agents[&id].read(cx).has_draft(cx)) {
+            let id = uuid::Uuid::new_v4().to_string();
+            self.show_agent(id, None, folder.map(PathBuf::from), window, cx);
+        } else {
+            self.new_agent(window, cx);
+        }
         self.agents[&self.active].update(cx, |agent, cx| {
             agent.set_kind(kind, cx);
             agent.set_draft(text, attachments, window, cx);
@@ -505,6 +519,19 @@ impl Workspace {
             AgentEventKind::Sent(session) => self.move_to_top(session, cx),
             AgentEventKind::SwitchToChat { text, attachments } => {
                 self.switch_to_chat(text.clone(), attachments.clone(), window, cx)
+            }
+            AgentEventKind::HandOff { kind, folder, text } => {
+                // 原来的会话不动，在同一个文件夹里开新的。
+                let empty = self.unused(self.agents.keys());
+                if let Some(id) = empty.filter(|id| !self.agents[id].read(cx).has_draft(cx)) {
+                    self.agents.remove(&id);
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                self.show_agent(id, None, folder.clone(), window, cx);
+                self.agents[&self.active].update(cx, |agent, cx| {
+                    agent.set_kind(*kind, cx);
+                    agent.set_draft(text.clone(), Vec::new(), window, cx);
+                });
             }
             AgentEventKind::Record(record) => {
                 self.agent_records.insert(id.into(), record.clone());
@@ -805,6 +832,27 @@ mod tests {
             assert_eq!(view.active, fresh, "空会话不重复新建")
         });
     }
+
+    /// 设置收在左下角的菜单里，侧边栏收起后也能打开，键盘也能用。
+    #[gpui_kit::test]
+    fn opens_settings_from_the_account_menu(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (window, view) = open(Store::in_memory().unwrap(), cx);
+        wait(cx, |cx| view.read_with(cx, |view, _| view.show_settings));
+        for collapsed in [false, true] {
+            view.update(cx, |view, cx| {
+                view.sidebar.collapsed = collapsed;
+                view.show_settings = false;
+                cx.notify();
+            });
+            click(window.into(), "account", cx);
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| assert!(!view.show_settings));
+            cx.simulate_keystrokes(window.into(), "down enter");
+            view.read_with(cx, |view, _| assert!(view.show_settings));
+        }
+    }
+
     /// 有回复在生成时不重启，结束后才真的去更新。
     #[gpui_kit::test]
     fn does_not_restart_to_update_while_replying(cx: &mut TestAppContext) {
