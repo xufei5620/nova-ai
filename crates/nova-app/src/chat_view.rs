@@ -169,6 +169,14 @@ impl ChatView {
         true
     }
 
+    pub fn is_running(&self) -> bool {
+        self.session.is_streaming()
+    }
+
+    pub fn has_draft(&self, cx: &App) -> bool {
+        !self.attachments.is_empty() || !self.input.read(cx).value().trim().is_empty()
+    }
+
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| input.focus(window, cx));
     }
@@ -191,7 +199,10 @@ impl ChatView {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value();
-        if (text.trim().is_empty() && self.attachments.is_empty()) || self.session.is_streaming() {
+        if (text.trim().is_empty() && self.attachments.is_empty())
+            || self.session.is_streaming()
+            || crate::update::blocked(cx)
+        {
             return;
         }
         if let Some(index) = self.editing.take() {
@@ -225,6 +236,14 @@ impl ChatView {
         self.start_reply(cx);
     }
 
+    #[cfg(test)]
+    pub fn send_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_string();
+        self.input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.send(window, cx);
+    }
+
     fn truncate(&mut self, len: usize, cx: &mut Context<Self>) {
         let old = self.session.messages().len();
         if !self.session.truncate(len) {
@@ -238,7 +257,7 @@ impl ChatView {
     }
 
     fn regenerate(&mut self, cx: &mut Context<Self>) {
-        if self.editing.is_some() || !self.session.regenerate() {
+        if self.editing.is_some() || crate::update::blocked(cx) || !self.session.regenerate() {
             return;
         }
         let index = self.session.messages().len() - 1;

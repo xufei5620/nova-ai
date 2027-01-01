@@ -20,6 +20,7 @@ use crate::{
     chat_view::{ChatEvent, ChatView},
     model::SharedModels,
     settings_view::{SettingsEvent, SettingsView},
+    update::{self, UpdatesEvent},
 };
 
 fn search_label() -> &'static str {
@@ -80,6 +81,18 @@ impl Workspace {
             }
         })
         .detach();
+        if let Some(updates) = update::get(cx) {
+            cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+            cx.subscribe_in(&updates, window, |this, _, event, window, cx| match event {
+                UpdatesEvent::RestartRequested => this.restart_to_update(window, cx),
+                UpdatesEvent::Failed => {
+                    this.show_settings = true;
+                    cx.notify();
+                }
+                UpdatesEvent::Idle => this.update_while_idle(window, cx),
+            })
+            .detach();
+        }
         let mut this = Self {
             search,
             found: None,
@@ -99,6 +112,73 @@ impl Workspace {
         this.new_chat(window, cx);
         this.load_sessions(cx);
         this
+    }
+
+    /// 有回复正在生成，或者智能体任务还没结束。这时重启会中断它们。
+    fn is_busy(&self, cx: &App) -> bool {
+        self.chats.values().any(|chat| chat.read(cx).is_running())
+            || self
+                .agents
+                .values()
+                .any(|agent| agent.read(cx).is_running())
+    }
+
+    /// 有没发出去的内容，重启后就没有了。
+    fn has_draft(&self, cx: &App) -> bool {
+        self.chats.values().any(|chat| chat.read(cx).has_draft(cx))
+            || self
+                .agents
+                .values()
+                .any(|agent| agent.read(cx).has_draft(cx))
+    }
+
+    fn restart_to_update(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy(cx) {
+            window.open_alert_dialog(cx, |alert, _, _| {
+                alert
+                    .title(tr("还有任务在运行", "Work is still running"))
+                    .description(tr(
+                        "等它结束后再点更新按钮。你也可以不管它，下次打开 Nova AI 时会自动装上新版本。",
+                        "Restart once it has finished, or leave it: the update installs the next time you open Nova AI.",
+                    ))
+                    .ok_text(tr("知道了", "OK"))
+            });
+        } else if self.has_draft(cx) {
+            window.open_alert_dialog(cx, |alert, _, _| {
+                alert
+                    .title(tr("现在重启更新？", "Restart now?"))
+                    .description(tr(
+                        "输入框里还有没发送的内容，重启后会丢失。",
+                        "You have an unsent message. Restarting will discard it.",
+                    ))
+                    .show_cancel(true)
+                    .cancel_text(tr("取消", "Cancel"))
+                    .ok_text(tr("重启更新", "Restart to update"))
+                    .on_ok(|_, _, cx| {
+                        Self::restart(false, cx);
+                        true
+                    })
+            });
+        } else {
+            Self::restart(false, cx);
+        }
+    }
+
+    /// 没人在用电脑时更新。只要有一点没做完的事就等下次。
+    fn update_while_idle(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let unfinished = self.is_busy(cx)
+            || self.has_draft(cx)
+            || self.show_settings
+            || window.has_active_dialog(cx);
+        if !unfinished {
+            Self::restart(!window.is_window_active(), cx);
+        }
+    }
+
+    fn restart(minimized: bool, cx: &mut App) {
+        if let Some(updates) = update::get(cx) {
+            updates.update(cx, |updates, cx| updates.restart(minimized, cx));
+        }
     }
 
     fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -680,15 +760,22 @@ impl Render for Workspace {
                     .children(sessions),
             )
             .child(
-                Button::new("settings")
-                    .ghost()
-                    .w_full()
-                    .label(tr("设置", "Settings"))
-                    .selected(self.show_settings)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_settings = true;
-                        cx.notify();
-                    })),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Button::new("settings")
+                            .ghost()
+                            .flex_1()
+                            .label(tr("设置", "Settings"))
+                            .selected(self.show_settings)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_settings = true;
+                                cx.notify();
+                            })),
+                    )
+                    .children(update::sidebar_button(cx)),
             );
         let content = match (self.chats.get(&self.active), self.agents.get(&self.active)) {
             _ if self.show_settings => self.settings.clone().into_any_element(),
@@ -710,6 +797,17 @@ impl Render for Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
+                    .children(update::blocked(cx).then(|| {
+                        div()
+                            .px_4()
+                            .py_2()
+                            .text_sm()
+                            .text_color(cx.theme().danger)
+                            .child(tr(
+                                "这个版本太旧，要更新后才能继续发消息。新版本已经下载好，点左下角的更新按钮。已有的对话仍然可以查看。",
+                                "This version is too old to send messages. The update is ready: use the update button at the bottom left. You can still read your chats.",
+                            ))
+                    }))
                     .children(self.notice.clone().map(|notice| {
                         div()
                             .px_4()
@@ -730,7 +828,7 @@ impl Render for Workspace {
 mod tests {
     use std::{rc::Rc, time::Duration};
 
-    use gpui_kit::{AnyWindowHandle, AppContext as _};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, component::WindowExt as _};
     use gpui_kit::{Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _};
     use nova_core::{DemoBackend, Message};
     use nova_store::{AgentRecord, SessionSummary, Store};
@@ -803,6 +901,38 @@ mod tests {
             assert_eq!(view.active, fresh, "空会话不重复新建")
         });
     }
+    /// 有回复在生成时不重启，结束后才真的去更新。
+    #[gpui_kit::test]
+    fn does_not_restart_to_update_while_replying(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let store = Store::in_memory().unwrap();
+        cx.update(|cx| crate::update::tests::init_ready(store.clone(), cx));
+        let (window, view) = open(store, cx);
+        wait(cx, |cx| view.read_with(cx, |view, _| view.show_settings));
+        let chat = view.read_with(cx, |view, _| view.chats[&view.active].clone());
+
+        cx.update_window(window.into(), |_, window, cx| {
+            chat.update(cx, |chat, cx| chat.send_text("你好", window, cx));
+        })
+        .unwrap();
+        view.read_with(cx, |view, cx| assert!(view.is_busy(cx)));
+        click(window.into(), "sidebar-update", cx);
+        cx.update(|cx| assert_eq!(crate::update::tests::problem(cx), None));
+
+        chat.update(cx, |chat, cx| chat.stop(cx));
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        click(window.into(), "sidebar-update", cx);
+        // 测试程序不是安装出来的，更新程序启动不了，应当提示而不是退出。
+        wait(cx, |cx| {
+            cx.update(|cx| crate::update::tests::problem(cx).is_some())
+        });
+    }
+
     #[gpui_kit::test]
     fn searches_renames_and_deletes(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
@@ -896,6 +1026,9 @@ mod tests {
             wait(cx, |cx| {
                 tick(cx);
                 agent.read_with(cx, |agent, _| agent.needs_approval())
+            });
+            view.read_with(cx, |view, cx| {
+                assert!(view.is_busy(cx), "等审批时不能重启更新")
             });
             click(window.into(), ("permission", 0usize), cx);
         }

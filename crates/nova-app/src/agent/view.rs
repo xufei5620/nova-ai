@@ -235,7 +235,11 @@ impl AgentView {
         !self.permissions.is_empty()
     }
 
-    #[cfg(test)]
+    pub fn has_draft(&self, cx: &App) -> bool {
+        !self.input.read(cx).value().trim().is_empty() || self.changes.read(cx).has_comments()
+    }
+
+    /// 正在执行，或者在等用户审批。
     pub fn is_running(&self) -> bool {
         self.running
     }
@@ -434,7 +438,7 @@ impl AgentView {
     }
 
     pub fn submit(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        if text.is_empty() || !self.can_submit() {
+        if text.is_empty() || !self.can_submit() || crate::update::blocked(cx) {
             return false;
         }
         let first = !self.started();

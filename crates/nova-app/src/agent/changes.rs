@@ -264,6 +264,11 @@ impl ChangesView {
         cx.notify();
     }
 
+    /// 有写了还没发给智能体的批注。
+    pub fn has_comments(&self) -> bool {
+        !self.comments.is_empty()
+    }
+
     fn send_comments(&mut self, cx: &mut Context<Self>) {
         if self.comments.is_empty() || self.busy {
             return;
