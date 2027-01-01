@@ -32,6 +32,10 @@ nova-providers.workspace = true
 nova-store.workspace = true
 uuid = { version = "1", features = ["v4"] }
 
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
+
 [dev-dependencies]
 futures-executor = "0.3"
 gpui-kit = { workspace = true, features = ["test-support"] }

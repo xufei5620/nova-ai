@@ -8,7 +8,9 @@ mod workspace;
 
 use std::{error::Error, rc::Rc};
 
-use gpui_kit::{AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    AppContext as _, Bounds, Pixels, TaskExt as _, WindowBounds, WindowOptions, px, size,
+};
 use nova_core::{Backend, DemoBackend};
 use nova_store::Store;
 
@@ -21,6 +23,16 @@ fn open_store() -> Result<Store, Box<dyn Error>> {
         .join("nova-ai");
     std::fs::create_dir_all(&dir)?;
     Ok(Store::open(&dir.join("nova.db"))?)
+}
+
+/// 默认窗口大小。屏幕放不下时缩小，四周留出标题栏和边框的余量。
+fn initial_bounds(screen: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
+    let wanted = size(px(1100.), px(760.));
+    let Some(screen) = screen else {
+        return Bounds::new(Default::default(), wanted);
+    };
+    let margin = size(px(48.), px(48.));
+    Bounds::centered_at(screen.center(), wanted.min(&(screen.size - margin)))
 }
 
 fn main() {
@@ -44,11 +56,10 @@ fn main() {
                 Rc::new(ModelBackend::new(config.clone()))
             };
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(1100.), px(760.)),
-                    cx,
+                window_bounds: Some(WindowBounds::Windowed(initial_bounds(
+                    cx.primary_display().map(|display| display.visible_bounds()),
                 ))),
+                window_min_size: Some(size(px(640.), px(480.))),
                 ..Default::default()
             };
             let quit_store = store.clone();
@@ -72,4 +83,21 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::{Bounds, point, px, size};
+
+    use super::initial_bounds;
+
+    #[test]
+    fn window_fits_the_screen() {
+        let large = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1040.)));
+        assert_eq!(initial_bounds(Some(large)).size, size(px(1100.), px(760.)));
+        let small = Bounds::new(point(px(100.), px(0.)), size(px(1024.), px(728.)));
+        let window = initial_bounds(Some(small));
+        assert_eq!(window.size, size(px(976.), px(680.)));
+        assert_eq!(window.origin, point(px(124.), px(24.)));
+    }
 }

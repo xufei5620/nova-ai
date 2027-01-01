@@ -4688,7 +4688,9 @@ dependencies = [
  "nova-core",
  "nova-providers",
  "nova-store",
+ "raw-window-handle",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

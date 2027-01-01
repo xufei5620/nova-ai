@@ -1,3 +1,5 @@
+#[cfg(all(windows, not(test)))]
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{
     App, Window,
     component::{Theme, ThemeMode},
@@ -43,5 +45,32 @@ impl ThemeChoice {
             Self::Light => Theme::change(ThemeMode::Light, Some(window), cx),
             Self::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
         }
+        // 系统主题变化时，GPUI 在通知应用之后才按系统设置标题栏，所以等到下一帧再改。
+        #[cfg(all(windows, not(test)))]
+        window.on_next_frame(|window, cx| set_title_bar_dark(window, cx.theme().is_dark()));
+    }
+}
+
+/// GPUI 的标题栏只跟随系统，这里让它跟随应用主题。失败时只影响标题栏颜色。
+#[cfg(all(windows, not(test)))]
+fn set_title_bar_dark(window: &Window, dark: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return;
+    };
+    let dark = i32::from(dark);
+    // SAFETY：窗口在本次调用期间有效；属性值是一个 BOOL，大小与类型一致。
+    unsafe {
+        DwmSetWindowAttribute(
+            handle.hwnd.get() as _,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            (&raw const dark).cast(),
+            size_of::<i32>() as u32,
+        );
     }
 }

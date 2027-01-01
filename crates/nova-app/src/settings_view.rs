@@ -171,8 +171,7 @@ impl Render for SettingsView {
                 .child(label)
                 .child(input.aria_label(label))
         };
-        div()
-            .size_full()
+        let content = div()
             .p_8()
             .flex()
             .flex_col()
@@ -214,6 +213,11 @@ impl Render for SettingsView {
                         .disabled(self.saving)
                         .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                 ),
-            )
+            );
+        div()
+            .id("settings-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(content)
     }
 }
