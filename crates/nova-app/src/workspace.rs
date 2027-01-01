@@ -828,7 +828,7 @@ impl Render for Workspace {
 mod tests {
     use std::{rc::Rc, time::Duration};
 
-    use gpui_kit::{AnyWindowHandle, AppContext as _};
+    use gpui_kit::{AnyWindowHandle, AppContext as _, component::WindowExt as _};
     use gpui_kit::{Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _};
     use nova_core::{DemoBackend, Message};
     use nova_store::{AgentRecord, SessionSummary, Store};
@@ -920,6 +920,12 @@ mod tests {
         cx.update(|cx| assert_eq!(crate::update::tests::problem(cx), None));
 
         chat.update(cx, |chat, cx| chat.stop(cx));
+        cx.update_window(window.into(), |_, window, cx| {
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
         click(window.into(), "sidebar-update", cx);
         // 测试程序不是安装出来的，更新程序启动不了，应当提示而不是退出。
         wait(cx, |cx| {
