@@ -959,15 +959,17 @@ impl Render for SettingsView {
 #[cfg(test)]
 mod tests {
     use std::{
+        cell::Cell,
         io::{Read as _, Write as _},
         net::TcpListener,
+        rc::Rc,
         time::Duration,
     };
 
     use gpui_kit::{AppContext as _, TestAppContext, base::Root};
     use nova_store::Store;
 
-    use super::{Listing, Provider, SettingsView, TYPING_PAUSE};
+    use super::{Listing, Provider, SettingsEvent, SettingsView, TYPING_PAUSE};
 
     /// 上一版只有一个接口，升级后要还在，并且仍是当前模型。
     #[gpui_kit::test]
@@ -1013,17 +1015,29 @@ mod tests {
         cx.update(gpui_kit::init);
         let store = Store::in_memory().unwrap();
         let mut view = None;
+        let loaded = Rc::new(Cell::new(false));
+        let seen = loaded.clone();
         let window = cx.add_window(|window, cx| {
             let settings = cx.new(|cx| SettingsView::new(store, Default::default(), window, cx));
+            cx.subscribe(&settings, move |_, _, event, _| {
+                if matches!(event, SettingsEvent::Loaded) {
+                    seen.set(true);
+                }
+            })
+            .detach();
             view = Some(settings.clone());
             Root::new(settings, window, cx)
         });
         let view = view.unwrap();
         // 等启动时的读取结束，以免它重填表单。
-        for _ in 0..20 {
+        for _ in 0..1000 {
             cx.run_until_parked();
+            if loaded.get() {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(loaded.get(), "启动时的读取没有结束");
         window
             .update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| {
