@@ -11,6 +11,7 @@
 - 让 Claude Code 或 Codex 在选定的文件夹里干活：默认每次改文件、运行命令前都要你批准，改动可以按文件查看、撤销、逐行批注。
 - 会话保存在本机，可以搜索、重命名和删除。
 - 明暗主题，中文和英文界面。
+- 自动更新：后台下载，重启后生效；可以选正式版或测试版。
 - 全局快捷键唤起窗口，默认 Ctrl+Shift+Space。
 
 ## 运行
@@ -34,15 +35,23 @@ cargo run --release -p nova-app
 
 Linux 上编译还需要 OpenSSL、xkbcommon、Wayland 和 XCB 的开发包。
 
-## 安装包
+## 安装包和发布
 
-在 Windows 上编译 release 版本后，用 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 生成：
+安装包和更新用 [Velopack](https://docs.velopack.io) 生成，需要 .NET SDK：
 
 ```powershell
-ISCC /DAppVersion=0.1.0 installer\nova-ai.iss
+dotnet tool install -g vpk --version 1.2.161
+installer\pack.ps1 -Version 0.2.0-alpha.1 -Channel beta
 ```
 
-每次推送后，GitHub Actions 也会生成安装包 `nova-ai-setup`。安装包没有数字签名，Windows 会提示发布者未知。卸载不会删除会话和密钥。
+每次推送后，GitHub Actions 也会生成安装包 `nova-ai-setup`，并真实地试一遍安装、从 0.1 换过来、更新、更新失败和卸载（`installer/test.ps1`）。安装包没有数字签名，Windows 会提示发布者未知。卸载不会删除会话和密钥。
+
+发布新版本：
+
+1. 改 `Cargo.toml` 里的 `version` 和 `RELEASE_NOTES.md`。有必须更新的问题时，再把 `installer/min-version.txt` 改成最低可用版本。
+2. 推送标签。`v0.2.0-beta.1` 发给测试版用户，`v0.2.0` 发给所有人。
+
+GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时读的，不要删除。测试更新时，可以用环境变量 `NOVA_UPDATE_URL` 换成本地服务器。
 
 ## 数据
 
@@ -57,8 +66,9 @@ ISCC /DAppVersion=0.1.0 installer\nova-ai.iss
 - `crates/nova-providers`：模型接口。
 - `crates/nova-agents`：连接 Claude Code 和 Codex，记录文件快照。
 - `crates/nova-store`：本地存储和密钥。
+- `crates/nova-update`：自动更新。
 - `crates/nova-app`：界面。
-- `installer`：安装包脚本。
+- `installer`：打包和安装测试脚本。
 
 ## 商标
 

@@ -536,6 +536,7 @@ pub mod tests {
 
     #[gpui_kit::test]
     fn required_updates_block_only_once_downloaded(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
         cx.update(|cx| init_ready(Store::in_memory().unwrap(), cx));
         let updates = cx.update(|cx| get(cx).unwrap());
         updates.update(cx, |this, cx| {
