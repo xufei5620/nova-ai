@@ -120,6 +120,7 @@ impl Report {
         }
         let style = match self.style {
             Style::Numeric => tr("按编号引用", "numbered citations"),
+            Style::Label => tr("按代号引用", "label citations"),
             Style::AuthorYear => tr("按作者和年份引用", "author–date citations"),
             Style::Unknown => tr("没认出引用方式", "citation style not recognised"),
         };

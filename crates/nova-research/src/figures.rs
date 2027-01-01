@@ -11,10 +11,8 @@ use regex::Regex;
 use crate::{Issue, Kind, Manuscript, Where};
 
 static LABEL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(图|表|図|figures?\b|figs?\b\.?|tables?\b)\s*(\d{1,3})(?:\s*[-.–．]\s*(\d{1,3}))?",
-    )
-    .expect("valid")
+    Regex::new(r"(?i)(图|表|図|figures?\b|figs?\b\.?|tables?\b)\s*(\d{1,3})(?:[-.–．](\d{1,3}))?")
+        .expect("valid")
 });
 /// 行首的图表编号后面跟着这些，是正文里的一句话，不是图题。
 static SENTENCE: LazyLock<Regex> = LazyLock::new(|| {
@@ -50,37 +48,43 @@ fn show((what, chapter, number): Label) -> String {
 pub(crate) fn check(manuscript: &Manuscript) -> Vec<Issue> {
     let mut captions: Vec<(Label, Where, String)> = Vec::new();
     let mut mentions: Vec<(Label, Where, String)> = Vec::new();
-    for (at, line) in manuscript.body_lines() {
-        for found in LABEL.captures_iter(line) {
-            let Some(whole) = found.get(0) else { continue };
-            let word = found[1].to_lowercase();
-            let what = if word.starts_with(['表', 't']) {
-                What::Table
-            } else {
-                What::Figure
-            };
-            let before = line[..whole.start()].chars().next_back();
-            if !word.is_ascii() && before.is_some_and(|c| NOT_A_LABEL.contains(c)) {
-                continue;
-            }
-            let (Ok(first), second) = (found[2].parse::<u32>(), found.get(3)) else {
-                continue;
-            };
-            let label = match second.and_then(|n| n.as_str().parse().ok()) {
-                Some(second) => (what, Some(first), second),
-                None => (what, None, first),
-            };
-            let rest = &line[whole.end()..];
-            let is_caption = line[..whole.start()].trim().is_empty()
-                && line.chars().count() <= MAX_CAPTION
-                && !SENTENCE.is_match(rest)
-                && !rest.trim_start().starts_with(['-', '–', '.', '．']);
-            let text: String = line.trim().chars().take(60).collect();
-            if is_caption {
-                captions.push((label, at, text));
-            } else {
-                mentions.push((label, at, text));
-            }
+    let body = &manuscript.body;
+    // 在整篇里找，这样“Table”和编号被折到两行时也认得出。
+    for found in LABEL.captures_iter(body) {
+        let Some(whole) = found.get(0) else { continue };
+        let at = manuscript.locate(whole.start());
+        let from = body[..whole.start()].rfind('\n').map_or(0, |i| i + 1);
+        let to = body[whole.end()..]
+            .find('\n')
+            .map_or(body.len(), |i| whole.end() + i);
+        let (lead, rest) = (&body[from..whole.start()], &body[whole.end()..to]);
+        let word = found[1].to_lowercase();
+        let what = if word.starts_with(['表', 't']) {
+            What::Table
+        } else {
+            What::Figure
+        };
+        let before = lead.chars().next_back();
+        if !word.is_ascii() && before.is_some_and(|c| NOT_A_LABEL.contains(c)) {
+            continue;
+        }
+        let (Ok(first), second) = (found[2].parse::<u32>(), found.get(3)) else {
+            continue;
+        };
+        let label = match second.and_then(|n| n.as_str().parse().ok()) {
+            Some(second) => (what, Some(first), second),
+            None => (what, None, first),
+        };
+        let is_caption = lead.trim().is_empty()
+            && !whole.as_str().contains('\n')
+            && body[from..to].chars().count() <= MAX_CAPTION
+            && !SENTENCE.is_match(rest)
+            && !rest.trim_start().starts_with(['-', '–', '.', '．']);
+        let text: String = body[from..to].trim().chars().take(60).collect();
+        if is_caption {
+            captions.push((label, at, text));
+        } else {
+            mentions.push((label, at, text));
         }
     }
     let mut issues = Vec::new();

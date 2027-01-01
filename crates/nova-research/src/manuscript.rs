@@ -1,6 +1,6 @@
 //! 把稿子分成正文和参考文献表。
 
-use std::sync::LazyLock;
+use std::{collections::HashMap, sync::LazyLock};
 
 use regex::Regex;
 
@@ -18,6 +18,8 @@ pub struct Where {
 pub struct Reference {
     /// 条目前面写的编号。
     pub number: Option<u32>,
+    /// 条目前面写的代号，例如 `[BHT+20]`。
+    pub label: Option<String>,
     /// 去掉编号后的文字，折行已接上。
     pub text: String,
     pub at: Where,
@@ -46,13 +48,19 @@ static HEADING: LazyLock<Regex> = LazyLock::new(|| {
 
 static AFTER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?ix)^\s*(?:附\s*录|致\s*谢|谢\s*辞|作者简介|个人简历|攻读.{0,12}期间|在学期间|appendix|appendices|acknowledge?ments?|supplementary|謝辞|付録)",
+        r"(?ix)^\s*(?:(?:[0-9]{1,2}|[A-Z])[.、]?\s+)?(?:附\s*录|致\s*谢|谢\s*辞|作者简介|个人简历|攻读.{0,12}期间|在学期间|appendix|appendices|acknowledge?ments?|supplementary|謝辞|付録)",
     )
     .expect("valid")
 });
 
 static NUMBERED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s*(?:[\[［【(（]\s*(\d{1,3})\s*[\]］】)）]|(\d{1,3})\s*[.．、]\s)\s*(.*)$")
+    Regex::new(r"^\s*(?:\d{1,4}\s+)??(?:[\[［【(（]\s*(\d{1,3})\s*[\]］】)）]|(\d{1,3})\s*[.．、]\s)\s*(.*)$")
+        .expect("valid")
+});
+
+/// `[BHT+20] …`、`[Knu84] …` 这种用代号的条目。
+static LABELLED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:\d{1,4}\s+)??[\[［]([A-Za-z][A-Za-z+\-]{0,9}\d{2,4}[a-z]?)[\]］]()\s*(.*)$")
         .expect("valid")
 });
 
@@ -69,12 +77,60 @@ impl Manuscript {
 
     /// 每页的文字，按文件里的顺序。
     pub fn from_pages<S: AsRef<str>>(pages: &[S]) -> Self {
+        // 每页重复的页眉页脚和单独的页码不是正文。
+        let shape = |line: &str| -> String {
+            line.chars()
+                .filter(|c| !c.is_ascii_digit() && !c.is_whitespace())
+                .collect()
+        };
+        // 只看每页最上面和最下面的两行，正文里碰巧重复的句子不算。
+        let edges = |page: &str| -> Vec<usize> {
+            let filled: Vec<usize> = page
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| !line.trim().is_empty())
+                .map(|(index, _)| index)
+                .collect();
+            let tail = filled.len().saturating_sub(2).max(2.min(filled.len()));
+            filled
+                .iter()
+                .take(2)
+                .chain(&filled[tail..])
+                .copied()
+                .collect()
+        };
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for page in pages {
+            let page = page.as_ref();
+            let lines: Vec<&str> = page.lines().collect();
+            let mut shapes: Vec<String> =
+                edges(page).into_iter().map(|i| shape(lines[i])).collect();
+            shapes.sort();
+            shapes.dedup();
+            for line in shapes {
+                *seen.entry(line).or_default() += 1;
+            }
+        }
+        let repeated = |line: &str| {
+            let shape = shape(line);
+            shape.is_empty() && !line.trim().is_empty()
+                || shape.chars().count() >= 10 && seen.get(&shape).is_some_and(|count| *count >= 3)
+        };
         let lines = pages
             .iter()
             .enumerate()
             .flat_map(|(index, page)| {
-                page.as_ref()
-                    .lines()
+                let page = page.as_ref();
+                let edges = edges(page);
+                page.lines()
+                    .enumerate()
+                    .map(|(at, line)| {
+                        if edges.contains(&at) && repeated(line) {
+                            ""
+                        } else {
+                            line
+                        }
+                    })
                     .map(move |line| (line.to_owned(), Some(index + 1)))
                     .collect::<Vec<_>>()
             })
@@ -108,8 +164,9 @@ impl Manuscript {
         };
         let references = entries(&lines[listed.clone()])
             .into_iter()
-            .map(|(offset, number, text)| Reference {
-                number,
+            .map(|(offset, mark, text)| Reference {
+                number: mark.as_ref().and_then(|mark| mark.parse().ok()),
+                label: mark.filter(|mark| mark.parse::<u32>().is_err()),
                 text,
                 at: at(listed.start + offset),
             })
@@ -133,31 +190,25 @@ impl Manuscript {
             line: index + 1,
         }
     }
-
-    /// 正文的每一行和它的位置。
-    pub(crate) fn body_lines(&self) -> impl Iterator<Item = (Where, &str)> {
-        self.body.split('\n').enumerate().map(|(index, line)| {
-            let page = self.lines.get(index).and_then(|line| line.1);
-            (
-                Where {
-                    page,
-                    line: index + 1,
-                },
-                line,
-            )
-        })
-    }
 }
 
 /// 把参考文献表的行合成条目：第几行开始、编号、文字。
-fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<u32>, String)> {
-    let filled = lines.iter().filter(|(line, _)| !line.trim().is_empty());
-    let numbered = filled
-        .clone()
-        .filter(|(line, _)| NUMBERED.is_match(line))
-        .count();
-    // 折行会让带编号的行不到一半，所以门槛放低。
-    let by_number = numbered >= 2 && numbered * 4 >= filled.clone().count();
+fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<String>, String)> {
+    // 表后面可能跟着没有标题的附录，所以只看开头的一段。折行会让带编号的行不到一半，门槛放低。
+    let filled: Vec<&str> = lines
+        .iter()
+        .map(|(line, _)| line.as_str())
+        .filter(|line| !line.trim().is_empty())
+        .take(40)
+        .collect();
+    let enough = |marked: &Regex| {
+        let count = filled.iter().filter(|line| marked.is_match(line)).count();
+        count >= 2 && count * 4 >= filled.len()
+    };
+    let marked: Option<&Regex> = [&*NUMBERED, &*LABELLED]
+        .into_iter()
+        .find(|marked| enough(marked));
+    let by_number = marked.is_some();
     let has_gaps = lines.windows(3).any(|w| {
         !w[0].0.trim().is_empty() && w[1].0.trim().is_empty() && !w[2].0.trim().is_empty()
     });
@@ -170,7 +221,7 @@ fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<u32>, String
             .iter()
             .any(|(line, _)| !indented(line) && !line.trim().is_empty());
 
-    let mut out: Vec<(usize, Option<u32>, String)> = Vec::new();
+    let mut out: Vec<(usize, Option<String>, String)> = Vec::new();
     let mut open = false;
     for (index, (line, _)) in lines.iter().enumerate() {
         let text = line.trim();
@@ -178,14 +229,14 @@ fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<u32>, String
             open = false;
             continue;
         }
-        let start = if by_number {
-            NUMBERED.captures(line).map(|found| {
-                let number = found
+        let start = if let Some(marked) = marked {
+            marked.captures(line).map(|found| {
+                let mark = found
                     .get(1)
                     .or(found.get(2))
-                    .and_then(|n| n.as_str().parse().ok());
+                    .map(|mark| mark.as_str().to_owned());
                 (
-                    number,
+                    mark,
                     found
                         .get(3)
                         .map_or("", |rest| rest.as_str())
@@ -194,7 +245,8 @@ fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<u32>, String
                 )
             })
         } else if has_gaps {
-            (!open).then(|| (None, text.to_owned()))
+            let complete = out.last().is_none_or(|(_, _, last)| ends_sentence(last));
+            (!open || complete && AUTHOR_FIRST.is_match(text)).then(|| (None, text.to_owned()))
         } else if hanging {
             (!line.starts_with([' ', '\t', '\u{3000}'])).then(|| (None, text.to_owned()))
         } else {
@@ -203,15 +255,35 @@ fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<u32>, String
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_uppercase() || !c.is_ascii());
-            (AUTHOR_FIRST.is_match(text) || (complete && fresh)).then(|| (None, text.to_owned()))
+            (complete && fresh).then(|| (None, text.to_owned()))
         };
         match (start, out.last_mut()) {
-            (Some((number, text)), _) => out.push((index, number, text)),
-            (None, Some((_, _, last))) => join(last, text),
+            (Some((mark, text)), _) => out.push((index, mark, text)),
+            (None, Some((_, _, last))) => {
+                // 一条已经写完、后面几行里又没有下一条，说明表到这里结束了。
+                let more = lines[index..]
+                    .iter()
+                    .filter(|(line, _)| !line.trim().is_empty())
+                    .take(4)
+                    .any(|(line, _)| marked.is_some_and(|m| m.is_match(line)));
+                if by_number && ends_sentence(last) && !more {
+                    break;
+                }
+                join(last, text);
+            }
             // 表头下面、第一条之前的说明文字。
             (None, None) => {}
         }
         open = true;
+    }
+    if !by_number {
+        let dated = |text: &str| {
+            text.chars().filter(char::is_ascii_digit).count() >= 4 && text.chars().count() < 1200
+        };
+        let end = (0..out.len())
+            .find(|&i| !dated(&out[i].2) && out.get(i + 1).is_none_or(|next| !dated(&next.2)))
+            .unwrap_or(out.len());
+        out.truncate(end);
     }
     out
 }

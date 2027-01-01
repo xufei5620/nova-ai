@@ -193,3 +193,54 @@ fn finds_the_reference_list_in_pages_and_other_languages() {
     assert!(!none.has_reference_list && none.issues.is_empty());
     assert!(none.to_markdown().contains("没有找到"));
 }
+
+#[test]
+fn reads_label_citations_and_stops_at_an_unheaded_appendix() {
+    let header = "Published as a conference paper at SOME VENUE 2020";
+    let pages = [
+        format!("{header}\nEarlier work [BHT+20, Knu84] did this. See also [Nor09].\n1"),
+        format!("{header}\nMore text about the method, nothing cited here.\n2"),
+        format!(
+            "{header}\nReferences\n\n[BHT+20] Yonatan Bisk and Ari Holtzman. Experience grounds language.\narXiv preprint arXiv:2004.10151, 2020.\n\n[Knu84] Donald Knuth. Literate programming. The Computer Journal, 1984.\n\n3"
+        ),
+        format!(
+            "{header}\n[Old99] Someone Old. Never cited. Some Journal, 1999.\n\nAttention Visualizations\nThe law will never be perfect, but its application should be just.\nMore appendix text that is not a reference at all.\n4"
+        ),
+    ];
+    let manuscript = Manuscript::from_pages(&pages);
+    let labels: Vec<_> = manuscript
+        .references
+        .iter()
+        .filter_map(|r| r.label.as_deref())
+        .collect();
+    assert_eq!(labels, ["BHT+20", "Knu84", "Old99"]);
+    assert!(manuscript.references[0].text.ends_with("2020."));
+    assert_eq!(
+        manuscript.references[2].text,
+        "Someone Old. Never cited. Some Journal, 1999."
+    );
+    let report = check(&manuscript, None);
+    assert_eq!(report.style, Style::Label);
+    let found: Vec<_> = report
+        .issues
+        .iter()
+        .map(|i| (i.kind, i.detail.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [(Kind::MissingReference, "[Nor09]"), (Kind::Uncited, "")]
+    );
+}
+
+#[test]
+fn splits_author_year_entries_with_and_without_blank_lines() {
+    let text = "As shown (Deng et al., 2013; Roux & Fitzgibbon, 2010) and by Ruppert (1988).\n(NIPS 2017) is a venue, not a citation.\nREFERENCES\nDeng, Li, Li, Jinyu, Huang, Jui-Ting, Yao, Kaisheng, Yu, Dong, Seide, Frank,\nHe, Xiaodong, Williams, Jason, et al. Recent advances. ICASSP 2013, 2013.\n\nRoux, Nicolas L and Fitzgibbon, Andrew W. A fast method. In Proceedings of the 27th\nInternational Conference on Machine Learning (ICML-10), pp. 623–630, 2010.\nRuppert, David. Efficient estimations. Technical report,\nCornell University, 1988.\n";
+    let manuscript = Manuscript::from_text(text);
+    assert_eq!(
+        manuscript.references.len(),
+        3,
+        "{:#?}",
+        manuscript.references
+    );
+    assert!(check(&manuscript, None).issues.is_empty());
+}

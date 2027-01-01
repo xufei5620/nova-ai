@@ -18,6 +18,8 @@ use crate::{
 pub enum Style {
     /// `[1]`、`[2-4]`。
     Numeric,
+    /// `[BHT+20]`、`[Knu84]`。
+    Label,
     /// `(Smith, 2020)`、`张三（2020）`。
     AuthorYear,
     Unknown,
@@ -69,7 +71,11 @@ pub(crate) fn check(manuscript: &Manuscript, pack: Pack) -> (Style, usize, Vec<I
     let numbered = references
         .iter()
         .any(|reference| reference.number.is_some());
-    let style = if numbered && numeric.len() >= named.len() {
+    let labelled = references.iter().any(|reference| reference.label.is_some());
+    let labels = label_citations(manuscript);
+    let style = if labelled && !labels.is_empty() {
+        Style::Label
+    } else if numbered && numeric.len() >= named.len() {
         Style::Numeric
     } else if !named.is_empty() {
         Style::AuthorYear
@@ -80,6 +86,10 @@ pub(crate) fn check(manuscript: &Manuscript, pack: Pack) -> (Style, usize, Vec<I
         Style::Numeric => {
             by_number(manuscript, &numeric, pack, &mut issues);
             numeric.len()
+        }
+        Style::Label => {
+            by_label(manuscript, &labels, &mut issues);
+            labels.len()
         }
         Style::AuthorYear => {
             by_name(manuscript, &named, &mut issues);
@@ -102,9 +112,10 @@ fn excerpt(text: &str) -> String {
 }
 
 fn entry(reference: &Reference) -> String {
-    match reference.number {
-        Some(number) => excerpt(&format!("[{number}] {}", reference.text)),
-        None => excerpt(&reference.text),
+    match (reference.number, &reference.label) {
+        (Some(number), _) => excerpt(&format!("[{number}] {}", reference.text)),
+        (None, Some(label)) => excerpt(&format!("[{label}] {}", reference.text)),
+        (None, None) => excerpt(&reference.text),
     }
 }
 
@@ -229,6 +240,60 @@ fn by_number(manuscript: &Manuscript, cited: &[Numbered], pack: Pack, issues: &m
     }
 }
 
+static LABELS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\[［]\s*([A-Za-z][A-Za-z+\-]{0,9}\d{2,4}[a-z]?(?:\s*[,，;；]\s*[A-Za-z][A-Za-z+\-]{0,9}\d{2,4}[a-z]?)*)\s*[\]］]")
+        .expect("valid")
+});
+
+/// 正文里按代号的引用：位置、原文、代号。
+fn label_citations(manuscript: &Manuscript) -> Vec<(Where, String, String)> {
+    LABELS
+        .captures_iter(&manuscript.body)
+        .flat_map(|found| {
+            let at = manuscript.locate(found.get(0).map_or(0, |whole| whole.start()));
+            let whole = found[0].to_owned();
+            found[1]
+                .split([',', '，', ';', '；'])
+                .map(|label| (at, whole.clone(), label.trim().to_owned()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn by_label(manuscript: &Manuscript, cited: &[(Where, String, String)], issues: &mut Vec<Issue>) {
+    let listed: BTreeSet<&str> = manuscript
+        .references
+        .iter()
+        .filter_map(|r| r.label.as_deref())
+        .collect();
+    let used: BTreeSet<&str> = cited.iter().map(|(_, _, label)| label.as_str()).collect();
+    let mut reported = BTreeSet::new();
+    for (at, text, label) in cited {
+        if !listed.contains(label.as_str()) && reported.insert(label) {
+            issues.push(Issue {
+                kind: Kind::MissingReference,
+                at: *at,
+                excerpt: text.clone(),
+                detail: format!("[{label}]"),
+            });
+        }
+    }
+    for reference in &manuscript.references {
+        if reference
+            .label
+            .as_deref()
+            .is_some_and(|label| !used.contains(label))
+        {
+            issues.push(Issue {
+                kind: Kind::Uncited,
+                at: reference.at,
+                excerpt: entry(reference),
+                detail: String::new(),
+            });
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Author {
     /// 姓，小写。
@@ -302,7 +367,9 @@ fn author(text: &str) -> Option<Author> {
     }
     let word = first.split_whitespace().next_back()?;
     let word = word.trim_matches(|c: char| !c.is_alphabetic());
+    // 全大写的是缩写，例如“(NIPS 2017)”。
     let proper = word.chars().next().is_some_and(char::is_uppercase)
+        && word.chars().any(char::is_lowercase)
         && word.chars().count() >= 2
         && word
             .chars()
