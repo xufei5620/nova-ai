@@ -157,11 +157,12 @@ fn asks_before_acting_and_reports_the_turn() {
         id,
         options,
         context_lost,
+        steering,
     } = next(&mut events)
     else {
         panic!("应先就绪");
     };
-    assert_eq!((id.as_str(), context_lost), ("new", false));
+    assert_eq!((id.as_str(), context_lost, steering), ("new", false, true));
     assert_eq!(
         options[0].current, "default",
         "默认的自动模式要改成逐项审批"

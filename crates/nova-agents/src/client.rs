@@ -307,10 +307,9 @@ impl Client<'_> {
     fn handle(&mut self, request: AgentRequest) {
         match request {
             AgentRequest::Prompt(prompt) => {
-                let steering = &self.initialized["_meta"]["steering"]["supported"];
                 // 停止之后才发的消息属于下一轮。
                 let running = self.prompting && self.queued.is_empty() && self.kill_at.is_none();
-                if running && *steering == true {
+                if running && self.can_steer() {
                     self.held.push(prompt);
                     self.send_held();
                 } else {
@@ -348,6 +347,10 @@ impl Client<'_> {
     }
 
     /// 把补充的话交给正在工作的智能体。它正好做完时会要求另发一条消息。
+    fn can_steer(&self) -> bool {
+        self.initialized["_meta"]["steering"]["supported"] == true
+    }
+
     fn steer(&mut self, prompt: Prompt) {
         let params = json!({
             "sessionId": self.session,
@@ -629,6 +632,7 @@ impl Client<'_> {
             id: self.session.clone().unwrap_or_default(),
             options,
             context_lost,
+            steering: self.can_steer(),
         });
         self.send_queued();
     }
