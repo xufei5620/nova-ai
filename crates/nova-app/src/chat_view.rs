@@ -87,8 +87,8 @@ pub struct ChatView {
     /// 准备随下一条消息发送的附件。
     attachments: Vec<Attachment>,
     attachment_error: Option<SharedString>,
-    /// 文档没有读全的说明。
-    attachment_notice: Option<SharedString>,
+    /// 没有读全的文档和说明，附件移除前一直显示。
+    attachment_notices: Vec<(String, SharedString)>,
     /// 正在读取的文件数量。读完之前不能发送，否则消息会漏掉它们。
     reading: usize,
     images: ImageCache,
@@ -134,7 +134,7 @@ impl ChatView {
             editing: None,
             attachments: Vec::new(),
             attachment_error: None,
-            attachment_notice: None,
+            attachment_notices: Vec::new(),
             reading: 0,
             images: ImageCache::default(),
             input,
@@ -226,7 +226,7 @@ impl ChatView {
     }
 
     fn attach(&mut self, sources: Vec<Source>, cx: &mut Context<Self>) {
-        self.clear_attachment_notes();
+        self.attachment_error = None;
         let count = sources.len();
         self.reading += count;
         cx.notify();
@@ -238,20 +238,22 @@ impl ChatView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.reading -= count;
-                let (mut errors, mut notices) = (Vec::new(), Vec::new());
+                let mut errors = Vec::new();
                 for result in results {
                     match result {
                         Ok(loaded) => {
+                            if let Some(notice) = loaded.notice {
+                                let name = loaded.attachment.name.clone();
+                                this.attachment_notices.push((name, notice.into()));
+                            }
                             this.attachments.push(loaded.attachment);
-                            notices.extend(loaded.notice);
                         }
                         Err(error) => errors.push(error),
                     }
                 }
-                let text =
-                    |lines: Vec<String>| (!lines.is_empty()).then(|| lines.join("\n").into());
-                this.attachment_error = text(errors).or(this.attachment_error.take());
-                this.attachment_notice = text(notices).or(this.attachment_notice.take());
+                if !errors.is_empty() {
+                    this.attachment_error = Some(errors.join("\n").into());
+                }
                 cx.notify();
             });
         })
@@ -260,7 +262,7 @@ impl ChatView {
 
     fn clear_attachment_notes(&mut self) {
         self.attachment_error = None;
-        self.attachment_notice = None;
+        self.attachment_notices.clear();
     }
 
     /// 返回 `false` 时按普通文字粘贴。
@@ -776,7 +778,8 @@ impl Render for ChatView {
                             .icon(IconName::Close)
                             .tooltip(tr("移除", "Remove"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.attachments.remove(index);
+                                let name = this.attachments.remove(index).name;
+                                this.attachment_notices.retain(|(of, _)| *of != name);
                                 cx.notify();
                             })),
                     )
@@ -820,15 +823,12 @@ impl Render for ChatView {
                 .child(Spinner::new().small())
                 .child(tr("正在读取文件…", "Reading files…"))
         });
-        let notes = [
-            (&self.attachment_error, cx.theme().danger),
-            (&self.attachment_notice, cx.theme().warning),
-        ];
-        let notes: Vec<_> = notes
-            .into_iter()
-            .filter_map(|(note, color)| {
-                Some(div().text_sm().text_color(color).child(note.clone()?))
-            })
+        let errors = self.attachment_error.iter();
+        let notices = self.attachment_notices.iter().map(|(_, notice)| notice);
+        let notes: Vec<_> = errors
+            .map(|error| (error, cx.theme().danger))
+            .chain(notices.map(|notice| (notice, cx.theme().warning)))
+            .map(|(note, color)| div().text_sm().text_color(color).child(note.clone()))
             .collect();
         let shown = !pending.is_empty() || !notes.is_empty() || reading.is_some();
         let attached = shown.then(|| {
@@ -1085,7 +1085,7 @@ trailer<</Size 7/Root 1 0 R>>
         cx.run_until_parked();
         std::fs::remove_dir_all(&folder).unwrap();
         view.read_with(cx, |view, _| {
-            let notice = view.attachment_notice.as_ref().unwrap();
+            let (_, notice) = &view.attachment_notices[0];
             assert!(notice.starts_with("论文.pdf: "), "{notice}");
             let error = view.attachment_error.as_ref().unwrap();
             assert!(error.starts_with("坏.pdf: "), "{error}");
@@ -1099,7 +1099,7 @@ trailer<</Size 7/Root 1 0 R>>
             panic!("文档以文字发送");
         };
         assert!(text.contains("Hello from a PDF"), "{text}");
-        view.read_with(cx, |view, _| assert!(view.attachment_notice.is_none()));
+        view.read_with(cx, |view, _| assert!(view.attachment_notices.is_empty()));
     }
 
     #[gpui_kit::test]

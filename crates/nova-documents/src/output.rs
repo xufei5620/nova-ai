@@ -2,7 +2,7 @@ use std::time::{Duration, Instant};
 
 use nova_core::tr;
 
-use crate::{Document, ReadError};
+use crate::{Document, ReadError, fill};
 
 /// 收集读出的文字，控制总长度和时间。
 pub struct Output {
@@ -64,8 +64,11 @@ impl Output {
     }
 
     pub fn stopped_at(&mut self, place: &str) {
-        let (zh, en) = ("文件太长，只读到", "The file is too long. Only read up to");
-        self.notices.push(format!("{} {place}", tr(zh, en)));
+        let notice = tr(
+            "文件太长，只读到{}",
+            "The file is too long. Only read up to {}",
+        );
+        self.notices.push(fill(notice, &[&place]));
     }
 
     pub fn notice(&mut self, notice: String) {
