@@ -8,24 +8,28 @@ mod language;
 mod model;
 mod settings_view;
 mod theme;
+mod update;
 mod workspace;
 
-use std::{error::Error, rc::Rc};
+use std::{error::Error, path::PathBuf, rc::Rc};
 
 use gpui_kit::{
     AppContext as _, Bounds, Pixels, TaskExt as _, WindowBounds, WindowOptions, px, size,
 };
 use nova_core::{Backend, DemoBackend, tr};
 use nova_store::Store;
+use nova_update::Instances;
 
 use language::LanguageChoice;
 use model::{ModelBackend, SharedModels};
 use workspace::Workspace;
 
+fn data_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|dir| dir.join("nova-ai"))
+}
+
 fn open_store() -> Result<Store, Box<dyn Error>> {
-    let dir = dirs::data_local_dir()
-        .ok_or(tr("找不到用户数据目录", "No user data folder"))?
-        .join("nova-ai");
+    let dir = data_dir().ok_or(tr("找不到用户数据目录", "No user data folder"))?;
     std::fs::create_dir_all(&dir)?;
     Ok(Store::open(&dir.join("nova.db"))?)
 }
@@ -41,6 +45,13 @@ fn initial_bounds(screen: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
 }
 
 fn main() {
+    let instances = data_dir().and_then(|dir| {
+        std::fs::create_dir_all(&dir).ok()?;
+        Instances::join(&dir.join("running.lock")).ok()
+    });
+    let alone = instances.as_ref().is_some_and(Instances::alone);
+    // 安装程序会带参数启动本程序，处理完直接退出，所以要在打开窗口和数据库之前。
+    let updater = nova_update::startup(alone);
     let (store, notice) = match open_store() {
         Ok(store) => (store, None),
         Err(error) => (
@@ -54,11 +65,15 @@ fn main() {
             )),
         ),
     };
+    let minimized = std::env::args().any(|arg| arg == update::MINIMIZED);
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             LanguageChoice::default().apply(cx);
+            if let (Some(updater), Some(instances)) = (updater, instances) {
+                update::init(updater, instances, store.clone(), cx);
+            }
             let models = SharedModels::default();
             // 设置 NOVA_DEMO 后使用本地演示模型，方便不联网调试界面。
             let backend: Rc<dyn Backend> = if std::env::var_os("NOVA_DEMO").is_some() {
@@ -77,6 +92,9 @@ fn main() {
             gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Nova AI");
                 hotkey::listen(window.window_handle(), cx);
+                if minimized {
+                    window.minimize_window();
+                }
                 cx.new(|cx| Workspace::new(backend, models, store, notice, window, cx))
             })
             .detach_and_log_err(cx);
@@ -93,7 +111,9 @@ fn main() {
                 }
             })
             .detach();
-            cx.activate(true);
+            if !minimized {
+                cx.activate(true);
+            }
         });
 }
 

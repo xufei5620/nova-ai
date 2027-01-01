@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/nova-core", "crates/nova-providers", "crates/nova-store", "crates/nova-app"]
+members = ["crates/nova-core", "crates/nova-providers", "crates/nova-store", "crates/nova-update", "crates/nova-app"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -13,6 +13,7 @@ gpui-kit = "=1.2.0"
 nova-core = { path = "crates/nova-core" }
 nova-providers = { path = "crates/nova-providers" }
 nova-store = { path = "crates/nova-store" }
+nova-update = { path = "crates/nova-update" }
 
 [profile.dev.package."*"]
 opt-level = 1

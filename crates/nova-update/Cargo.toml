@@ -1,0 +1,19 @@
+[package]
+name = "nova-update"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dirs = "6"
+futures-channel = "0.3"
+# Velopack 自带的下载不读系统代理，所以用 reqwest 另写下载源，配置和 nova-providers 一致。
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "blocking", "system-proxy"] }
+semver = "1"
+serde_json = "1"
+# 自己写下载源要用到 Manifest 类型，它在 public-utils 里。
+velopack = { version = "=1.2.161", features = ["public-utils"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-registry = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_UI_Input_KeyboardAndMouse"] }

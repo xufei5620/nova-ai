@@ -1,0 +1,77 @@
+name: Release
+
+# 推送 v0.2.0-beta.1 这样的标签发布测试版，v0.2.0 发布正式版。发布后已安装的程序会自动收到。
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release
+
+permissions:
+  contents: write
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the version
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $crate = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'nova-app' }).version
+          if ($version -ne $crate -and $version -notmatch "^$([regex]::Escape($crate))-beta\.\d+$") {
+            throw "标签 $version 和 Cargo.toml 里的 $crate 对不上"
+          }
+          "VERSION=$version" >> $env:GITHUB_ENV
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked -p nova-app
+      - run: dotnet tool install -g vpk --version 1.2.161
+      # 正式版也发到测试版通道，否则用测试版的人收不到它。
+      - name: Pack
+        run: |
+          $channels = if ($env:VERSION.Contains('-')) { @('beta') } else { @('stable', 'beta') }
+          gh release view feed *> $null
+          $hasFeed = $LASTEXITCODE -eq 0
+          New-Item -ItemType Directory feed, upload | Out-Null
+          foreach ($channel in $channels) {
+            $name = "releases.$channel.json"
+            $old = @()
+            if ($hasFeed) {
+              gh release download feed --pattern $name --dir feed
+              if (Test-Path "feed\$name") { $old = @((Get-Content "feed\$name" -Raw | ConvertFrom-Json).Assets) }
+            }
+            # 有上一版的完整包才能生成增量包。
+            $previous = $old | Where-Object Type -eq 'Full' | Select-Object -Last 1
+            if ($previous) {
+              gh release download "v$($previous.Version)" --pattern $previous.FileName --dir "packages\$channel"
+              if ($LASTEXITCODE) { throw '下载不到上一版的完整包' }
+            }
+            installer\pack.ps1 -Version $env:VERSION -Channel $channel -OutputDir "packages\$channel"
+            $new = @((Get-Content "packages\$channel\$name" -Raw | ConvertFrom-Json).Assets | Where-Object Version -eq $env:VERSION)
+            if (!$new) { throw "$name 里没有新版本" }
+            $assets = @($old | Where-Object Version -ne $env:VERSION) + $new | Select-Object -Last 40
+            @{ MinVersion = (Get-Content installer\min-version.txt).Trim(); Assets = @($assets) } | ConvertTo-Json -Depth 5 | Set-Content "feed\$name"
+            $new | ForEach-Object { Copy-Item "packages\$channel\$($_.FileName)" upload }
+          }
+          Copy-Item "packages\$($channels[0])\*Setup.exe" upload\nova-ai-setup.exe
+      # 先放好文件，再更新清单，这样程序看到新版本时一定下载得到。
+      - name: Publish
+        run: |
+          $options = if ($env:VERSION.Contains('-')) { @('--prerelease') } else { @() }
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem upload).FullName --verify-tag --title "Nova AI $env:VERSION" --notes-file RELEASE_NOTES.md @options
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          gh release view feed *> $null
+          if ($LASTEXITCODE) {
+            gh release create feed --prerelease --target $env:GITHUB_SHA --title '更新清单' --notes '自动更新用的版本清单，请不要删除。安装请下载其他版本里的 nova-ai-setup.exe。'
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          gh release upload feed (Get-ChildItem feed).FullName --clobber
+          exit $LASTEXITCODE

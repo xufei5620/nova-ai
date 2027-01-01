@@ -30,6 +30,7 @@ gpui-kit = { workspace = true, features = [
 nova-core.workspace = true
 nova-providers.workspace = true
 nova-store.workspace = true
+nova-update.workspace = true
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 sys-locale = "0.3"
 uuid = { version = "1", features = ["v4"] }

@@ -756,7 +756,8 @@ impl Render for SettingsView {
                             "While Nova AI is running, press it in any app to show the window, and again to hide it.",
                         )
                     }),
-            );
+            )
+            .children(crate::update::get(cx));
         div()
             .id("settings-scroll")
             .size_full()

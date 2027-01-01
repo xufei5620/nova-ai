@@ -32,19 +32,27 @@ jobs:
           name: nova-ai-windows-x64
           path: target/release/nova-app.exe
           if-no-files-found: error
-      - name: Build and try the installer
+      - run: dotnet tool install -g vpk --version 1.2.161
+      # 版本号比同一版的 beta 低，装了它的人会收到之后发布的测试版。
+      - name: Build the installer
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'nova-app' }).version
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DAppVersion=$version" installer\nova-ai.iss
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $app = "$env:LOCALAPPDATA\Programs\Nova AI"
-          Start-Process target\installer\nova-ai-setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER' -Wait
-          if (!(Test-Path "$app\nova-app.exe")) { throw 'not installed' }
-          Start-Process "$app\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES' -Wait
-          if (Test-Path "$app\nova-app.exe") { throw 'not uninstalled' }
+          installer\pack.ps1 -Version "$version-alpha.$env:GITHUB_RUN_NUMBER" -Channel beta
       - uses: actions/upload-artifact@v4
         with:
           name: nova-ai-setup
-          path: target/installer/nova-ai-setup.exe
+          path: target/installer/*Setup.exe
           if-no-files-found: error
+      # 0.1 的安装包用当时的脚本重新生成，检查换成新安装包的过程。
+      - name: Try installing, updating and uninstalling
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p nova-update --example probe
+          git fetch -q --depth 1 origin a89204f83e893f1fee87e32c69518e4f24abb683
+          git worktree add -q old FETCH_HEAD
+          New-Item -ItemType Directory old\target\release | Out-Null
+          Copy-Item target\release\nova-app.exe old\target\release
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp /DAppVersion=0.1.0 old\installer\nova-ai.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          installer\test.ps1 -OldInstaller old\target\installer\nova-ai-setup.exe
