@@ -1,28 +1,102 @@
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
-use nova_core::{Backend, EventStream, Message, SessionEvent, event_channel};
-use nova_providers::{OpenAiCompatible, ProviderConfig};
+use nova_core::{Backend, EventStream, Message, SessionEvent, event_channel, tr};
+use nova_providers::{HttpBackend, Protocol, ProviderConfig};
 
-/// 当前模型配置，设置界面写入，所有会话共用。
-pub type SharedConfig = Rc<RefCell<Option<ProviderConfig>>>;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Provider {
+    #[default]
+    DeepSeek,
+    OpenAi,
+    Anthropic,
+    /// 其他 OpenAI 兼容接口。
+    Custom,
+}
+
+impl Provider {
+    pub const ALL: [Self; 4] = [Self::DeepSeek, Self::OpenAi, Self::Anthropic, Self::Custom];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek",
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.key() == key)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "DeepSeek",
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Custom => tr("自定义", "Custom"),
+        }
+    }
+
+    pub fn protocol(self) -> Protocol {
+        match self {
+            Self::Anthropic => Protocol::Anthropic,
+            _ => Protocol::OpenAi,
+        }
+    }
+
+    pub fn default_url(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "https://api.deepseek.com",
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::Custom => "",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Self::DeepSeek => "deepseek-flash",
+            Self::OpenAi => "gpt-6.2-sol",
+            Self::Anthropic => "claude-opus-5-6",
+            Self::Custom => "",
+        }
+    }
+}
+
+/// 已经可以使用的模型，设置界面写入，所有会话共用。
+#[derive(Default)]
+pub struct Models {
+    pub active: Provider,
+    pub ready: BTreeMap<Provider, ProviderConfig>,
+}
+
+pub type SharedModels = Rc<RefCell<Models>>;
 
 pub struct ModelBackend {
-    config: SharedConfig,
+    models: SharedModels,
 }
 
 impl ModelBackend {
-    pub fn new(config: SharedConfig) -> Self {
-        Self { config }
+    pub fn new(models: SharedModels) -> Self {
+        Self { models }
     }
 }
 
 impl Backend for ModelBackend {
     fn start(&self, history: &[Message]) -> EventStream {
-        if let Some(config) = self.config.borrow().clone() {
-            return OpenAiCompatible::new(config).start(history);
+        let models = self.models.borrow();
+        if let Some(config) = models.ready.get(&models.active) {
+            return HttpBackend::new(config.clone()).start(history);
         }
         let (tx, rx) = event_channel();
-        let _ = tx.unbounded_send(SessionEvent::Failed("请先在设置里填写 API 密钥".into()));
+        let _ = tx.unbounded_send(SessionEvent::Failed(
+            tr(
+                "请先在设置里填写 API 密钥",
+                "Add an API key in Settings first",
+            )
+            .into(),
+        ));
         rx
     }
 }

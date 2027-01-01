@@ -11,14 +11,18 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use nova_core::{Backend, Message};
+use nova_core::{Backend, Message, tr};
 use nova_store::{SessionSummary, Store};
 
 use crate::{
     chat_view::{ChatEvent, ChatView},
-    model::SharedConfig,
+    model::{Provider, SharedModels},
     settings_view::{SettingsEvent, SettingsView},
 };
+
+fn search_label() -> &'static str {
+    tr("搜索对话", "Search chats")
+}
 
 pub struct Workspace {
     backend: Rc<dyn Backend>,
@@ -31,6 +35,7 @@ pub struct Workspace {
     chats: HashMap<String, Entity<ChatView>>,
     active: String,
     settings: Entity<SettingsView>,
+    models: SharedModels,
     show_settings: bool,
     notice: Option<SharedString>,
 }
@@ -38,14 +43,18 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(
         backend: Rc<dyn Backend>,
-        config: SharedConfig,
+        models: SharedModels,
         store: Store,
         notice: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings = cx.new(|cx| SettingsView::new(store.clone(), config, window, cx));
+        let settings = cx.new(|cx| SettingsView::new(store.clone(), models.clone(), window, cx));
         cx.subscribe_in(&settings, window, |this, _, event, window, cx| {
+            if matches!(event, SettingsEvent::LanguageChanged) {
+                this.language_changed(window, cx);
+                return;
+            }
             this.show_settings = matches!(event, SettingsEvent::Loaded(false));
             if !this.show_settings {
                 this.focus_chat(window, cx);
@@ -53,7 +62,7 @@ impl Workspace {
             cx.notify();
         })
         .detach();
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索对话"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder(search_label()));
         cx.subscribe(&search, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.run_search(cx);
@@ -69,12 +78,72 @@ impl Workspace {
             chats: HashMap::new(),
             active: String::new(),
             settings,
+            models,
             show_settings: false,
             notice: notice.map(Into::into),
         };
         this.new_chat(window, cx);
         this.load_sessions(cx);
         this
+    }
+
+    fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |input, cx| {
+            input.set_placeholder(search_label(), window, cx)
+        });
+        for chat in self.chats.values() {
+            chat.update(cx, |chat, cx| chat.language_changed(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// 当前模型，点开可以换成其他已配置的模型。
+    fn model_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let models = self.models.borrow();
+        let name = |provider: Provider| {
+            let config = models.ready.get(&provider)?;
+            Some(format!("{} · {}", provider.label(), config.model()))
+        };
+        let active = models.active;
+        let label =
+            name(active).unwrap_or_else(|| tr("还没有配置模型", "No model set up").to_string());
+        let choices: Vec<_> = Provider::ALL
+            .into_iter()
+            .filter_map(|provider| Some((provider, name(provider)?)))
+            .collect();
+        let this = cx.weak_entity();
+        Button::new("model")
+            .ghost()
+            .label(label)
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let menu = choices.iter().fold(menu, |menu, (provider, name)| {
+                    let (this, provider) = (this.clone(), *provider);
+                    menu.item(
+                        PopupMenuItem::new(name.clone())
+                            .checked(provider == active)
+                            .on_click(move |_, window, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.settings.update(cx, |settings, cx| {
+                                        settings.activate(provider, window, cx)
+                                    });
+                                    cx.notify();
+                                });
+                            }),
+                    )
+                });
+                let this = this.clone();
+                menu.item(
+                    PopupMenuItem::new(tr("设置模型…", "Model settings…")).on_click(
+                        move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.show_settings = true;
+                                cx.notify();
+                            });
+                        },
+                    ),
+                )
+            })
     }
 
     fn load_sessions(&self, cx: &mut Context<Self>) {
@@ -91,7 +160,15 @@ impl Workspace {
                             }
                         }
                     }
-                    Err(error) => this.notice = Some(format!("读不出历史会话：{error}").into()),
+                    Err(error) => {
+                        this.notice = Some(
+                            format!(
+                                "{}: {error}",
+                                tr("读不出历史会话", "Cannot read past chats")
+                            )
+                            .into(),
+                        )
+                    }
                 }
                 cx.notify();
             });
@@ -116,7 +193,10 @@ impl Workspace {
                 }
                 match result {
                     Ok(found) => this.found = Some(found),
-                    Err(error) => this.notice = Some(format!("搜索失败：{error}").into()),
+                    Err(error) => {
+                        this.notice =
+                            Some(format!("{}: {error}", tr("搜索失败", "Search failed")).into())
+                    }
                 }
                 cx.notify();
             });
@@ -167,12 +247,19 @@ impl Workspace {
         window.open_dialog(cx, move |dialog, _, _| {
             let (this, id, value) = (this.clone(), id.clone(), input.clone());
             dialog
-                .title("重命名对话")
-                .child(Input::new(&input).id("title").aria_label("对话名称"))
+                .title(tr("重命名对话", "Rename chat"))
+                .child(
+                    Input::new(&input)
+                        .id("title")
+                        .aria_label(tr("对话名称", "Chat name")),
+                )
                 .footer(
                     DialogFooter::new().child(
-                        DialogAction::new()
-                            .child(Button::new("confirm-rename").primary().label("保存")),
+                        DialogAction::new().child(
+                            Button::new("confirm-rename")
+                                .primary()
+                                .label(tr("保存", "Save")),
+                        ),
                     ),
                 )
                 .on_ok(move |_, _, cx| {
@@ -197,11 +284,15 @@ impl Workspace {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, id) = (this.clone(), session.id.clone());
             alert
-                .title("删除这个对话？")
-                .description(format!("“{}”会被永久删除，无法恢复。", session.title))
+                .title(tr("删除这个对话？", "Delete this chat?"))
+                .description(format!(
+                    "“{}”{}",
+                    session.title,
+                    tr("会被永久删除，无法恢复。", " will be permanently deleted.")
+                ))
                 .show_cancel(true)
-                .cancel_text("取消")
-                .ok_text("删除")
+                .cancel_text(tr("取消", "Cancel"))
+                .ok_text(tr("删除", "Delete"))
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| this.delete(&id, window, cx));
@@ -262,7 +353,10 @@ impl Workspace {
                 Ok(_) if this.chats.contains_key(&id) => this.activate(id, window, cx),
                 Ok(messages) => this.show_chat(id, messages, window, cx),
                 Err(error) => {
-                    this.notice = Some(format!("打不开这个会话：{error}").into());
+                    this.notice = Some(
+                        format!("{}: {error}", tr("打不开这个会话", "Cannot open this chat"))
+                            .into(),
+                    );
                     cx.notify();
                 }
             });
@@ -280,7 +374,13 @@ impl Workspace {
                     .insert(0, entry.unwrap_or_else(|| session.clone()));
             }
             ChatEvent::SaveFailed(error) => {
-                self.notice = Some(format!("对话没有保存成功：{error}").into());
+                self.notice = Some(
+                    format!(
+                        "{}: {error}",
+                        tr("对话没有保存成功", "The chat was not saved")
+                    )
+                    .into(),
+                );
             }
         }
         cx.notify();
@@ -321,20 +421,24 @@ impl Render for Workspace {
                         Button::new(("session-menu", index))
                             .ghost()
                             .icon(IconName::Ellipsis)
-                            .tooltip("更多操作")
+                            .tooltip(tr("更多操作", "More"))
                             .dropdown_menu(move |menu, _, _| {
                                 let (rename, delete) = (this.clone(), this.clone());
                                 let (to_rename, to_delete) =
                                     (menu_session.clone(), menu_session.clone());
-                                menu.item(PopupMenuItem::new("重命名").on_click(
+                                menu.item(PopupMenuItem::new(tr("重命名", "Rename")).on_click(
                                     move |_, window, cx| {
                                         Self::open_rename_dialog(&rename, &to_rename, window, cx)
                                     },
                                 ))
                                 .item(
-                                    PopupMenuItem::new("删除").on_click(move |_, window, cx| {
-                                        Self::open_delete_dialog(&delete, &to_delete, window, cx)
-                                    }),
+                                    PopupMenuItem::new(tr("删除", "Delete")).on_click(
+                                        move |_, window, cx| {
+                                            Self::open_delete_dialog(
+                                                &delete, &to_delete, window, cx,
+                                            )
+                                        },
+                                    ),
                                 )
                             }),
                     )
@@ -354,21 +458,21 @@ impl Render for Workspace {
             .child(
                 Button::new("new-chat")
                     .w_full()
-                    .label("新对话")
+                    .label(tr("新对话", "New chat"))
                     .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx))),
             )
             .child(
                 Input::new(&self.search)
                     .id("search")
                     .cleanable(true)
-                    .aria_label("搜索对话"),
+                    .aria_label(search_label()),
             )
             .children(empty.then(|| {
                 div()
                     .px_3()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("没有找到")
+                    .child(tr("没有找到", "Nothing found"))
             }))
             .child(
                 div()
@@ -384,7 +488,7 @@ impl Render for Workspace {
                 Button::new("settings")
                     .ghost()
                     .w_full()
-                    .label("设置")
+                    .label(tr("设置", "Settings"))
                     .selected(self.show_settings)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_settings = true;
@@ -416,6 +520,10 @@ impl Render for Workspace {
                             .text_color(cx.theme().danger)
                             .child(notice)
                     }))
+                    .children(
+                        (!self.show_settings)
+                            .then(|| div().px_2().pt_2().flex().child(self.model_menu(cx))),
+                    )
                     .child(div().flex_1().min_h_0().child(content)),
             )
     }

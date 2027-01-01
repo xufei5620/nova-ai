@@ -4,6 +4,7 @@ use gpui_kit::{
     App, Window,
     component::{Theme, ThemeMode},
 };
+use nova_core::tr;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ThemeChoice {
@@ -18,9 +19,9 @@ impl ThemeChoice {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => "跟随系统",
-            Self::Light => "浅色",
-            Self::Dark => "深色",
+            Self::System => tr("跟随系统", "System"),
+            Self::Light => tr("浅色", "Light"),
+            Self::Dark => tr("深色", "Dark"),
         }
     }
 

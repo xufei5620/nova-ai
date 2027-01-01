@@ -32,3 +32,19 @@ jobs:
           name: nova-ai-windows-x64
           path: target/release/nova-app.exe
           if-no-files-found: error
+      - name: Build and try the installer
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'nova-app' }).version
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp "/DAppVersion=$version" installer\nova-ai.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $app = "$env:LOCALAPPDATA\Programs\Nova AI"
+          Start-Process target\installer\nova-ai-setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /CURRENTUSER' -Wait
+          if (!(Test-Path "$app\nova-app.exe")) { throw 'not installed' }
+          Start-Process "$app\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES' -Wait
+          if (Test-Path "$app\nova-app.exe") { throw 'not uninstalled' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nova-ai-setup
+          path: target/installer/nova-ai-setup.exe
+          if-no-files-found: error

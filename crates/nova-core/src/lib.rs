@@ -1,10 +1,16 @@
 //! 会话核心：不依赖界面框架。模型接口和编程智能体都实现 [`Backend`]，
 //! 输出同一种 [`SessionEvent`] 流。
 
+mod attachment;
 mod backend;
 mod demo;
+mod i18n;
 mod session;
 
+pub use attachment::{
+    Attachment, AttachmentContent, AttachmentError, ImageKind, MAX_IMAGE_BYTES, MAX_TEXT_BYTES,
+};
 pub use backend::{Backend, EventSender, EventStream, SessionEvent, event_channel};
 pub use demo::DemoBackend;
+pub use i18n::{Language, set_language, tr};
 pub use session::{ChatSession, Message, MessageStatus, Role};

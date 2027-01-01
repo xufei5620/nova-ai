@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -7,7 +8,7 @@ use std::{
 use futures_util::{FutureExt as _, StreamExt as _};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         clipboard::Clipboard,
         input::{InputEvent, Textarea, TextareaState},
@@ -17,14 +18,23 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use nova_core::{Backend, ChatSession, Message, MessageStatus, Role, SessionEvent};
+use nova_core::{Attachment, Backend, ChatSession, Message, MessageStatus, Role, SessionEvent, tr};
 use nova_store::{SessionSummary, Store};
+
+use crate::attachments::{ImageCache, Source, from_clipboard};
 
 /// 两次界面刷新的最小间隔。期间到达的文字片段合并成一次更新。
 const FRAME: Duration = Duration::from_millis(16);
 /// 生成期间写盘的最小间隔。结束时总会再写一次。
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const TITLE_CHARS: usize = 30;
+
+fn placeholder() -> &'static str {
+    tr(
+        "输入消息，Enter 发送，Shift+Enter 换行",
+        "Message. Enter sends, Shift+Enter adds a line",
+    )
+}
 
 pub enum ChatEvent {
     /// 用户发出了一条消息。第一条消息决定标题。
@@ -45,6 +55,10 @@ pub struct ChatView {
     last_saved: Instant,
     /// 正在编辑的用户消息。发送后替换它和后面的全部内容。
     editing: Option<usize>,
+    /// 准备随下一条消息发送的附件。
+    attachments: Vec<Attachment>,
+    attachment_error: Option<SharedString>,
+    images: ImageCache,
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     /// 丢弃即取消：流随任务一起释放，后端随之停止。
@@ -66,7 +80,7 @@ impl ChatView {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder("输入消息，Enter 发送，Shift+Enter 换行")
+                .placeholder(placeholder())
         });
         let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -82,6 +96,9 @@ impl ChatView {
             expanded_reasoning: HashSet::new(),
             last_saved: Instant::now(),
             editing: None,
+            attachments: Vec::new(),
+            attachment_error: None,
+            images: ImageCache::default(),
             input,
             scroller: cx.new(|cx| {
                 let mut state = MessageScrollerState::new(count, cx);
@@ -91,6 +108,65 @@ impl ChatView {
             reply: None,
             _subscription: subscription,
         }
+    }
+
+    pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder(), window, cx)
+        });
+        // 按钮文字的长度变了，消息高度可能也变了。
+        let count = self.session.messages().len();
+        self.scroller
+            .update(cx, |scroller, cx| scroller.remeasure_items(0..count, cx));
+    }
+
+    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await {
+                let _ = this.update(cx, |this, cx| this.add_files(paths, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn add_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.attach(paths.into_iter().map(Source::File).collect(), cx);
+    }
+
+    fn attach(&mut self, sources: Vec<Source>, cx: &mut Context<Self>) {
+        self.attachment_error = None;
+        cx.spawn(async move |this, cx| {
+            let results = cx
+                .background_spawn(async move {
+                    sources.into_iter().map(Source::load).collect::<Vec<_>>()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                for result in results {
+                    match result {
+                        Ok(attachment) => this.attachments.push(attachment),
+                        Err(error) => this.attachment_error = Some(error.into()),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 返回 `false` 时按普通文字粘贴。
+    fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let Some(sources) = from_clipboard(item) else {
+            return false;
+        };
+        self.attach(sources, cx);
+        true
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -115,13 +191,15 @@ impl ChatView {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value();
-        if text.trim().is_empty() || self.session.is_streaming() {
+        if (text.trim().is_empty() && self.attachments.is_empty()) || self.session.is_streaming() {
             return;
         }
         if let Some(index) = self.editing.take() {
             self.truncate(index, cx);
         }
-        if !self.session.submit(&text) {
+        let attachments = std::mem::take(&mut self.attachments);
+        self.attachment_error = None;
+        if !self.session.submit_with(&text, attachments) {
             return;
         }
         self.input
@@ -175,7 +253,10 @@ impl ChatView {
         if self.session.is_streaming() {
             return;
         }
-        let text = self.session.messages()[index].text.clone();
+        let message = &self.session.messages()[index];
+        let text = message.text.clone();
+        self.attachments = message.attachments.clone();
+        self.attachment_error = None;
         self.editing = Some(index);
         self.input.update(cx, |input, cx| {
             let end = text.len();
@@ -188,6 +269,8 @@ impl ChatView {
 
     fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = None;
+        self.attachments.clear();
+        self.attachment_error = None;
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
@@ -210,7 +293,12 @@ impl ChatView {
             }
             // 正常结束时状态已经是完成；流意外中断则标为失败。
             let _ = this.update(cx, |this, cx| {
-                this.apply(vec![SessionEvent::Failed("连接中断".into())], cx)
+                this.apply(
+                    vec![SessionEvent::Failed(
+                        tr("连接中断", "Connection lost").into(),
+                    )],
+                    cx,
+                )
             });
         }));
         cx.notify();
@@ -239,7 +327,11 @@ impl ChatView {
     }
 
     fn title(&self) -> String {
-        let text = self.session.messages().first().map_or("", |m| &m.text);
+        let first = self.session.messages().first();
+        let text = first.map_or("", |m| match m.attachments.first() {
+            Some(attachment) if m.text.is_empty() => &attachment.name,
+            _ => &m.text,
+        });
         let line = text.lines().next().unwrap_or_default();
         line.chars().take(TITLE_CHARS).collect()
     }
@@ -284,22 +376,41 @@ impl ChatView {
             .flex()
             .flex_col();
         if message.role == Role::User {
+            let previews: Vec<_> = message
+                .attachments
+                .iter()
+                .map(|attachment| self.images.preview(attachment, false, cx))
+                .collect();
             return row
                 .items_end()
-                .child(
-                    div()
-                        .max_w(relative(0.8))
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(cx.theme().secondary)
-                        .child(SharedString::from(message.text.clone())),
-                )
+                .gap_1()
+                .when(!previews.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .items_end()
+                            .gap_2()
+                            .children(previews),
+                    )
+                })
+                .when(!message.text.is_empty(), |this| {
+                    this.child(
+                        div()
+                            .max_w(relative(0.8))
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(cx.theme().secondary)
+                            .child(SharedString::from(message.text.clone())),
+                    )
+                })
                 .child(
                     Button::new(("edit", index))
                         .ghost()
                         .small()
-                        .label("编辑")
+                        .label(tr("编辑", "Edit"))
                         .disabled(self.session.is_streaming())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.start_edit(index, window, cx)
@@ -308,17 +419,19 @@ impl ChatView {
                 .into_any_element();
         }
         let note = match &message.status {
-            MessageStatus::Streaming if message.text.is_empty() => Some("正在思考…".into()),
-            MessageStatus::Stopped => Some("已停止".into()),
-            MessageStatus::Failed(reason) => Some(format!("出错：{reason}")),
+            MessageStatus::Streaming if message.text.is_empty() => {
+                Some(tr("正在思考…", "Thinking…").into())
+            }
+            MessageStatus::Stopped => Some(tr("已停止", "Stopped").into()),
+            MessageStatus::Failed(reason) => Some(format!("{}: {reason}", tr("出错", "Error"))),
             _ => None,
         };
         let reasoning = (!message.reasoning.is_empty()).then(|| {
             let expanded = self.expanded_reasoning.contains(&index);
             let label = if expanded {
-                "收起思考过程"
+                tr("收起思考过程", "Hide reasoning")
             } else {
-                "查看思考过程"
+                tr("查看思考过程", "Show reasoning")
             };
             div()
                 .flex()
@@ -353,7 +466,7 @@ impl ChatView {
                         Button::new("regenerate")
                             .ghost()
                             .small()
-                            .label("重新生成")
+                            .label(tr("重新生成", "Regenerate"))
                             .on_click(cx.listener(|this, _, _, cx| this.regenerate(cx))),
                     )
                 })
@@ -382,16 +495,40 @@ impl ChatView {
 impl Render for ChatView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let streaming = self.session.is_streaming();
-        let view = cx.entity();
+        let (view, paste_view) = (cx.entity(), cx.entity());
+        let pending: Vec<_> = self
+            .attachments
+            .iter()
+            .enumerate()
+            .map(|(index, attachment)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .child(self.images.preview(attachment, true, cx))
+                    .child(
+                        Button::new(("remove-attachment", index))
+                            .ghost()
+                            .small()
+                            .icon(IconName::Close)
+                            .tooltip(tr("移除", "Remove"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.attachments.remove(index);
+                                cx.notify();
+                            })),
+                    )
+            })
+            .collect();
         let action = if streaming {
             Button::new("stop")
-                .label("停止")
+                .label(tr("停止", "Stop"))
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         } else {
             Button::new("send")
                 .primary()
-                .label("发送")
-                .disabled(self.input.read(cx).value().trim().is_empty())
+                .label(tr("发送", "Send"))
+                .disabled(
+                    self.input.read(cx).value().trim().is_empty() && self.attachments.is_empty(),
+                )
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
         div()
@@ -400,12 +537,16 @@ impl Render for ChatView {
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
+            .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
+                this.add_files(files.paths().to_vec(), cx)
+            }))
             .child(
                 div().flex_1().min_h_0().child(
                     MessageScroller::new("messages", self.scroller.clone(), move |index, _, cx| {
                         view.update(cx, |this, cx| this.render_message(index, cx))
                     })
-                    .with_jump_button_label("回到最新")
+                    .with_jump_button_label(tr("回到最新", "Jump to latest"))
                     .size_full(),
                 ),
             )
@@ -420,17 +561,41 @@ impl Render for ChatView {
                     .justify_between()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child("正在编辑：发送后，这条消息之后的内容会被替换")
+                    .child(tr(
+                        "正在编辑：发送后，这条消息之后的内容会被替换",
+                        "Editing: sending replaces everything after this message",
+                    ))
                     .child(
                         Button::new("cancel-edit")
                             .ghost()
                             .small()
-                            .label("取消")
+                            .label(tr("取消", "Cancel"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)),
                             ),
                     )
             }))
+            .when(
+                !pending.is_empty() || self.attachment_error.is_some(),
+                |this| {
+                    this.child(
+                        div()
+                            .w_full()
+                            .max_w(px(760.))
+                            .mx_auto()
+                            .px_4()
+                            .pt_2()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .children(pending)
+                            .children(self.attachment_error.clone().map(|error| {
+                                div().text_sm().text_color(cx.theme().danger).child(error)
+                            })),
+                    )
+                },
+            )
             .child(
                 div()
                     .w_full()
@@ -441,9 +606,22 @@ impl Render for ChatView {
                     .items_end()
                     .gap_2()
                     .child(
-                        div()
-                            .flex_1()
-                            .child(Textarea::new(&self.input).aria_label("消息")),
+                        Button::new("attach")
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .tooltip(tr("添加图片或文本文件", "Add images or text files"))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.pick_files(window, cx)),
+                            ),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Textarea::new(&self.input)
+                                .aria_label(tr("消息", "Message"))
+                                .on_paste(move |item, _, cx| {
+                                    paste_view.update(cx, |this, cx| this.paste(item, cx))
+                                }),
+                        ),
                     )
                     .child(action),
             )
@@ -666,6 +844,46 @@ mod tests {
             [Message::user("一"), Message::assistant("新")],
             "只重写回复"
         );
+    }
+
+    #[gpui_kit::test]
+    fn attachments_are_sent_saved_and_restored_for_editing(cx: &mut TestAppContext) {
+        let Fixture {
+            window,
+            view,
+            backend,
+            store,
+        } = open(Vec::new(), cx);
+        let path = std::env::temp_dir().join(format!("nova-attach-{}.txt", std::process::id()));
+        std::fs::write(&path, "内容").unwrap();
+        view.update(cx, |view, cx| {
+            view.add_files(vec![path.clone(), "不存在".into()], cx)
+        });
+        cx.run_until_parked();
+        std::fs::remove_file(&path).unwrap();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.attachments.len(), 1);
+            assert!(view.attachment_error.is_some(), "读不到的文件要提示");
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("send", cx);
+        })
+        .unwrap();
+        let sent = backend.0.borrow()[0].0.clone();
+        assert_eq!((sent[0].text.as_str(), sent[0].attachments.len()), ("", 1));
+        backend.emit(SessionEvent::Completed);
+        settle(cx);
+        assert_eq!(saved(&store)[0], sent[0]);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                assert!(view.attachments.is_empty());
+                assert!(view.title().ends_with(".txt"));
+                view.start_edit(0, window, cx);
+                assert_eq!(view.attachments, sent[0].attachments);
+            })
+        })
+        .unwrap();
     }
 
     #[gpui_kit::test]

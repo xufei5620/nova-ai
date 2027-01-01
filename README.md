@@ -2,7 +2,14 @@
 
 纯 Rust 编写的 AI 桌面应用，界面使用 [GPUI Kit](https://github.com/longbridge/gpui-kit)，先支持 Windows。
 
-目前可以连接 DeepSeek 或其他 OpenAI 兼容接口聊天，支持重新生成、编辑后重发、代码高亮、会话搜索和明暗主题。会话保存在本机。
+## 功能
+
+- 连接 DeepSeek、OpenAI、Anthropic 和其他 OpenAI 兼容接口，随时切换。
+- 流式回复、停止、重新生成、编辑后重发，可以展开思考过程。
+- 添加图片和文本文件：点“+”选择、拖进窗口，或直接粘贴截图。
+- 会话保存在本机，可以搜索、重命名和删除。
+- 明暗主题，中文和英文界面。
+- 全局快捷键唤起窗口，默认 Ctrl+Shift+Space。
 
 ## 运行
 
@@ -16,9 +23,19 @@ cargo run --release -p nova-app
 
 Linux 上编译还需要 OpenSSL、xkbcommon、Wayland 和 XCB 的开发包。
 
+## 安装包
+
+在 Windows 上编译 release 版本后，用 [Inno Setup 6](https://jrsoftware.org/isinfo.php) 生成：
+
+```powershell
+ISCC /DAppVersion=0.1.0 installer\nova-ai.iss
+```
+
+每次推送后，GitHub Actions 也会生成安装包 `nova-ai-setup`。安装包没有数字签名，Windows 会提示发布者未知。卸载不会删除会话和密钥。
+
 ## 数据
 
-- 会话和设置：`%LOCALAPPDATA%\nova-ai\nova.db`，未加密。
+- 会话、附件和设置：`%LOCALAPPDATA%\nova-ai\nova.db`，未加密。
 - API 密钥：Windows 凭据管理器，按接口地址分开保存。
 
 ## 结构
@@ -27,3 +44,4 @@ Linux 上编译还需要 OpenSSL、xkbcommon、Wayland 和 XCB 的开发包。
 - `crates/nova-providers`：模型接口。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-app`：界面。
+- `installer`：安装包脚本。

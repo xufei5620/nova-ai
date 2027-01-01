@@ -30,12 +30,19 @@ gpui-kit = { workspace = true, features = [
 nova-core.workspace = true
 nova-providers.workspace = true
 nova-store.workspace = true
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+sys-locale = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
+futures-channel = "0.3"
+global-hotkey = "0.11"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
 
 [dev-dependencies]
 futures-executor = "0.3"
 gpui-kit = { workspace = true, features = ["test-support"] }
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }

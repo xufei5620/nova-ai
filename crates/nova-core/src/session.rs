@@ -1,4 +1,4 @@
-use crate::SessionEvent;
+use crate::{Attachment, SessionEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -19,6 +19,8 @@ pub struct Message {
     pub role: Role,
     pub text: String,
     pub reasoning: String,
+    /// 只有用户消息会带附件。
+    pub attachments: Vec<Attachment>,
     pub status: MessageStatus,
 }
 
@@ -28,6 +30,7 @@ impl Message {
             role: Role::User,
             text: text.into(),
             reasoning: String::new(),
+            attachments: Vec::new(),
             status: MessageStatus::Done,
         }
     }
@@ -37,6 +40,7 @@ impl Message {
             role: Role::Assistant,
             text: text.into(),
             reasoning: String::new(),
+            attachments: Vec::new(),
             status: MessageStatus::Done,
         }
     }
@@ -65,16 +69,22 @@ impl ChatSession {
 
     /// 加入用户消息和一条空的回复。空白内容或正在生成时不接受，返回 `false`。
     pub fn submit(&mut self, text: &str) -> bool {
+        self.submit_with(text, Vec::new())
+    }
+
+    /// 同 [`submit`](Self::submit)，带附件。有附件时文字可以为空。
+    pub fn submit_with(&mut self, text: &str, attachments: Vec<Attachment>) -> bool {
         let text = text.trim();
-        if text.is_empty() || self.is_streaming() {
+        if (text.is_empty() && attachments.is_empty()) || self.is_streaming() {
             return false;
         }
-        self.messages.push(Message::user(text));
         self.messages.push(Message {
-            role: Role::Assistant,
-            text: String::new(),
-            reasoning: String::new(),
+            attachments,
+            ..Message::user(text)
+        });
+        self.messages.push(Message {
             status: MessageStatus::Streaming,
+            ..Message::assistant("")
         });
         true
     }

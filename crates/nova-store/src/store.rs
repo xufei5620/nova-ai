@@ -1,8 +1,8 @@
 use std::{path::Path, sync::mpsc, thread};
 
 use futures_channel::oneshot;
-use nova_core::{Message, MessageStatus, Role};
-use rusqlite::{Connection, OptionalExtension as _, params};
+use nova_core::{Attachment, AttachmentContent, ImageKind, Message, MessageStatus, Role};
+use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 pub type Error = rusqlite::Error;
 
@@ -107,6 +107,28 @@ impl Store {
                 ],
             )?;
             tx.execute(
+                "DELETE FROM attachments WHERE session = ?1 AND idx = ?2",
+                params![session, index as i64],
+            )?;
+            for (pos, attachment) in message.attachments.iter().enumerate() {
+                let (kind, data): (_, &[u8]) = match &attachment.content {
+                    AttachmentContent::Text(text) => (TEXT, text.as_bytes()),
+                    AttachmentContent::Image(kind, data) => (kind.mime(), data),
+                };
+                tx.execute(
+                    "INSERT INTO attachments (session, idx, pos, name, kind, data)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        session,
+                        index as i64,
+                        pos as i64,
+                        attachment.name,
+                        kind,
+                        data
+                    ],
+                )?;
+            }
+            tx.execute(
                 "UPDATE sessions SET updated = (SELECT MAX(updated) + 1 FROM sessions)
                  WHERE id = ?1",
                 params![session],
@@ -123,11 +145,14 @@ impl Store {
     ) -> oneshot::Receiver<Result<(), Error>> {
         let session = session.to_string();
         self.run(move |db| {
-            db.execute(
-                "DELETE FROM messages WHERE session = ?1 AND idx >= ?2",
-                params![session, from as i64],
-            )?;
-            Ok(())
+            let tx = db.transaction()?;
+            for table in ["messages", "attachments"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE session = ?1 AND idx >= ?2"),
+                    params![session, from as i64],
+                )?;
+            }
+            tx.commit()
         })
     }
 
@@ -150,7 +175,12 @@ impl Store {
         let session = session.to_string();
         self.run(move |db| {
             let tx = db.transaction()?;
-            tx.execute("DELETE FROM messages WHERE session = ?1", params![session])?;
+            for table in ["messages", "attachments"] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE session = ?1"),
+                    params![session],
+                )?;
+            }
             tx.execute("DELETE FROM sessions WHERE id = ?1", params![session])?;
             tx.commit()
         })
@@ -184,8 +214,12 @@ impl Store {
     pub fn messages(&self, session: &str) -> oneshot::Receiver<Result<Vec<Message>, Error>> {
         let session = session.to_string();
         self.run(move |db| {
+            let mut attachments = db.prepare(
+                "SELECT name, kind, data FROM attachments
+                 WHERE session = ?1 AND idx = ?2 ORDER BY pos",
+            )?;
             db.prepare(
-                "SELECT role, text, reasoning, status, error FROM messages
+                "SELECT role, text, reasoning, status, error, idx FROM messages
                  WHERE session = ?1 ORDER BY idx",
             )?
             .query_map(params![session], |row| {
@@ -194,13 +228,17 @@ impl Store {
                     text: row.get(1)?,
                     reasoning: row.get(2)?,
                     status: decode_status(&row.get::<_, String>(3)?, row.get(4)?),
+                    attachments: attachments
+                        .query_map(params![session, row.get::<_, i64>(5)?], decode_attachment)?
+                        .collect::<Result<_, _>>()?,
                 })
             })?
             .collect()
         })
     }
 
-    pub fn setting(&self, key: &'static str) -> oneshot::Receiver<Result<Option<String>, Error>> {
+    pub fn setting(&self, key: &str) -> oneshot::Receiver<Result<Option<String>, Error>> {
+        let key = key.to_string();
         self.run(move |db| {
             db.query_row(
                 "SELECT value FROM settings WHERE key = ?1",
@@ -211,11 +249,8 @@ impl Store {
         })
     }
 
-    pub fn set_setting(
-        &self,
-        key: &'static str,
-        value: String,
-    ) -> oneshot::Receiver<Result<(), Error>> {
+    pub fn set_setting(&self, key: &str, value: String) -> oneshot::Receiver<Result<(), Error>> {
+        let key = key.to_string();
         self.run(move |db| {
             db.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?1, ?2)",
@@ -248,7 +283,33 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
         )?;
         tx.commit()?;
     }
+    if version < 2 {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE attachments (
+                 session TEXT NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+                 idx INTEGER NOT NULL, pos INTEGER NOT NULL,
+                 name TEXT NOT NULL, kind TEXT NOT NULL, data BLOB NOT NULL,
+                 PRIMARY KEY (session, idx, pos));
+             PRAGMA user_version = 2;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
+}
+
+/// 文本附件的 `kind`；图片存 MIME 类型。
+const TEXT: &str = "text";
+
+fn decode_attachment(row: &Row) -> Result<Attachment, Error> {
+    let (kind, data): (String, Vec<u8>) = (row.get(1)?, row.get(2)?);
+    Ok(Attachment {
+        name: row.get(0)?,
+        content: match ImageKind::from_mime(&kind) {
+            Some(kind) => AttachmentContent::Image(kind, data.into()),
+            None => AttachmentContent::Text(String::from_utf8_lossy(&data).into()),
+        },
+    })
 }
 
 fn encode_role(role: Role) -> &'static str {
@@ -326,6 +387,46 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[test]
+    fn attachments_follow_their_message() {
+        let store = Store::in_memory().unwrap();
+        drop(store.create_session(summary("a")));
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let message = Message {
+            attachments: vec![
+                Attachment::from_bytes("图.png", png).unwrap(),
+                Attachment::from_bytes("b.txt", "内容".into()).unwrap(),
+            ],
+            ..Message::user("看图")
+        };
+        for index in [0, 1, 1] {
+            drop(store.save_message("a", index, &message));
+        }
+        drop(store.truncate_messages("a", 1));
+        drop(store.save_message("a", 1, &Message::user("无附件")));
+        assert_eq!(
+            block_on(store.messages("a")).unwrap().unwrap(),
+            [message, Message::user("无附件")]
+        );
+    }
+
+    #[test]
+    fn upgrades_the_first_version() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db).unwrap();
+        db.execute_batch(
+            "DROP TABLE attachments; PRAGMA user_version = 1;
+             INSERT INTO sessions VALUES ('a', '旧', 1);
+             INSERT INTO messages VALUES ('a', 0, 'user', '你好', '', 'done', NULL);",
+        )
+        .unwrap();
+        let store = Store::with_connection(db).unwrap();
+        assert_eq!(
+            block_on(store.messages("a")).unwrap().unwrap(),
+            [Message::user("你好")]
+        );
     }
 
     #[test]
