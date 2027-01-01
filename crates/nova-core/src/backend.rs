@@ -1,6 +1,6 @@
 use futures_channel::mpsc;
 
-use crate::Message;
+use crate::{Attachment, Message, Shape};
 
 /// 后端在一次回复中发出的事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8,6 +8,8 @@ pub enum SessionEvent {
     TextDelta(String),
     /// 模型的思考过程，与正文分开显示，也不会发回给模型。
     ReasoningDelta(String),
+    /// 模型生成的图片。
+    Attachment(Attachment),
     Completed,
     Failed(String),
     /// 系统代理用不了。用户同意后可以改为直连再试。
@@ -32,6 +34,21 @@ pub trait Backend: 'static {
 
     /// 给对话起一个简短的标题。不支持时返回 `None`。
     fn title(&self, _history: &[Message]) -> Option<EventStream> {
+        None
+    }
+
+    /// 下一张图片会由哪个模型画。没有能画图的模型时返回 `None`。
+    fn drawing_model(&self) -> Option<String> {
+        None
+    }
+
+    /// `model` 是否是画图的模型，写法和 [`drawing_model`](Self::drawing_model) 一样。
+    fn can_draw(&self, model: &str) -> bool {
+        self.drawing_model().as_deref() == Some(model)
+    }
+
+    /// 按描述画图。没有能画图的模型时返回 `None`。
+    fn draw(&self, _prompt: &str, _shape: Shape) -> Option<EventStream> {
         None
     }
 }

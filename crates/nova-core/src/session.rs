@@ -19,7 +19,7 @@ pub struct Message {
     pub role: Role,
     pub text: String,
     pub reasoning: String,
-    /// 只有用户消息会带附件。
+    /// 用户添加的文件，或模型生成的图片。
     pub attachments: Vec<Attachment>,
     pub status: MessageStatus,
     /// 写这条回复的模型。用户消息和旧版本留下的回复没有。
@@ -133,6 +133,7 @@ impl ChatSession {
         match event {
             SessionEvent::TextDelta(delta) => message.text.push_str(&delta),
             SessionEvent::ReasoningDelta(delta) => message.reasoning.push_str(&delta),
+            SessionEvent::Attachment(attachment) => message.attachments.push(attachment),
             SessionEvent::Completed => message.status = MessageStatus::Done,
             SessionEvent::Failed(reason) | SessionEvent::ProxyFailed(reason) => {
                 message.status = MessageStatus::Failed(reason);
