@@ -8,7 +8,6 @@ pub enum Brand {
     OpenAi,
     Anthropic,
     /// Claude 产品的标志，用于 Claude Code。Codex 用 `OpenAi`。
-    #[allow(dead_code, reason = "接入编程智能体后使用")]
     Claude,
 }
 

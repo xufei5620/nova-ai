@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
 mod attachments;
 mod brand;
 mod chat_view;
@@ -20,6 +21,7 @@ use nova_core::{Backend, DemoBackend, tr};
 use nova_store::Store;
 use nova_update::Instances;
 
+use agent::{DemoHost, LocalHost};
 use language::LanguageChoice;
 use model::{ModelBackend, SharedModels};
 use workspace::Workspace;
@@ -75,11 +77,18 @@ fn main() {
                 update::init(updater, instances, store.clone(), cx);
             }
             let models = SharedModels::default();
-            // 设置 NOVA_DEMO 后使用本地演示模型，方便不联网调试界面。
-            let backend: Rc<dyn Backend> = if std::env::var_os("NOVA_DEMO").is_some() {
+            // 设置 NOVA_DEMO 后使用本地演示模型和演示智能体，方便不联网调试界面。
+            let demo = std::env::var_os("NOVA_DEMO").is_some();
+            let backend: Rc<dyn Backend> = if demo {
                 Rc::new(DemoBackend::default())
             } else {
                 Rc::new(ModelBackend::new(models.clone()))
+            };
+            let dir = data_dir().unwrap_or_else(|| std::env::temp_dir().join("nova-ai"));
+            let host = if demo {
+                DemoHost::shared(&dir)
+            } else {
+                LocalHost::shared(&dir)
             };
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(initial_bounds(
@@ -95,7 +104,7 @@ fn main() {
                 if minimized {
                     window.minimize_window();
                 }
-                cx.new(|cx| Workspace::new(backend, models, store, notice, window, cx))
+                cx.new(|cx| Workspace::new(backend, models, host, store, notice, window, cx))
             })
             .detach_and_log_err(cx);
             cx.on_app_quit(move |_| {

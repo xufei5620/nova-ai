@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use futures_util::StreamExt as _;
 use gpui_kit::{
+    assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Selectable as _,
+        ActiveTheme as _, Disableable as _, Selectable as _,
         button::{Button, ButtonVariants as _},
         text::TextView,
     },
@@ -501,11 +502,9 @@ impl Render for Updates {
 pub mod tests {
     use gpui_kit::{App, AppContext as _, TestAppContext};
     use nova_store::Store;
-    use nova_update::{
-        Channel, Download, Event, Found, Instances, Pending, Update, Updater, idle_time,
-    };
+    use nova_update::{Channel, Event, Found, Instances, Pending, Update, Updater};
 
-    use super::{Shared, Status, Updates, get};
+    use super::{Mode, Shared, Status, Updates, blocked, get};
 
     /// 下载好了一个测试版，不联网。
     pub fn init_ready(store: Store, cx: &mut App) {

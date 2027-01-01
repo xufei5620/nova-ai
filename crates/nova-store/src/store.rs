@@ -46,7 +46,7 @@ impl Store {
     }
 
     /// 结果从返回的通道取。不关心结果时可以直接丢弃，写入仍会执行。
-    fn run<T: Send + 'static>(
+    pub(crate) fn run<T: Send + 'static>(
         &self,
         job: impl FnOnce(&mut Connection) -> Result<T, Error> + Send + 'static,
     ) -> oneshot::Receiver<Result<T, Error>> {
@@ -175,7 +175,7 @@ impl Store {
         let session = session.to_string();
         self.run(move |db| {
             let tx = db.transaction()?;
-            for table in ["messages", "attachments"] {
+            for table in ["messages", "attachments", "agent_entries", "agent_sessions"] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE session = ?1"),
                     params![session],
@@ -198,6 +198,8 @@ impl Store {
                 "SELECT id, title FROM sessions
                  WHERE title LIKE ?1 ESCAPE '\\' OR id IN
                      (SELECT session FROM messages WHERE text LIKE ?1 ESCAPE '\\')
+                     OR id IN
+                     (SELECT session FROM agent_entries WHERE text LIKE ?1 ESCAPE '\\')
                  ORDER BY updated DESC",
             )?
             .query_map(params![pattern], |row| {
@@ -292,6 +294,20 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
                  name TEXT NOT NULL, kind TEXT NOT NULL, data BLOB NOT NULL,
                  PRIMARY KEY (session, idx, pos));
              PRAGMA user_version = 2;",
+        )?;
+        tx.commit()?;
+    }
+    if version < 3 {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE agent_sessions (
+                 session TEXT PRIMARY KEY REFERENCES sessions (id) ON DELETE CASCADE,
+                 agent TEXT NOT NULL, cwd TEXT NOT NULL, remote TEXT, baseline TEXT);
+             CREATE TABLE agent_entries (
+                 session TEXT NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
+                 idx INTEGER NOT NULL, text TEXT NOT NULL, data TEXT NOT NULL,
+                 PRIMARY KEY (session, idx)) WITHOUT ROWID;
+             PRAGMA user_version = 3;",
         )?;
         tx.commit()?;
     }
@@ -417,7 +433,8 @@ mod tests {
         let mut db = Connection::open_in_memory().unwrap();
         migrate(&mut db).unwrap();
         db.execute_batch(
-            "DROP TABLE attachments; PRAGMA user_version = 1;
+            "DROP TABLE attachments; DROP TABLE agent_entries; DROP TABLE agent_sessions;
+             PRAGMA user_version = 1;
              INSERT INTO sessions VALUES ('a', '旧', 1);
              INSERT INTO messages VALUES ('a', 0, 'user', '你好', '', 'done', NULL);",
         )
