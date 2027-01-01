@@ -28,8 +28,8 @@ use gpui_kit::{
 use nova_agents::{
     AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, ConfigOption, Entry, FieldAnswer,
     InstallStep, LoginMethod, PermissionRequest, PlanStep, PlanStepStatus, Prompt, QuestionRequest,
-    SessionStart, Setup, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus, Transcript,
-    TurnEnd, file_patch, open_login, preview_change, relative_path,
+    SessionStart, Setup, SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus,
+    Transcript, TurnEnd, file_patch, open_login, preview_change, relative_path,
 };
 use nova_core::{Attachment, AttachmentContent, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
@@ -38,9 +38,10 @@ use serde::{Deserialize, Serialize};
 use super::{
     AgentHost,
     changes::{ChangesEvent, ChangesView},
+    commands,
     labels::{
-        brand_icon, choice_label, is_unrestricted, mode_hint, option_label, plan_choice_label,
-        tool_icon,
+        brand_icon, choice_label, extra_label, is_unrestricted, mode_hint, option_label,
+        plan_choice_label, scope_label, tool_icon,
     },
     question::{Answered, QuestionCard},
     steps,
@@ -92,6 +93,12 @@ pub enum AgentEventKind {
     SwitchToChat {
         text: String,
         attachments: Vec<Attachment>,
+    },
+    /// 开始之后改由另一个接着做：在同一个文件夹开新会话，说明先放进输入框。
+    HandOff {
+        kind: AgentKind,
+        folder: Option<PathBuf>,
+        text: String,
     },
     SaveFailed(String),
 }
@@ -159,8 +166,26 @@ struct Preview {
     lines: usize,
 }
 
-/// 新连接、恢复连接时要设置的选项，先模型后思考强度，因为能选的强度随模型变化。
-const RESTORED: [&str; 3] = ["model", "thought_level", "mode"];
+/// 输入框底部有固定位置的选项类别。其余选项放进“+”菜单。
+const PLACED: [&str; 4] = ["model", "thought_level", "mode", PLAN_SWITCH];
+/// Codex 的计划模式是单独的开关，Claude Code 的是一种权限方式。
+const PLAN_SWITCH: &str = "collaboration_mode";
+
+/// 选过的选项用类别记，不同工具、不同版本的编号会变。没有固定位置的可能同类别有几个，用编号记。
+fn option_key(option: &ConfigOption) -> &str {
+    if PLACED.contains(&option.category.as_str()) {
+        &option.category
+    } else {
+        &option.id
+    }
+}
+
+/// 计划模式怎么开关。
+struct PlanSwitch {
+    category: &'static str,
+    off: String,
+    on: bool,
+}
 
 pub struct AgentView {
     id: String,
@@ -187,6 +212,9 @@ pub struct AgentView {
     /// 用户选过的选项，重新连接时要再设置一遍。
     chosen: Vec<(String, String)>,
     saved: SavedOptions,
+    commands: Vec<SlashCommand>,
+    /// 上次连接一打开就断了。用户发消息之前不再自动重连，免得反复报错。
+    broken: bool,
     usage: Option<(u64, u64)>,
     running: bool,
     /// 这一轮开始的时间，结束后换成用时。
@@ -250,7 +278,10 @@ impl AgentView {
                 match event {
                     InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                     // 打开旧任务时不急着连，开始写字才连，发送时就不用等。
-                    InputEvent::Change => this.connect(cx),
+                    InputEvent::Change => {
+                        this.warm_up(cx);
+                        cx.notify();
+                    }
                     _ => {}
                 }
             }),
@@ -299,6 +330,8 @@ impl AgentView {
             options: Vec::new(),
             chosen: Vec::new(),
             saved: SavedOptions::default(),
+            commands: Vec::new(),
+            broken: false,
             usage: None,
             running: false,
             started_at: None,
@@ -439,8 +472,8 @@ impl AgentView {
         self.show_start_mode();
         if !self.started() {
             self.chosen = self.saved.chosen.clone();
-            for (category, value) in &self.chosen {
-                for option in self.options.iter_mut().filter(|o| o.category == *category) {
+            for (key, value) in &self.chosen {
+                for option in self.options.iter_mut().filter(|o| option_key(o) == key) {
                     option.current = value.clone();
                 }
             }
@@ -450,9 +483,13 @@ impl AgentView {
     /// 记下选过的模型和思考强度，以及现在有哪些选项。
     fn save_options(&mut self) {
         let mut chosen = self.saved.chosen.clone();
-        for (category, value) in self.chosen.iter().filter(|(c, _)| c != "mode") {
-            chosen.retain(|(known, _)| known != category);
-            chosen.push((category.clone(), value.clone()));
+        // 其他选项可能更费额度或放宽权限，只在这个任务里有效。
+        let kept = ["model", "thought_level"];
+        for (key, value) in &self.chosen {
+            if kept.contains(&key.as_str()) {
+                chosen.retain(|(known, _)| known != key);
+                chosen.push((key.clone(), value.clone()));
+            }
         }
         let saved = SavedOptions {
             chosen,
@@ -548,6 +585,17 @@ impl AgentView {
 
     fn choose_worker(&mut self, worker: Worker, window: &mut Window, cx: &mut Context<Self>) {
         match worker {
+            Worker::Agent(kind) if self.started() => {
+                if kind != self.kind {
+                    let text = self.hand_off_text(cx);
+                    let folder = self.cwd.clone();
+                    cx.emit(AgentEventKind::HandOff { kind, folder, text });
+                }
+            }
+            Worker::Chat if self.started() => cx.emit(AgentEventKind::SwitchToChat {
+                text: self.hand_off_text(cx),
+                attachments: Vec::new(),
+            }),
             Worker::Agent(kind) => self.set_kind(kind, cx),
             Worker::Chat => {
                 let text = self.input.read(cx).value().to_string();
@@ -564,6 +612,37 @@ impl AgentView {
                 cx.emit(AgentEventKind::SwitchToChat { text, attachments });
             }
         }
+    }
+
+    fn hand_off_text(&self, cx: &App) -> String {
+        let entries = self.log.entries();
+        let requests: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::User { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let reply = entries.iter().rev().find_map(|entry| match entry {
+            Entry::Text { text } => Some(text.as_str()),
+            _ => None,
+        });
+        let cwd = self.cwd.as_deref().unwrap_or(Path::new(""));
+        let mut files: Vec<String> = Vec::new();
+        for entry in entries {
+            if let Entry::Tool(tool) = entry
+                && tool.status == ToolStatus::Completed
+            {
+                for change in &tool.changes {
+                    let path = relative_path(&change.path, cwd);
+                    if !files.contains(&path) {
+                        files.push(path);
+                    }
+                }
+            }
+        }
+        let next = self.input.read(cx).value();
+        crate::handoff::text(&requests, reply.unwrap_or_default(), &files, next.trim())
     }
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
@@ -623,6 +702,13 @@ impl AgentView {
         }
     }
 
+    /// 用户准备用了，先连上，命令和选项也才是最新的。
+    fn warm_up(&mut self, cx: &mut Context<Self>) {
+        if !self.broken {
+            self.connect(cx);
+        }
+    }
+
     fn connect(&mut self, cx: &mut Context<Self>) {
         let (Some(command), Some(cwd)) = (self.command().cloned(), self.cwd.clone()) else {
             return;
@@ -630,13 +716,17 @@ impl AgentView {
         if self.agent.is_some() {
             return;
         }
+        // 先模型后思考强度，因为能选的强度随模型变化。权限方式放最后。
+        let mut options = self.chosen.clone();
+        options.sort_by_key(|(key, _)| match key.as_str() {
+            "model" => 0,
+            "thought_level" => 1,
+            "mode" => 3,
+            _ => 2,
+        });
         let start = SessionStart {
             resume: self.remote.clone(),
-            options: RESTORED
-                .iter()
-                .flat_map(|wanted| self.chosen.iter().filter(move |(c, _)| c == wanted))
-                .cloned()
-                .collect(),
+            options,
         };
         let (agent, events) = self.host.connect(self.kind, command, cwd, start);
         self.agent = Some(agent);
@@ -664,10 +754,11 @@ impl AgentView {
 
     // ---- 附件 ----
 
-    fn pick_files(&mut self, cx: &mut Context<Self>) {
+    /// Windows 的选择框不能同时选文件和文件夹，所以分开。
+    fn pick_files(&mut self, directories: bool, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !directories,
+            directories,
             multiple: true,
             prompt: None,
         });
@@ -924,6 +1015,7 @@ impl AgentView {
             } => {
                 self.options = options;
                 self.save_options();
+                self.broken = false;
                 self.login = None;
                 if !self.running {
                     self.rest(cx);
@@ -954,6 +1046,7 @@ impl AgentView {
                 self.options = options;
                 self.save_options();
             }
+            AgentEvent::Commands(commands) => self.commands = commands,
             AgentEvent::Usage { used, size } => {
                 self.usage = (size > 0).then_some((used, size));
             }
@@ -986,6 +1079,7 @@ impl AgentView {
             AgentEvent::Error(error) => self.notice(error, true, cx),
             AgentEvent::Closed(reason) => {
                 self.disconnect();
+                self.broken = true;
                 cx.emit(AgentEventKind::Approval);
                 self.notice(reason, true, cx);
                 if self.running {
@@ -1074,10 +1168,12 @@ impl AgentView {
             self.scroller
                 .update(cx, |scroller, cx| scroller.append(count - known, cx));
         }
-        if let (Some(state), Entry::Text { text }) =
-            (&self.rendered[index], &self.log.entries()[index])
-        {
-            let text = shown(text).into_owned();
+        let text = match &self.log.entries()[index] {
+            Entry::Text { text } => Some(shown(text).into_owned()),
+            Entry::Thought { text } => Some(steps::thought(text)),
+            _ => None,
+        };
+        if let (Some(state), Some(text)) = (&self.rendered[index], text) {
             state.update(cx, |state, cx| state.set_text(&text, cx));
         }
         self.remeasure(index, cx);
@@ -1352,15 +1448,16 @@ impl AgentView {
         format!("{question} {}{answer}", tr("你的回答：", "You answered: "))
     }
 
-    fn set_option(&mut self, category: &str, value: String, cx: &mut Context<Self>) {
-        let Some(option) = self.options.iter_mut().find(|o| o.category == category) else {
+    /// `key` 见 [`option_key`]。会话开始后、正在工作时也能换。
+    fn set_option(&mut self, key: &str, value: String, cx: &mut Context<Self>) {
+        let Some(option) = self.options.iter_mut().find(|o| option_key(o) == key) else {
             return;
         };
         let id = option.id.clone();
-        self.chosen.retain(|(known, _)| known != category);
+        self.chosen.retain(|(known, _)| known != key);
         // 完全放行只对这次连接有效，不在重新连接时自动恢复。
-        if !is_unrestricted(&value) {
-            self.chosen.push((category.into(), value.clone()));
+        if key != "mode" || !is_unrestricted(self.kind, &value) {
+            self.chosen.push((key.into(), value.clone()));
         }
         match &self.agent {
             // 连接时会按选过的设置，先显示新的选择。
@@ -1368,6 +1465,42 @@ impl AgentView {
             Some(agent) => agent.set_option(id, value),
         }
         self.save_options();
+        cx.notify();
+    }
+
+    fn plan_switch(&self) -> Option<PlanSwitch> {
+        let find = |category: &'static str, off: &str| {
+            let option = self.options.iter().find(|o| o.category == category)?;
+            let available = option.choices.iter().any(|choice| choice.value == "plan");
+            available.then(|| PlanSwitch {
+                category,
+                off: off.into(),
+                on: option.current == "plan",
+            })
+        };
+        find(PLAN_SWITCH, "default").or_else(|| find("mode", self.kind.ask_mode()))
+    }
+
+    fn toggle_plan(&mut self, cx: &mut Context<Self>) {
+        if let Some(plan) = self.plan_switch() {
+            let value = if plan.on { plan.off } else { "plan".into() };
+            self.set_option(plan.category, value, cx);
+        }
+    }
+
+    /// 把命令写在输入框最前面，已经写的内容跟在后面。
+    fn insert_command(&mut self, prefix: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| {
+            let written = input.value().to_string();
+            // 正在打的半个命令换成完整的。
+            let rest = if commands::typing(&written) {
+                ""
+            } else {
+                &written
+            };
+            input.set_value(format!("{prefix} {rest}"), window, cx);
+            input.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -1468,34 +1601,33 @@ impl AgentView {
             .choices
             .iter()
             .find(|choice| choice.value == option.current)
-            .map_or_else(|| option.current.clone(), |c| choice_label(&option, c));
+            .map_or_else(
+                || option.current.clone(),
+                |c| choice_label(self.kind, &option, c),
+            );
         let is_mode = category == "mode";
-        let risky = is_mode && is_unrestricted(&option.current);
+        let kind = self.kind;
+        let risky = is_mode && is_unrestricted(kind, &option.current);
         let this = cx.weak_entity();
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
-            option.choices.iter().fold(menu, |menu, choice| {
+            // 计划模式在“+”菜单里开关。
+            let choices = option
+                .choices
+                .iter()
+                .filter(|c| !is_mode || c.value != "plan");
+            let menu = menu.scrollable(true).max_h(px(420.));
+            choices.fold(menu, |menu, choice| {
                 let (this, value) = (this.clone(), choice.value.clone());
-                let label = SharedString::from(choice_label(&option, choice));
+                let label = choice_label(kind, &option, choice);
                 let hint = if is_mode {
-                    mode_hint(&value).to_string()
+                    mode_hint(kind, choice)
                 } else {
                     choice.description.clone()
                 };
-                let item = if hint.is_empty() {
-                    PopupMenuItem::new(label)
-                } else {
-                    PopupMenuItem::element(move |_, cx| {
-                        div().max_w(px(320.)).child(label.clone()).child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(SharedString::from(hint.clone())),
-                        )
-                    })
-                };
+                let item = commands::menu_item(label, hint);
                 menu.item(item.checked(choice.value == option.current).on_click(
                     move |_, window, cx| {
-                        if is_mode && is_unrestricted(&value) {
+                        if is_mode && is_unrestricted(kind, &value) {
                             Self::confirm_unrestricted(&this, value.clone(), window, cx);
                             return;
                         }
@@ -1526,23 +1658,28 @@ impl AgentView {
 
     fn render_composer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut left = Vec::new();
-        left.push(
-            Button::new("attach-agent")
-                .ghost()
-                .small()
-                .icon(IconName::Plus)
-                .tooltip(tr("添加图片或文件", "Add images or files"))
-                .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx)))
-                .into_any_element(),
-        );
-        if !self.started() {
-            let this = cx.weak_entity();
-            let picker = worker_picker(Worker::Agent(self.kind), move |worker, window, cx| {
-                let _ = this.update(cx, |this, cx| this.choose_worker(worker, window, cx));
-            });
-            left.push(picker.into_any_element());
-        }
+        left.push(self.render_add_menu(cx));
+        let this = cx.weak_entity();
+        let picker = worker_picker(Worker::Agent(self.kind), move |worker, window, cx| {
+            let _ = this.update(cx, |this, cx| this.choose_worker(worker, window, cx));
+        });
+        left.push(picker.into_any_element());
         left.extend(self.render_option("mode", cx));
+        // Claude Code 的计划模式已经显示在权限按钮上。
+        if self
+            .plan_switch()
+            .is_some_and(|plan| plan.on && plan.category == PLAN_SWITCH)
+        {
+            left.push(
+                Button::new("plan-on")
+                    .small()
+                    .label(tr("计划模式", "Plan mode"))
+                    .icon(IconName::Close)
+                    .tooltip(tr("关掉计划模式", "Turn plan mode off"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_plan(cx)))
+                    .into_any_element(),
+            );
+        }
         let mut right: Vec<_> = self.render_usage(cx).into_iter().collect();
         right.extend(self.render_option("model", cx));
         right.extend(self.render_option("thought_level", cx));
@@ -1574,7 +1711,188 @@ impl AgentView {
                 view.update(cx, |this, cx| this.attach(sources, cx));
                 true
             });
-        composer(attached, input, left, right, cx)
+        div()
+            .id("agent-composer")
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.warm_up(cx);
+                }
+            }))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(self.render_suggestions(cx))
+            .child(composer(attached, input, left, right, cx))
+    }
+
+    /// “+”菜单。只列出它现在真能用的。
+    fn render_add_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.weak_entity();
+        let plan = self.plan_switch().map(|plan| plan.on);
+        let goal = self.commands.iter().any(|command| command.name == "goal");
+        let (skills, others): (Vec<_>, Vec<_>) = self
+            .commands
+            .iter()
+            .filter(|command| commands::is_listed(command))
+            .cloned()
+            .partition(SlashCommand::is_skill);
+        let extras: Vec<_> = self
+            .options
+            .iter()
+            .filter(|o| !PLACED.contains(&o.category.as_str()) && !o.choices.is_empty())
+            .cloned()
+            .collect();
+        let kind = self.kind;
+        let menu = move |mut menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
+            for (directories, icon, label) in [
+                (
+                    false,
+                    IconName::File,
+                    tr("添加文件或图片", "Add files or images"),
+                ),
+                (true, IconName::Folder, tr("添加文件夹", "Add a folder")),
+            ] {
+                let this = this.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .icon(icon)
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.pick_files(directories, cx));
+                        }),
+                );
+            }
+            if plan.is_some() || goal {
+                menu = menu.separator();
+            }
+            if let Some(on) = plan {
+                let this = this.clone();
+                let item = commands::menu_item(
+                    tr("计划模式", "Plan mode").into(),
+                    tr(
+                        "先写计划，你同意了再动手",
+                        "Write a plan first and wait for your approval",
+                    )
+                    .into(),
+                );
+                menu = menu.item(item.checked(on).on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.toggle_plan(cx));
+                }));
+            }
+            if goal {
+                let this = this.clone();
+                let item = commands::menu_item(
+                    tr("目标", "Goal").into(),
+                    tr(
+                        "定一个目标，它会一直做到完成",
+                        "Set a goal and it keeps working until it is done",
+                    )
+                    .into(),
+                );
+                menu = menu.item(item.on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.insert_command("/goal", window, cx));
+                }));
+            }
+            if !(extras.is_empty() && skills.is_empty() && others.is_empty()) {
+                menu = menu.separator();
+            }
+            for option in &extras {
+                let (this, option) = (this.clone(), option.clone());
+                menu = menu.submenu(extra_label(&option), window, cx, move |menu, _, _| {
+                    option.choices.iter().fold(menu, |menu, choice| {
+                        let (this, id) = (this.clone(), option.id.clone());
+                        let value = choice.value.clone();
+                        let label = choice_label(kind, &option, choice);
+                        let item = commands::menu_item(label, choice.description.clone());
+                        menu.item(item.checked(choice.value == option.current).on_click(
+                            move |_, _, cx| {
+                                let _ = this
+                                    .update(cx, |this, cx| this.set_option(&id, value.clone(), cx));
+                            },
+                        ))
+                    })
+                });
+            }
+            let both = if skills.is_empty() {
+                tr("命令和技能", "Commands and skills")
+            } else {
+                tr("命令", "Commands")
+            };
+            for (label, list) in [(tr("技能", "Skills"), &skills), (both, &others)] {
+                if list.is_empty() {
+                    continue;
+                }
+                let (this, list) = (this.clone(), list.clone());
+                menu = menu.submenu(label, window, cx, move |menu, _, _| {
+                    let menu = menu.scrollable(true).max_h(px(360.));
+                    list.iter().fold(menu, |menu, command| {
+                        let (this, prefix) = (this.clone(), command.prefix());
+                        let item = commands::menu_item(prefix.clone(), commands::describe(command));
+                        menu.item(item.on_click(move |_, window, cx| {
+                            let _ = this
+                                .update(cx, |this, cx| this.insert_command(&prefix, window, cx));
+                        }))
+                    })
+                });
+            }
+            menu
+        };
+        Button::new("attach-agent")
+            .ghost()
+            .small()
+            .icon(IconName::Plus)
+            .tooltip(tr(
+                "添加文件、计划模式、技能和命令",
+                "Files, plan mode, skills and commands",
+            ))
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, menu)
+            .into_any_element()
+    }
+
+    /// 打了“/”或“$”之后，列出对得上的命令和技能。
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let typed = self.input.read(cx).value();
+        if !commands::typing(&typed) {
+            return None;
+        }
+        let found = commands::matching(&self.commands, &typed);
+        if found.is_empty() {
+            return None;
+        }
+        let rows =
+            found.into_iter().enumerate().map(|(index, command)| {
+                let prefix = command.prefix();
+                let name = SharedString::from(prefix.clone());
+                div()
+                    .id(("suggestion", index))
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(cx.theme().accent))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.insert_command(&prefix, window, cx)
+                    }))
+                    .child(div().flex_none().child(name))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(commands::describe(command))),
+                    )
+            });
+        Some(
+            div()
+                .p_1()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().border)
+                .text_sm()
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     /// 对话占了多少，快满时提醒。
@@ -1930,7 +2248,11 @@ impl AgentView {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!("{label}: {}", choice.name))
+                    .child(format!(
+                        "{label}{}{}",
+                        tr("：", ": "),
+                        scope_label(&choice.name)
+                    ))
             });
         let cwd = self.cwd.as_deref().unwrap_or(Path::new(""));
         let detail = match &tool.command {
@@ -2104,7 +2426,7 @@ impl AgentView {
     }
 
     /// 连续的步骤：平时只有一行概括，点开看每一步。
-    fn render_steps(&self, group: Range<usize>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_steps(&mut self, group: Range<usize>, cx: &mut Context<Self>) -> AnyElement {
         let start = group.start;
         let live = self.running && group.end == self.log.entries().len();
         let entries = &self.log.entries()[group.clone()];
@@ -2183,19 +2505,30 @@ impl AgentView {
                 )
             })
             .collect();
-        let rows = group
-            .filter(|_| open)
-            .map(|index| match &self.log.entries()[index] {
-                Entry::Tool(tool) => self.render_tool(index, tool, cx).into_any_element(),
-                Entry::Thought { text } => self.render_thought(index, text, cx),
-                Entry::Plan { steps } => Self::render_plan_steps(steps, cx).into_any_element(),
-                _ => div().into_any_element(),
+        // 只有思考时，点开就直接看全文。
+        let only_thoughts = entries.iter().all(|e| matches!(e, Entry::Thought { .. }));
+        let mut rows = Vec::new();
+        for index in group.filter(|_| open) {
+            rows.extend(match &self.log.entries()[index] {
+                Entry::Tool(tool) => Some(self.render_tool(index, tool, cx).into_any_element()),
+                Entry::Plan { steps } => {
+                    Some(Self::render_plan_steps(steps, cx).into_any_element())
+                }
+                _ => self.render_thought(index, only_thoughts, cx),
             });
-        let rows: Vec<_> = rows.collect();
+        }
         Self::row()
             .children(header)
             .when(!files.is_empty(), |row| {
-                row.child(div().pl_4().flex().flex_wrap().gap_2().children(files))
+                row.child(
+                    div()
+                        .pl_4()
+                        .pt_1()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .children(files),
+                )
             })
             .when(!rows.is_empty(), |row| {
                 row.child(
@@ -2225,28 +2558,41 @@ impl AgentView {
             }))
     }
 
-    fn render_thought(&self, index: usize, text: &str, cx: &mut Context<Self>) -> AnyElement {
-        let expanded = self.expanded.contains(&index);
-        let first = text.trim().lines().next().unwrap_or_default();
-        let shown = if expanded { text.trim() } else { first };
-        div()
-            .id(("thought", index))
-            .px_2()
-            .flex()
-            .gap_2()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
-            .child(Icon::new(IconName::Bot).small())
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .when(!expanded, |this| this.truncate())
-                    .child(SharedString::from(shown.to_string())),
-            )
-            .into_any_element()
+    fn render_thought(
+        &mut self,
+        index: usize,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let Entry::Thought { text } = &self.log.entries()[index] else {
+            return None;
+        };
+        let text = steps::thought(text);
+        let open = open || self.expanded.contains(&index);
+        let content = if open {
+            let state = self.rendered[index]
+                .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&text, cx)));
+            TextView::new(state).selectable(true).into_any_element()
+        } else {
+            let line = text.lines().next().unwrap_or_default().replace("**", "");
+            div().truncate().child(line).into_any_element()
+        };
+        Some(
+            div()
+                .id(("thought", index))
+                .px_2()
+                .flex()
+                .gap_2()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .when(!open, |this| {
+                    this.cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
+                })
+                .child(Icon::new(IconName::Bot).small())
+                .child(div().flex_1().min_w_0().child(content))
+                .into_any_element(),
+        )
     }
 
     fn render_plan_steps(plan: &[PlanStep], cx: &App) -> Div {
@@ -2363,10 +2709,18 @@ impl AgentView {
         let files: Vec<_> = tool
             .changes
             .iter()
+            // 没做完时还没有改动可看。
+            .filter(|_| tool.status == ToolStatus::Completed)
             .enumerate()
             .map(|(file, change)| {
                 let path = relative_path(&change.path, cwd);
-                self.file_link(format!("tool-{index}-file-{file}"), path, cx)
+                let link = self.file_link(format!("tool-{index}-file-{file}"), path, cx);
+                // 只有一个文件时，标题里已经写了名字。
+                if tool.changes.len() == 1 {
+                    link.label(tr("查看改动", "View changes"))
+                } else {
+                    link
+                }
             })
             .collect();
         let title = steps::describe(tool, cwd, !tool.is_finished() && !waiting);
@@ -2479,8 +2833,8 @@ impl AgentView {
             Button::new("review-changes")
                 .small()
                 .label(format!(
-                    "{} {count} {}  +{added} −{removed}",
-                    tr("查看改动：", "Review changes:"),
+                    "{}{count} {}  +{added} −{removed}",
+                    tr("查看改动：", "Review changes: "),
                     tr("个文件", "files")
                 ))
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -3062,6 +3416,69 @@ mod tests {
                 matches!(&view.log.entries()[0], Entry::User { files, .. } if files == &["表.xlsx"])
             );
         });
+    }
+
+    #[gpui_kit::test]
+    fn switches_plan_mode_and_inserts_commands(cx: &mut TestAppContext) {
+        let f = Fixture::new("menu", cx);
+        f.emit(
+            AgentEvent::Ready {
+                id: "remote".into(),
+                options: vec![
+                    option("mode", "read-only", &["read-only", "agent"]),
+                    option("collaboration_mode", "default", &["default", "plan"]),
+                ],
+                context_lost: false,
+            },
+            cx,
+        );
+        f.view.update(cx, |view, cx| view.toggle_plan(cx));
+        assert!(matches!(
+            f.request(cx),
+            AgentRequest::SetOption { id, value } if id == "collaboration_mode-id" && value == "plan"
+        ));
+        cx.update_window(f.window.into(), |_, window, cx| {
+            f.view.update(cx, |view, cx| {
+                view.set_draft("/go".into(), Vec::new(), window, cx);
+                view.insert_command("/goal", window, cx);
+                assert_eq!(view.input.read(cx).value(), "/goal ");
+                view.set_draft("做完它".into(), Vec::new(), window, cx);
+                view.insert_command("/goal", window, cx);
+                assert_eq!(view.input.read(cx).value(), "/goal 做完它");
+            });
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn hands_over_to_another_tool(cx: &mut TestAppContext) {
+        let f = Fixture::new("hand-off", cx);
+        f.emit(ready(), cx);
+        f.submit("写个网页", cx);
+        f.request(cx);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = sent.clone();
+        let _subscription = cx.update(|cx| {
+            cx.subscribe(&f.view, move |_, event, _| {
+                if let AgentEventKind::HandOff { kind, folder, text } = event {
+                    *seen.borrow_mut() = Some((*kind, folder.clone(), text.clone()));
+                }
+            })
+        });
+        cx.update_window(f.window.into(), |_, window, cx| {
+            f.view.update(cx, |view, cx| {
+                // 选了自己不算换。
+                view.choose_worker(Worker::Agent(AgentKind::Claude), window, cx);
+                view.choose_worker(Worker::Agent(AgentKind::Codex), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let (kind, folder, text) = sent.take().unwrap();
+        assert_eq!((kind, folder), (AgentKind::Codex, Some(f.dir.clone())));
+        assert!(text.contains("写个网页"));
+        f.view
+            .read_with(cx, |view, _| assert_eq!(view.kind, AgentKind::Claude));
     }
 
     #[gpui_kit::test]
