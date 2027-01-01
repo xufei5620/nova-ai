@@ -29,6 +29,9 @@ struct Model {
     created: Option<f64>,
     #[serde(default)]
     output_modalities: Option<Vec<String>>,
+    /// 有的聚合服务会说明每个模型支持哪些接口。
+    #[serde(default)]
+    supported_endpoint_types: Option<Vec<String>>,
 }
 
 /// 向接口查询模型，去掉不能聊天的，新的在前。可以在任何线程上等待。
@@ -85,6 +88,13 @@ fn chat_models(mut models: Vec<Model>, official_openai: bool) -> Vec<String> {
         .filter(|model| match &model.output_modalities {
             Some(output) => output.iter().any(|kind| kind == "text"),
             None => true,
+        })
+        .filter(|model| match &model.supported_endpoint_types {
+            Some(kinds) if !kinds.is_empty() => {
+                let has = |name| kinds.iter().any(|kind| kind == name);
+                has("openai") && !has("image-generation")
+            }
+            _ => true,
         })
         .map(|model| model.id)
         .filter(|id| can_chat(id, official_openai))
@@ -161,6 +171,7 @@ mod tests {
             id: id.into(),
             created: Some(created),
             output_modalities: None,
+            supported_endpoint_types: None,
         }
     }
 
@@ -204,6 +215,15 @@ mod tests {
         let mut drawing = model("draws", 1.);
         drawing.output_modalities = Some(vec!["image".into()]);
         assert!(chat_models(vec![drawing], false).is_empty());
+        let with_endpoints = |kinds: &[&str]| {
+            let mut model = model("m", 1.);
+            model.supported_endpoint_types = Some(kinds.iter().map(|k| k.to_string()).collect());
+            chat_models(vec![model], false).len()
+        };
+        assert_eq!(with_endpoints(&["anthropic", "openai"]), 1);
+        assert_eq!(with_endpoints(&[]), 1);
+        assert_eq!(with_endpoints(&["openai-response"]), 0);
+        assert_eq!(with_endpoints(&["image-generation", "openai"]), 0);
     }
 
     #[test]

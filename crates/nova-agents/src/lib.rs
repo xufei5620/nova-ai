@@ -13,7 +13,7 @@ mod transcript;
 
 pub use client::{AgentHandle, AgentRequest, connect};
 pub use demo::connect_demo;
-pub use kind::AgentKind;
+pub use kind::{AgentKind, Gateway};
 pub use patch::{file_patch, preview_change, relative_path};
 pub use protocol::{
     AgentEvent, ChoiceKind, ConfigChoice, ConfigOption, FileChange, LoginMethod, PermissionChoice,

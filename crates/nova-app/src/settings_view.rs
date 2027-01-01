@@ -4,20 +4,22 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, IconName, Selectable as _,
         button::{Button, ButtonVariants as _},
+        checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
         select::{SearchableVec, Select, SelectEvent, SelectState},
     },
     prelude::*,
     *,
 };
+use nova_agents::Gateway;
 use nova_core::tr;
-use nova_providers::{ConfigError, ProviderConfig, list_models};
+use nova_providers::{ConfigError, ProviderConfig, Quota, list_models, remaining_quota};
 use nova_store::{Store, load_api_key, save_api_key};
 
 use crate::{
     hotkey::{HotkeyChoice, Hotkeys},
     language::LanguageChoice,
-    model::{Provider, SharedModels},
+    model::{Provider, SharedModels, service_root},
     theme::ThemeChoice,
 };
 
@@ -25,6 +27,8 @@ const PROVIDER: &str = "provider";
 const THEME: &str = "theme";
 const LANGUAGE: &str = "language";
 const HOTKEY: &str = "hotkey";
+/// 编程不走自有服务时存为 `off`。
+const SERVICE_FOR_AGENTS: &str = "nova.agents";
 /// 只支持一个接口时用的设置名，只读不写。
 const OLD_BASE_URL: &str = "base_url";
 const OLD_MODEL: &str = "model";
@@ -36,6 +40,8 @@ pub enum SettingsEvent {
     LanguageChanged,
     /// 查到了某个提供商可用的模型。
     ModelsListed,
+    /// 编程改用或不再用自有服务。
+    AgentServiceChanged,
 }
 
 /// 表单里的接口和密钥可以使用哪些模型。
@@ -70,6 +76,8 @@ pub struct SettingsView {
     /// 可用模型的下拉框。选中后写入 `model`，保存时只看 `model`。
     model_select: Entity<ModelSelect>,
     listing: Listing,
+    /// 自有服务上，表单里的密钥还剩多少额度。
+    quota: Option<Quota>,
     /// 有列表时也手动填写模型名称。
     manual: bool,
     /// 正在进行的查询，换成新的会取消旧的。
@@ -125,6 +133,7 @@ impl SettingsView {
                 SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
             }),
             listing: Listing::Idle,
+            quota: None,
             manual: false,
             lookup: None,
             theme: ThemeChoice::default(),
@@ -189,7 +198,10 @@ impl SettingsView {
 
     fn form_url(&self, cx: &App) -> String {
         let url = self.base_url.read(cx).value();
-        url.trim().trim_end_matches('/').to_string()
+        match self.provider {
+            Provider::Nova => service_root(&url).to_string(),
+            _ => url.trim().trim_end_matches('/').to_string(),
+        }
     }
 
     /// 用表单里的接口和密钥查询可用的模型。没有新填密钥时用已存的。
@@ -216,9 +228,11 @@ impl SettingsView {
             };
             let _ = this.update(cx, |this, cx| {
                 this.listing = Listing::Loading;
+                this.quota = None;
                 cx.notify();
             });
-            let result = list_models(provider.protocol(), &url, &key).await;
+            let result = list_models(provider.protocol(), &provider.api_url(&url), &key).await;
+            let listed = result.is_ok();
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(models) => {
@@ -231,6 +245,13 @@ impl SettingsView {
                 }
                 cx.notify();
             });
+            if listed && provider == Provider::Nova {
+                let quota = remaining_quota(&url, &key).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.quota = quota;
+                    cx.notify();
+                });
+            }
         }));
     }
 
@@ -288,9 +309,15 @@ impl SettingsView {
                     read(&store, &format!("{}.url", provider.key())).await,
                     read(&store, &format!("{}.model", provider.key())).await,
                 ) {
+                    let url = match provider.has_fixed_url() {
+                        true => provider.default_url().into(),
+                        false => url,
+                    };
                     saved.insert(provider, Saved { url, model });
                 }
             }
+            let service_for_agents =
+                read(&store, SERVICE_FOR_AGENTS).await.as_deref() != Some("off");
             let mut active = read(&store, PROVIDER)
                 .await
                 .and_then(|key| Provider::from_key(&key));
@@ -322,13 +349,21 @@ impl SettingsView {
                 {
                     let mut models = this.models.borrow_mut();
                     models.active = active;
+                    models.service_for_agents = service_for_agents;
                     for (provider, key) in keys {
                         let Saved { url, model } = &saved[&provider];
                         match key {
                             Ok(Some(key)) => {
-                                if let Ok(config) =
-                                    ProviderConfig::new(provider.protocol(), url, model, &key)
-                                {
+                                if let Ok(config) = ProviderConfig::new(
+                                    provider.protocol(),
+                                    &provider.api_url(url),
+                                    model,
+                                    &key,
+                                ) {
+                                    if provider == Provider::Nova {
+                                        let url = url.clone();
+                                        models.service = Some(Gateway { url, key });
+                                    }
                                     models.ready.insert(provider, config);
                                 }
                             }
@@ -356,7 +391,8 @@ impl SettingsView {
                 let key_url = url.clone();
                 let key = cx.background_spawn(async move { load_api_key(&key_url).ok().flatten() });
                 let Some(key) = key.await else { return };
-                let Ok(models) = list_models(provider.protocol(), &url, &key).await else {
+                let api_url = provider.api_url(&url);
+                let Ok(models) = list_models(provider.protocol(), &api_url, &key).await else {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
@@ -387,11 +423,13 @@ impl SettingsView {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
         self.manual = false;
+        self.quota = None;
         self.lookup = None;
         let known = self.models.borrow().available.get(&provider).cloned();
         match known {
-            Some(models) => self.show_models(models, window, cx),
-            None => {
+            // 自有服务每次都重新查询，额度才是新的。
+            Some(models) if provider != Provider::Nova => self.show_models(models, window, cx),
+            _ => {
                 self.listing = Listing::Idle;
                 self.look_up(Duration::ZERO, window, cx);
             }
@@ -424,6 +462,14 @@ impl SettingsView {
         self.error = None;
         self.apply_language(window, cx);
         drop(self.store.set_setting(LANGUAGE, language.key().into()));
+    }
+
+    fn set_service_for_agents(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.models.borrow_mut().service_for_agents = on;
+        let value = if on { "on" } else { "off" };
+        drop(self.store.set_setting(SERVICE_FOR_AGENTS, value.into()));
+        cx.emit(SettingsEvent::AgentServiceChanged);
+        cx.notify();
     }
 
     fn set_hotkey(&mut self, hotkey: HotkeyChoice, cx: &mut Context<Self>) {
@@ -476,22 +522,33 @@ impl SettingsView {
                         Some(typed.clone())
                     };
                     let key = key.ok_or_else(|| ConfigError::EmptyKey.to_string())?;
-                    let config =
-                        ProviderConfig::new(provider.protocol(), &key_url, &key_model, &key)
-                            .map_err(|e| e.to_string())?;
+                    let config = ProviderConfig::new(
+                        provider.protocol(),
+                        &provider.api_url(&key_url),
+                        &key_model,
+                        &key,
+                    )
+                    .map_err(|e| e.to_string())?;
                     if !typed.is_empty() {
                         save_api_key(&key_url, &typed).map_err(|e| {
                             format!("{}: {e}", tr("密钥没有存上", "The key was not saved"))
                         })?;
                     }
-                    Ok::<_, String>(config)
+                    Ok::<_, String>((config, key))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.saving = false;
                 match result {
-                    Ok(config) => {
-                        this.models.borrow_mut().ready.insert(provider, config);
+                    Ok((config, key)) => {
+                        {
+                            let mut models = this.models.borrow_mut();
+                            models.ready.insert(provider, config);
+                            if provider == Provider::Nova {
+                                let url = url.clone();
+                                models.service = Some(Gateway { url, key });
+                            }
+                        }
                         for (name, value) in [("url", &url), ("model", &model)] {
                             let key = format!("{}.{name}", provider.key());
                             drop(this.store.set_setting(&key, value.clone()));
@@ -520,6 +577,50 @@ impl SettingsView {
 }
 
 impl SettingsView {
+    /// 自有服务特有的内容：剩余额度，以及编程是否也用它。
+    fn service_fields(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let quota = self.quota.as_ref().map(|quota| match quota {
+            Quota::Unlimited => tr(
+                "这个密钥不限额度，以账户余额为准。",
+                "This key has no limit of its own; your account balance applies.",
+            )
+            .to_string(),
+            Quota::Left { amount, unit } => {
+                let amount = if unit.is_empty() {
+                    format!("{amount:.0} tokens")
+                } else {
+                    format!("{unit}{amount:.2}")
+                };
+                format!("{}: {amount}", tr("剩余额度", "Remaining credit"))
+            }
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(quota)
+            .child(
+                Checkbox::new("service-for-agents")
+                    .label(tr(
+                        "Claude Code 和 Codex 也用这个密钥",
+                        "Use this key for Claude Code and Codex too",
+                    ))
+                    .checked(self.models.borrow().service_for_agents)
+                    .on_click(cx.listener(|this, on: &bool, _, cx| {
+                        this.set_service_for_agents(*on, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(tr(
+                        "开启后不用另外登录 Claude 或 ChatGPT 账号，也不会改动它们原有的设置。",
+                        "When on, you do not need to sign in to Claude or ChatGPT, and their own settings stay as they are.",
+                    )),
+            )
+    }
+
     fn model_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let label = tr("模型", "Model");
         let model = self.model.read(cx).value();
@@ -666,10 +767,13 @@ impl Render for SettingsView {
                         }))
                 })),
             )
-            .child(field(
-                tr("接口地址", "API address"),
-                Input::new(&self.base_url),
-            ))
+            .children((!self.provider.has_fixed_url()).then(|| {
+                let label = match self.provider {
+                    Provider::Nova => tr("服务地址", "Service address"),
+                    _ => tr("接口地址", "API address"),
+                };
+                field(label, Input::new(&self.base_url))
+            }))
             .child(field(tr("API 密钥", "API key"), Input::new(&self.api_key)))
             .child(
                 div()
@@ -688,6 +792,7 @@ impl Render for SettingsView {
                     }),
             )
             .child(self.model_field(cx))
+            .children((self.provider == Provider::Nova).then(|| self.service_fields(cx)))
             .children(
                 self.error
                     .clone()

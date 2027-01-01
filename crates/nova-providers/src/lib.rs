@@ -4,7 +4,9 @@ mod anthropic;
 mod http;
 mod models;
 mod openai;
+mod quota;
 mod sse;
 
 pub use http::{ConfigError, HttpBackend, Protocol, ProviderConfig};
 pub use models::list_models;
+pub use quota::{Quota, remaining_quota};

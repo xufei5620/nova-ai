@@ -25,12 +25,15 @@ use gpui_kit::{
     *,
 };
 use nova_agents::{
-    AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, ConfigOption, Entry, LoginMethod,
-    PermissionRequest, PlanStepStatus, Setup, Snapshot, SnapshotError, ToolCall, ToolKind,
-    ToolStatus, Transcript, TurnEnd, file_patch, open_login, preview_change, relative_path,
+    AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, ConfigOption, Entry, Gateway,
+    LoginMethod, PermissionRequest, PlanStepStatus, Setup, Snapshot, SnapshotError, ToolCall,
+    ToolKind, ToolStatus, Transcript, TurnEnd, file_patch, open_login, preview_change,
+    relative_path,
 };
 use nova_core::tr;
 use nova_store::{AgentRecord, SessionSummary, Store};
+
+use crate::model::SharedModels;
 
 use super::{
     AgentHost,
@@ -94,6 +97,9 @@ pub struct AgentView {
     id: String,
     store: Store,
     host: Arc<dyn AgentHost>,
+    models: SharedModels,
+    /// 当前连接用的服务。设置改了以后要重新连接。
+    gateway: Option<Gateway>,
     kind: AgentKind,
     cwd: Option<PathBuf>,
     recent: Vec<PathBuf>,
@@ -128,11 +134,17 @@ pub struct AgentView {
     _subscriptions: [Subscription; 2],
 }
 
+/// 每个任务视图共用的服务。
+pub struct Services {
+    pub host: Arc<dyn AgentHost>,
+    pub models: SharedModels,
+    pub store: Store,
+}
+
 impl AgentView {
     pub fn new(
         id: String,
-        host: Arc<dyn AgentHost>,
-        store: Store,
+        services: Services,
         recent: Vec<PathBuf>,
         restored: Option<Restored>,
         window: &mut Window,
@@ -175,10 +187,17 @@ impl AgentView {
             ),
         };
         let count = entries.len();
+        let Services {
+            host,
+            models,
+            store,
+        } = services;
         let mut this = Self {
             id,
             store,
             host,
+            models,
+            gateway: None,
             kind,
             cwd,
             recent,
@@ -397,11 +416,38 @@ impl AgentView {
         if self.agent.is_some() {
             return;
         }
-        let (agent, events) = self
-            .host
-            .connect(self.kind, command, cwd, self.remote.clone());
+        self.gateway = self.models.borrow().agent_gateway();
+        let (agent, events) = self.host.connect(
+            self.kind,
+            command,
+            cwd,
+            self.remote.clone(),
+            self.gateway.clone(),
+        );
         self.agent = Some(agent);
         self.events = Some(self.listen(events, cx));
+    }
+
+    /// 设置里的服务或密钥变了：空闲的会话马上换过去，正在执行的等下一条消息再换。
+    pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        if let SetupState::Failed(_) = self.setup {
+            return self.check(true, cx);
+        }
+        let connected = self.agent.is_some();
+        self.drop_stale_connection();
+        if connected {
+            self.connect(cx);
+        }
+        cx.notify();
+    }
+
+    fn drop_stale_connection(&mut self) {
+        if self.agent.is_some() && self.gateway != self.models.borrow().agent_gateway() {
+            self.disconnect();
+        }
     }
 
     fn listen(
@@ -465,6 +511,7 @@ impl AgentView {
         self.prompted = false;
         self.idle = None;
         self.last_prompt = Some(text.clone());
+        self.drop_stale_connection();
         self.connect(cx);
         // 智能体动手之前先记下文件夹的内容，审阅时才有对比的起点。
         let snapshot = self
@@ -575,6 +622,11 @@ impl AgentView {
             AgentEvent::Closed(reason) => {
                 self.disconnect();
                 cx.emit(AgentEventKind::Approval);
+                // 还没开始对话时显示在准备区，仍然可以换智能体或重试。
+                if !self.started() {
+                    self.setup = SetupState::Failed(reason);
+                    return;
+                }
                 self.notice(reason, true, cx);
                 if self.running {
                     self.finish_turn(TurnEnd::Failed, cx);
@@ -1618,18 +1670,20 @@ mod tests {
     };
     use nova_agents::{
         AgentCommand, AgentEvent, AgentHandle, AgentKind, AgentRequest, ChoiceKind, Entry,
-        FileChange, LoginMethod, PermissionChoice, PermissionRequest, Setup, ToolKind, ToolStatus,
-        ToolUpdate, TurnEnd,
+        FileChange, Gateway, LoginMethod, PermissionChoice, PermissionRequest, Setup, ToolKind,
+        ToolStatus, ToolUpdate, TurnEnd,
     };
     use nova_store::Store;
     use tokio::sync::mpsc;
 
-    use super::{AgentHost, AgentView, FRAME};
+    use super::{AgentHost, AgentView, FRAME, Services};
+    use crate::model::SharedModels;
 
     type Connection = (
         mpsc::UnboundedReceiver<AgentRequest>,
         UnboundedSender<AgentEvent>,
         Option<String>,
+        Option<Gateway>,
     );
 
     /// 由测试扮演智能体。
@@ -1657,13 +1711,14 @@ mod tests {
             _: AgentCommand,
             _: PathBuf,
             resume: Option<String>,
+            gateway: Option<Gateway>,
         ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
             let (handle, inbox) = AgentHandle::channel();
             let (events, stream) = unbounded();
             self.connections
                 .lock()
                 .unwrap()
-                .push((inbox, events, resume));
+                .push((inbox, events, resume, gateway));
             (handle, stream)
         }
 
@@ -1674,6 +1729,7 @@ mod tests {
 
     struct Fixture {
         host: Arc<FakeHost>,
+        models: SharedModels,
         view: Entity<AgentView>,
         window: WindowHandle<Root>,
         dir: PathBuf,
@@ -1693,17 +1749,31 @@ mod tests {
                 connections: Mutex::default(),
             });
             let mut view = None;
+            let models = SharedModels::default();
             let (agent_host, recent) = (host.clone(), vec![dir.clone()]);
+            let agent_models = models.clone();
             let window = cx.add_window(|window, cx| {
                 let agent = cx.new(|cx| {
                     let store = Store::in_memory().unwrap();
-                    AgentView::new("a".into(), agent_host, store, recent, None, window, cx)
+                    AgentView::new(
+                        "a".into(),
+                        Services {
+                            host: agent_host,
+                            models: agent_models,
+                            store,
+                        },
+                        recent,
+                        None,
+                        window,
+                        cx,
+                    )
                 });
                 view = Some(agent.clone());
                 Root::new(agent, window, cx)
             });
             let fixture = Self {
                 host,
+                models,
                 view: view.unwrap(),
                 window,
                 dir,
@@ -1900,5 +1970,37 @@ mod tests {
         f.request(cx);
         let resumed = f.host.connections.lock().unwrap().last().unwrap().2.clone();
         assert_eq!(resumed.as_deref(), Some("remote"));
+    }
+
+    /// 填好服务密钥后，空闲的会话改用它重新连接；开工前连不上时可以改设置再试。
+    #[gpui_kit::test]
+    fn switches_to_the_service_key(cx: &mut TestAppContext) {
+        let f = Fixture::new("service", cx);
+        let gateway = |f: &Fixture| f.host.connections.lock().unwrap().last().unwrap().3.clone();
+        assert_eq!(gateway(&f), None);
+
+        let service = Gateway {
+            url: "https://service.invalid".into(),
+            key: "test-key".into(),
+        };
+        f.models.borrow_mut().service = Some(service.clone());
+        f.view.update(cx, |view, cx| view.settings_changed(cx));
+        assert_eq!(gateway(&f), Some(service));
+        f.view.update(cx, |view, cx| view.settings_changed(cx));
+        assert_eq!(
+            f.host.connections.lock().unwrap().len(),
+            2,
+            "没有变化就不重连"
+        );
+
+        f.emit(AgentEvent::Closed("没有能用的模型".into()), cx);
+        f.view.read_with(cx, |view, _| {
+            assert!(!view.started(), "还能换智能体");
+            assert!(!view.can_submit());
+        });
+        f.models.borrow_mut().service_for_agents = false;
+        f.view.update(cx, |view, cx| view.settings_changed(cx));
+        f.wait(cx, |f, _| f.host.connections.lock().unwrap().len() == 3);
+        assert_eq!(gateway(&f), None);
     }
 }

@@ -409,7 +409,22 @@ pub mod tests {
         (url, rx)
     }
 
-    fn serve(
+    /// 依次用给定的内容应答每个请求，返回根地址和收到的请求。
+    pub fn serve(bodies: Vec<&'static str>) -> (String, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            for body in bodies {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = tx.send(read_request(&mut stream));
+                write!(stream, "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}").unwrap();
+            }
+        });
+        (root, rx)
+    }
+
+    fn serve_chat(
         protocol: Protocol,
         status: &str,
         body: &str,
@@ -427,7 +442,7 @@ pub mod tests {
 
     #[test]
     fn streams_reasoning_and_text() {
-        let (config, requests) = serve(
+        let (config, requests) = serve_chat(
             Protocol::OpenAi,
             "200 OK",
             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\",\"content\":null},\"finish_reason\":null}]}\n\n\
@@ -465,7 +480,7 @@ pub mod tests {
 
     #[test]
     fn streams_from_anthropic() {
-        let (config, requests) = serve(
+        let (config, requests) = serve_chat(
             Protocol::Anthropic,
             "200 OK",
             "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{}}\n\n\
@@ -491,7 +506,7 @@ pub mod tests {
 
     #[test]
     fn truncated_stream_is_a_failure() {
-        let (config, _rx) = serve(
+        let (config, _rx) = serve_chat(
             Protocol::OpenAi,
             "200 OK",
             "data: {\"choices\":[{\"delta\":{\"content\":\"半\"}}]}\n\n",
@@ -503,7 +518,7 @@ pub mod tests {
 
     #[test]
     fn explains_http_errors() {
-        let (config, _rx) = serve(
+        let (config, _rx) = serve_chat(
             Protocol::OpenAi,
             "401 Unauthorized",
             "{\"error\":{\"message\":\"bad sk-123\"}}",
@@ -512,7 +527,7 @@ pub mod tests {
             collect(config, &[Message::user("一")]),
             [SessionEvent::Failed("API 密钥无效".into())]
         );
-        let (config, _rx) = serve(
+        let (config, _rx) = serve_chat(
             Protocol::OpenAi,
             "400 Bad Request",
             "{\"error\":{\"message\":\"no model\"}}",

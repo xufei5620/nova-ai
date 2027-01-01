@@ -5,7 +5,7 @@ use std::{
 
 use futures_channel::mpsc::UnboundedReceiver;
 use nova_agents::{
-    AgentCommand, AgentEvent, AgentHandle, AgentKind, Setup, Snapshot, check, connect,
+    AgentCommand, AgentEvent, AgentHandle, AgentKind, Gateway, Setup, Snapshot, check, connect,
     connect_demo, install,
 };
 
@@ -21,6 +21,7 @@ pub trait AgentHost: Send + Sync + 'static {
         command: AgentCommand,
         cwd: PathBuf,
         resume: Option<String>,
+        gateway: Option<Gateway>,
     ) -> (AgentHandle, UnboundedReceiver<AgentEvent>);
     /// 存放各会话改动记录的文件夹。
     fn snapshots(&self) -> &Path;
@@ -60,8 +61,9 @@ impl AgentHost for LocalHost {
         command: AgentCommand,
         cwd: PathBuf,
         resume: Option<String>,
+        gateway: Option<Gateway>,
     ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
-        connect(kind, command, cwd, resume)
+        connect(kind, command, cwd, resume, gateway)
     }
 
     fn snapshots(&self) -> &Path {
@@ -101,6 +103,7 @@ impl AgentHost for DemoHost {
         _: AgentCommand,
         cwd: PathBuf,
         _: Option<String>,
+        _: Option<Gateway>,
     ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
         connect_demo(cwd)
     }

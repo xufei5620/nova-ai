@@ -16,10 +16,10 @@ use tokio::{
 };
 
 use crate::{
-    AgentCommand, AgentEvent, AgentKind, TurnEnd, process,
+    AgentCommand, AgentEvent, AgentKind, Gateway, TurnEnd, process,
     protocol::{
-        AUTH_REQUIRED, config_options, initialize_params, login_methods, permission_request,
-        session_update,
+        AUTH_REQUIRED, NO_MODEL, config_options, initialize_params, login_methods,
+        permission_request, session_update,
     },
 };
 
@@ -88,16 +88,21 @@ impl AgentHandle {
 }
 
 /// 启动适配器并打开会话。`resume` 是上次 [`AgentEvent::Ready`] 给出的编号。
+/// 有 `gateway` 时模型请求都发给它，否则用智能体自己登录的账号。
 pub fn connect(
     kind: AgentKind,
-    command: AgentCommand,
+    mut command: AgentCommand,
     cwd: PathBuf,
     resume: Option<String>,
+    gateway: Option<Gateway>,
 ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
     let (handle, inbox) = AgentHandle::channel();
     let (events, stream) = unbounded();
+    if gateway.is_some() {
+        command.env.extend(kind.gateway_env());
+    }
     process::runtime().spawn(async move {
-        let reason = match run(kind, &command, &cwd, resume, inbox, &events).await {
+        let reason = match run(kind, &command, &cwd, resume, gateway, inbox, &events).await {
             Ok(()) => return,
             Err(reason) => reason,
         };
@@ -109,6 +114,7 @@ pub fn connect(
 /// 已发出、等待回复的请求。
 enum Pending {
     Initialize,
+    Gateway,
     NewSession { context_lost: bool },
     Resume,
     AskMode { context_lost: bool },
@@ -121,6 +127,7 @@ struct Client<'a> {
     kind: AgentKind,
     cwd: &'a Path,
     resume: Option<String>,
+    gateway: Option<Gateway>,
     events: &'a UnboundedSender<AgentEvent>,
     /// 写给适配器的消息，由主循环逐条发出。
     outbox: VecDeque<Value>,
@@ -140,6 +147,7 @@ async fn run(
     command: &AgentCommand,
     cwd: &Path,
     resume: Option<String>,
+    gateway: Option<Gateway>,
     mut inbox: mpsc::UnboundedReceiver<AgentRequest>,
     events: &UnboundedSender<AgentEvent>,
 ) -> Result<(), String> {
@@ -154,6 +162,7 @@ async fn run(
         kind,
         cwd,
         resume,
+        gateway,
         events,
         outbox: VecDeque::new(),
         pending: HashMap::new(),
@@ -241,6 +250,13 @@ fn describe_exit(error: &str, stderr: &Mutex<VecDeque<String>>) -> String {
     )
     .trim_end()
     .to_string()
+}
+
+fn key_rejected() -> &'static str {
+    tr(
+        "设置里的密钥无效或已失效",
+        "The key from Settings is not valid or has expired",
+    )
 }
 
 fn error_text(error: &Value) -> String {
@@ -335,6 +351,21 @@ impl Client<'_> {
         }
     }
 
+    fn open_session(&mut self) {
+        let capabilities = &self.initialized["agentCapabilities"]["sessionCapabilities"];
+        let can_resume = !capabilities["resume"].is_null();
+        match &self.resume {
+            Some(id) if can_resume => {
+                let params = json!({"sessionId": id, "cwd": self.cwd, "mcpServers": []});
+                self.request("session/resume", params, Pending::Resume);
+            }
+            resume => {
+                let context_lost = resume.is_some();
+                self.new_session(context_lost);
+            }
+        }
+    }
+
     fn new_session(&mut self, context_lost: bool) {
         let params = json!({"cwd": self.cwd, "mcpServers": []});
         self.request("session/new", params, Pending::NewSession { context_lost });
@@ -392,20 +423,44 @@ impl Client<'_> {
         match (pending, error) {
             (Pending::Initialize, None) => {
                 self.initialized = result;
-                let capabilities = &self.initialized["agentCapabilities"]["sessionCapabilities"];
-                let can_resume = !capabilities["resume"].is_null();
-                match &self.resume {
-                    Some(id) if can_resume => {
-                        let params = json!({"sessionId": id, "cwd": self.cwd, "mcpServers": []});
-                        self.request("session/resume", params, Pending::Resume);
+                match &self.gateway {
+                    // 不支持时不能照常继续，否则会悄悄用掉用户自己的账号。
+                    Some(_) if self.initialized["agentCapabilities"]["providers"].is_null() => {
+                        return Err(tr(
+                            "这个版本的连接组件不能使用设置里的密钥",
+                            "This connector version cannot use the key from Settings",
+                        )
+                        .into());
                     }
-                    resume => {
-                        let context_lost = resume.is_some();
-                        self.new_session(context_lost);
+                    Some(gateway) => {
+                        let params = self.kind.gateway_params(gateway);
+                        self.request("providers/set", params, Pending::Gateway);
                     }
+                    None => self.open_session(),
                 }
             }
-            (Pending::NewSession { .. } | Pending::Resume | Pending::Prompt, Some(_)) if auth => {
+            (Pending::Gateway, None) => self.open_session(),
+            (Pending::NewSession { .. } | Pending::Resume, Some(_))
+                if auth && self.gateway.is_some() =>
+            {
+                return Err(key_rejected().into());
+            }
+            (Pending::NewSession { .. } | Pending::Resume, Some(error))
+                if error["code"] == NO_MODEL =>
+            {
+                return Err(format!(
+                    "{} {} {}",
+                    tr(
+                        "设置里的密钥没有",
+                        "The key from Settings has no model that"
+                    ),
+                    self.kind.label(),
+                    tr("能用的模型", "can use")
+                ));
+            }
+            (Pending::NewSession { .. } | Pending::Resume | Pending::Prompt, Some(_))
+                if auth && self.gateway.is_none() =>
+            {
                 self.prompting = false;
                 self.ready = false;
                 self.queued.clear();
@@ -446,7 +501,12 @@ impl Client<'_> {
                 self.permissions.clear();
                 let end = match &error {
                     Some(error) => {
-                        self.emit(AgentEvent::Error(error_text(error)));
+                        let text = if auth {
+                            key_rejected().into()
+                        } else {
+                            error_text(error)
+                        };
+                        self.emit(AgentEvent::Error(text));
                         TurnEnd::Failed
                     }
                     None => TurnEnd::parse(&result),
@@ -461,7 +521,7 @@ impl Client<'_> {
             (Pending::SetOption | Pending::Login, Some(error)) => {
                 self.emit(AgentEvent::Error(error_text(&error)));
             }
-            (Pending::Initialize | Pending::NewSession { .. }, Some(error)) => {
+            (Pending::Initialize | Pending::Gateway | Pending::NewSession { .. }, Some(error)) => {
                 return Err(error_text(&error));
             }
         }

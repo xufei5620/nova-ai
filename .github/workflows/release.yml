@@ -32,7 +32,11 @@ jobs:
           }
           "VERSION=$version" >> $env:GITHUB_ENV
       - run: cargo test --workspace --locked
+      # 自有服务的地址和名称在仓库的 Actions 变量里设置，没设置时由用户自己填写。
       - run: cargo build --release --locked -p nova-app
+        env:
+          NOVA_SERVICE_URL: ${{ vars.NOVA_SERVICE_URL }}
+          NOVA_SERVICE_NAME: ${{ vars.NOVA_SERVICE_NAME }}
       - run: dotnet tool install -g vpk --version 1.2.161
       # 正式版也发到测试版通道，否则用测试版的人收不到它。
       - name: Pack

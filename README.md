@@ -4,7 +4,8 @@
 
 ## 功能
 
-- 连接 DeepSeek、OpenAI、Anthropic 和其他 OpenAI 兼容接口，随时切换。
+- 用一个 Nova 密钥聊天和编程，不用另外登录 Claude 或 ChatGPT 账号。
+- 也可以连接 DeepSeek、OpenAI、Anthropic 和其他 OpenAI 兼容接口，随时切换。
 - 填好密钥后自动列出它可以使用的聊天模型，查不到时可以手动填写。
 - 流式回复、停止、重新生成、编辑后重发，可以展开思考过程。
 - 添加图片和文本文件：点“+”选择、拖进窗口，或直接粘贴截图。
@@ -24,12 +25,24 @@ cargo run --release -p nova-app
 
 首次启动会打开设置页，填写 API 密钥后即可使用。设置环境变量 `NOVA_DEMO=1` 可以改用本地演示模型和演示智能体，不联网。
 
+### 自有服务
+
+设置里的“Nova”指一个自有的模型服务，它要在同一个地址下提供 `/v1/models`、`/v1/chat/completions`、`/v1/messages`（Claude Code 用）和 `/v1/responses`（Codex 用）。地址和显示名称在编译时用环境变量填入，代码里不写：
+
+```powershell
+$env:NOVA_SERVICE_URL = "https://example.com"
+$env:NOVA_SERVICE_NAME = "Nova"
+cargo build --release -p nova-app
+```
+
+没填地址时，用户在设置里自己填写。GitHub Actions 读取仓库里同名的变量（Settings → Secrets and variables → Actions → Variables）。
+
 ### 智能体
 
 点“新智能体任务”，选 Claude Code 或 Codex，再选工作文件夹。
 
 - 需要 [Node.js](https://nodejs.org/) 22 或更新的版本。第一次使用时，应用会征得同意后从 npm 下载官方的 [ACP](https://agentclientprotocol.com/) 适配器。
-- 电脑上已有够新的 Claude Code 或 Codex 命令行程序时直接使用，否则一起下载。使用你自己的账号登录，应用不经手登录信息。
+- 电脑上已有够新的 Claude Code 或 Codex 命令行程序时直接使用，否则一起下载。设置里填了 Nova 密钥时默认用它，密钥只交给当次启动的适配器，不写进 Claude Code 或 Codex 的配置文件；没填或关掉后，用你自己的账号登录，应用不经手登录信息。
 - 审阅和撤销改动需要 [Git](https://git-scm.com/)。文件夹本身不必是 Git 仓库，已有的仓库也不会被改动。
 - 智能体以你的身份运行，应用不提供额外的隔离。请只选信任的文件夹，放宽权限前想清楚。
 

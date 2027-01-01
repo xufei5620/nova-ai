@@ -16,7 +16,7 @@ use nova_core::{Backend, Message, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
 
 use crate::{
-    agent::{AgentEventKind, AgentHost, AgentView, Restored, brand_icon},
+    agent::{AgentEventKind, AgentHost, AgentView, Restored, Services, brand_icon},
     chat_view::{ChatEvent, ChatView},
     model::SharedModels,
     settings_view::{SettingsEvent, SettingsView},
@@ -63,7 +63,8 @@ impl Workspace {
             match event {
                 SettingsEvent::LanguageChanged => return this.language_changed(window, cx),
                 SettingsEvent::ModelsListed => return cx.notify(),
-                SettingsEvent::Loaded(_) | SettingsEvent::Saved => {}
+                SettingsEvent::AgentServiceChanged => return this.refresh_agents(cx),
+                SettingsEvent::Loaded(_) | SettingsEvent::Saved => this.refresh_agents(cx),
             }
             // 智能体任务不需要 API 密钥，已经打开时不跳到设置页。
             this.show_settings = matches!(event, SettingsEvent::Loaded(false))
@@ -178,6 +179,12 @@ impl Workspace {
     fn restart(minimized: bool, cx: &mut App) {
         if let Some(updates) = update::get(cx) {
             updates.update(cx, |updates, cx| updates.restart(minimized, cx));
+        }
+    }
+
+    fn refresh_agents(&self, cx: &mut Context<Self>) {
+        for agent in self.agents.values() {
+            agent.update(cx, |agent, cx| agent.settings_changed(cx));
         }
     }
 
@@ -482,9 +489,12 @@ impl Workspace {
                 recent.push(path);
             }
         }
-        let (host, store) = (self.agent_host.clone(), self.store.clone());
-        let agent =
-            cx.new(|cx| AgentView::new(id.clone(), host, store, recent, restored, window, cx));
+        let services = Services {
+            host: self.agent_host.clone(),
+            models: self.models.clone(),
+            store: self.store.clone(),
+        };
+        let agent = cx.new(|cx| AgentView::new(id.clone(), services, recent, restored, window, cx));
         let key = id.clone();
         cx.subscribe(&agent, move |this, _, event, cx| {
             this.on_agent_event(&key, event, cx)

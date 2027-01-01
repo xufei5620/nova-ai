@@ -26,7 +26,11 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # 自有服务的地址和名称在仓库的 Actions 变量里设置，没设置时由用户自己填写。
       - run: cargo build --release --locked -p nova-app
+        env:
+          NOVA_SERVICE_URL: ${{ vars.NOVA_SERVICE_URL }}
+          NOVA_SERVICE_NAME: ${{ vars.NOVA_SERVICE_NAME }}
       - uses: actions/upload-artifact@v4
         with:
           name: nova-ai-windows-x64

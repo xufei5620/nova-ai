@@ -7,4 +7,4 @@ mod view;
 
 pub use host::{AgentHost, DemoHost, LocalHost};
 pub use labels::brand_icon;
-pub use view::{AgentEventKind, AgentView, Restored};
+pub use view::{AgentEventKind, AgentView, Restored, Services};
