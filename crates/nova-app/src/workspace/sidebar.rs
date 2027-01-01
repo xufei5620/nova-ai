@@ -86,19 +86,27 @@ pub(super) fn now() -> i64 {
 
 /// 多久以前，写得尽量短。
 fn ago(seconds: i64) -> String {
+    let (count, (zh, en)) = elapsed(seconds);
+    match count {
+        0 => tr(zh, en).into(),
+        _ => format!("{count}{}", tr(zh, en)),
+    }
+}
+
+/// 数量和中英文单位。不到一分钟时数量是 0。
+fn elapsed(seconds: i64) -> (i64, (&'static str, &'static str)) {
     const MINUTE: i64 = 60;
     const HOUR: i64 = 60 * MINUTE;
     const DAY: i64 = 24 * HOUR;
-    let (count, unit) = match seconds {
-        ..MINUTE => return tr("刚刚", "now").into(),
-        MINUTE..HOUR => (seconds / MINUTE, tr(" 分钟", "m")),
-        HOUR..DAY => (seconds / HOUR, tr(" 小时", "h")),
-        _ if seconds < 7 * DAY => (seconds / DAY, tr(" 天", "d")),
-        _ if seconds < 30 * DAY => (seconds / (7 * DAY), tr(" 周", "w")),
-        _ if seconds < 365 * DAY => (seconds / (30 * DAY), tr(" 个月", "mo")),
-        _ => (seconds / (365 * DAY), tr(" 年", "y")),
-    };
-    format!("{count}{unit}")
+    match seconds {
+        ..MINUTE => (0, ("刚刚", "now")),
+        MINUTE..HOUR => (seconds / MINUTE, (" 分钟", "m")),
+        HOUR..DAY => (seconds / HOUR, (" 小时", "h")),
+        _ if seconds < 7 * DAY => (seconds / DAY, (" 天", "d")),
+        _ if seconds < 30 * DAY => (seconds / (7 * DAY), (" 周", "w")),
+        _ if seconds < 365 * DAY => (seconds / (30 * DAY), (" 个月", "mo")),
+        _ => (seconds / (365 * DAY), (" 年", "y")),
+    }
 }
 
 /// 一组会话，按最近使用排列。
@@ -1144,22 +1152,24 @@ fn flip(keys: &mut Vec<String>, key: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::ago;
+    use super::elapsed;
 
+    // 界面语言是全局的，别的测试会改它，所以这里不经过翻译。
     #[test]
     fn shortens_times() {
         let hour = 60 * 60;
-        for (seconds, text) in [
-            (-5, "刚刚"),
-            (59, "刚刚"),
-            (60, "1 分钟"),
-            (hour, "1 小时"),
-            (47 * hour, "1 天"),
-            (8 * 24 * hour, "1 周"),
-            (29 * 24 * hour, "4 周"),
-            (400 * 24 * hour, "1 年"),
+        for (seconds, count, unit) in [
+            (-5, 0, "刚刚"),
+            (59, 0, "刚刚"),
+            (60, 1, " 分钟"),
+            (hour, 1, " 小时"),
+            (47 * hour, 1, " 天"),
+            (8 * 24 * hour, 1, " 周"),
+            (29 * 24 * hour, 4, " 周"),
+            (400 * 24 * hour, 1, " 年"),
         ] {
-            assert_eq!(ago(seconds), text);
+            let (n, (zh, _)) = elapsed(seconds);
+            assert_eq!((n, zh), (count, unit));
         }
     }
 }
