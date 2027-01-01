@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, path::Path, time::Duration};
 
 use similar::TextDiff;
 
@@ -52,26 +52,72 @@ pub fn file_patch(change: &FileChange, cwd: &Path) -> Option<String> {
     }
     let path = relative_path(&change.path, cwd);
     let path = path.trim_start_matches('/');
-    let quoted = |side: &str| {
-        let full = format!("{side}/{path}");
-        // 带引号、反斜杠或控制字符的路径按 Git 的规则转义。
-        if full.contains(['"', '\\']) || full.contains(char::is_control) {
-            format!("{full:?}")
-        } else {
-            full
-        }
-    };
     let from = match change.old {
-        Some(_) => quoted("a"),
+        Some(_) => quoted("a", path),
         None => "/dev/null".into(),
     };
     let diff = TextDiff::from_lines(old, &change.new);
     let text = diff
         .unified_diff()
         .context_radius(3)
-        .header(&from, &quoted("b"))
+        .header(&from, &quoted("b", path))
         .to_string();
     (!text.is_empty()).then_some(text)
+}
+
+/// 更大的文件不逐行对比，只说明有变化。
+const MAX_DIFF: usize = 4 * 1024 * 1024;
+/// 对比一个文件最多花的时间，超过后给出较粗的结果。
+const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 一个文件在两次记录之间的差异，Git 的格式。外层 `None` 表示文件不存在，
+/// 里层 `None` 表示没有保存内容。
+pub(crate) fn git_patch(
+    path: &str,
+    old: Option<&Option<Vec<u8>>>,
+    new: Option<&Option<Vec<u8>>>,
+) -> String {
+    let (from, to) = (quoted("a", path), quoted("b", path));
+    let mut patch = format!("diff --git {from} {to}\n");
+    if old.is_none() {
+        patch.push_str("new file mode 100644\n");
+    } else if new.is_none() {
+        patch.push_str("deleted file mode 100644\n");
+    }
+    let from = if old.is_some() { &from } else { "/dev/null" };
+    let to = if new.is_some() { &to } else { "/dev/null" };
+    let text = |side: Option<&Option<Vec<u8>>>| match side {
+        None => Some(String::new()),
+        Some(Some(data)) if data.len() <= MAX_DIFF && !data.contains(&0) => {
+            Some(String::from_utf8_lossy(data).into_owned())
+        }
+        Some(_) => None,
+    };
+    match (text(old), text(new)) {
+        (Some(old), Some(new)) => {
+            let diff = TextDiff::configure()
+                .timeout(DIFF_TIMEOUT)
+                .diff_lines(&old, &new);
+            let hunks = diff
+                .unified_diff()
+                .context_radius(3)
+                .header(from, to)
+                .to_string();
+            patch.push_str(&hunks);
+        }
+        _ => patch.push_str(&format!("Binary files {from} and {to} differ\n")),
+    }
+    patch
+}
+
+/// 带引号、反斜杠或控制字符的路径按 Git 的规则转义。
+fn quoted(side: &str, path: &str) -> String {
+    let full = format!("{side}/{path}");
+    if full.contains(['"', '\\']) || full.contains(char::is_control) {
+        format!("{full:?}")
+    } else {
+        full
+    }
 }
 
 #[cfg(test)]

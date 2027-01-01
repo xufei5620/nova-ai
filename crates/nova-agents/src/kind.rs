@@ -1,4 +1,4 @@
-/// 支持的编程智能体。
+/// 支持的工具。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentKind {
     Claude,
@@ -29,33 +29,71 @@ impl AgentKind {
 
     /// 每次改文件和运行命令都先询问的模式。两个适配器自己的默认值都会自动放行一部分
     /// 操作，所以新会话必须显式切到这里。
-    pub(crate) fn ask_mode(self) -> &'static str {
+    pub fn ask_mode(self) -> &'static str {
         match self {
             Self::Claude => "default",
             Self::Codex => "read-only",
         }
     }
 
-    pub(crate) fn package(self) -> &'static str {
-        match self {
-            Self::Claude => "@agentclientprotocol/claude-agent-acp",
-            Self::Codex => "@agentclientprotocol/codex-acp",
-        }
+    /// 第一次使用大约要下载多少 MB。`reuse` 表示沿用电脑上已有的命令行程序。
+    pub fn download_size(self, reuse: bool) -> u32 {
+        let tool = self.tool();
+        if reuse { tool.size.1 } else { tool.size.0 }
     }
 
-    /// 锁定的适配器版本。升级前要重新核对模式名称和审批行为。
-    pub(crate) fn package_version(self) -> &'static str {
+    /// 怎么下载和启动。新接一家工具时，在这里加一项，再加上名字和权限方式就能用。
+    pub(crate) fn tool(self) -> Tool {
         match self {
-            Self::Claude => "0.120.1",
-            Self::Codex => "2.18.0",
+            Self::Claude => Tool {
+                package: "@agentclientprotocol/claude-agent-acp",
+                version: "0.120.1",
+                script: "dist/index.js",
+                args: &[],
+                node: |version| version[0] >= 22,
+                cli: Some(Cli {
+                    name: "claude",
+                    minimum: [2, 1, 327],
+                    variable: "CLAUDE_CODE_EXECUTABLE",
+                }),
+                size: (500, 90),
+            },
+            Self::Codex => Tool {
+                package: "@agentclientprotocol/codex-acp",
+                version: "2.18.0",
+                script: "dist/index.js",
+                args: &[],
+                node: |version| version[0] >= 22,
+                cli: Some(Cli {
+                    name: "codex",
+                    minimum: [0, 166, 0],
+                    variable: "CODEX_PATH",
+                }),
+                size: (500, 20),
+            },
         }
     }
+}
 
-    /// 可以复用的本机命令行程序：名字、最低版本、告诉适配器位置的环境变量。
-    pub(crate) fn cli(self) -> (&'static str, [u32; 3], &'static str) {
-        match self {
-            Self::Claude => ("claude", [2, 1, 327], "CLAUDE_CODE_EXECUTABLE"),
-            Self::Codex => ("codex", [0, 166, 0], "CODEX_PATH"),
-        }
-    }
+/// 一个 npm 包，里面的脚本用 ACP 对话。
+pub(crate) struct Tool {
+    pub package: &'static str,
+    /// 锁定的版本。升级前要重新核对权限方式的名称和审批行为。
+    pub version: &'static str,
+    /// 包里要运行的脚本，和它的参数。
+    pub script: &'static str,
+    pub args: &'static [&'static str],
+    /// 能用哪些版本的 Node.js。
+    pub node: fn([u32; 3]) -> bool,
+    /// 可以沿用的本机命令行程序，这时不再下载自带的那一份。
+    pub cli: Option<Cli>,
+    /// 下载大小，单位 MB：完整的，沿用本机程序的。
+    pub size: (u32, u32),
+}
+
+pub(crate) struct Cli {
+    pub name: &'static str,
+    pub minimum: [u32; 3],
+    /// 告诉适配器程序位置的环境变量。
+    pub variable: &'static str,
 }
