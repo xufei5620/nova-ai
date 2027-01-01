@@ -5,8 +5,8 @@ use nova_core::tr;
 
 use crate::{
     AgentEvent, AgentHandle, AgentRequest, ChoiceKind, ConfigChoice, ConfigOption, FileChange,
-    PermissionChoice, PermissionRequest, PlanStep, PlanStepStatus, Prompt, ToolKind, ToolStatus,
-    ToolUpdate, TurnEnd, failure::explain, protocol::question_request,
+    PermissionChoice, PermissionRequest, PlanStep, PlanStepStatus, Prompt, SlashCommand, ToolKind,
+    ToolStatus, ToolUpdate, TurnEnd, failure::explain, protocol::question_request,
 };
 use serde_json::json;
 
@@ -29,6 +29,7 @@ pub fn connect_demo(cwd: PathBuf) -> (AgentHandle, UnboundedReceiver<AgentEvent>
             options: demo.options(),
             context_lost: false,
         });
+        demo.emit(AgentEvent::Commands(demo.commands()));
         while let Some(request) = inbox.blocking_recv() {
             match request {
                 AgentRequest::Prompt(prompt) => {
@@ -58,10 +59,10 @@ impl Demo {
     }
 
     fn options(&self) -> Vec<ConfigOption> {
-        let option = |index: usize, id: &str, category: &str, choices: [(&str, &str); 2]| {
-            let choices = choices.map(|(value, name)| ConfigChoice {
-                value: value.into(),
-                name: name.into(),
+        let option = |index: usize, id: &str, category: &str, choices: &[(&str, &str)]| {
+            let choices = choices.iter().map(|(value, name)| ConfigChoice {
+                value: (*value).into(),
+                name: (*name).into(),
                 description: String::new(),
             });
             ConfigOption {
@@ -69,7 +70,7 @@ impl Demo {
                 name: id.into(),
                 category: category.into(),
                 current: self.chosen[index].clone(),
-                choices: choices.into(),
+                choices: choices.collect(),
             }
         };
         vec![
@@ -77,21 +78,40 @@ impl Demo {
                 0,
                 "mode",
                 "mode",
-                [("default", "Manual"), ("acceptEdits", "Accept edits")],
+                &[
+                    ("default", "Manual"),
+                    ("acceptEdits", "Accept edits"),
+                    ("plan", "Plan"),
+                ],
             ),
             option(
                 1,
                 "model",
                 "model",
-                [("large", "Demo Large"), ("small", "Demo Small")],
+                &[("large", "Demo Large"), ("small", "Demo Small")],
             ),
             option(
                 2,
                 "effort",
                 "thought_level",
-                [("medium", "Medium"), ("high", "High")],
+                &[("medium", "Medium"), ("high", "High")],
             ),
         ]
+    }
+
+    fn commands(&self) -> Vec<SlashCommand> {
+        let list = [
+            ("compact", "Summarize the conversation"),
+            ("review", "Review changes"),
+            ("goal", "Set a goal"),
+            ("$pdf", "演示技能 / Demo skill"),
+        ];
+        let command = |(name, description): (&str, &str)| SlashCommand {
+            name: name.into(),
+            description: description.into(),
+            hint: String::new(),
+        };
+        list.map(command).into()
     }
 
     fn set_option(&mut self, id: &str, value: String) {

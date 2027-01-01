@@ -17,7 +17,12 @@ pub fn describe(tool: &ToolCall, cwd: &Path, running: bool) -> String {
             Some(note) => ("运行命令：", "Running: ", "Ran: ", note),
             None => {
                 let command = tool.command.as_deref().unwrap_or(&tool.title);
-                ("运行命令：", "Running ", "Ran ", shorten(command))
+                (
+                    "运行命令：",
+                    "Running ",
+                    "Ran ",
+                    shorten(unwrap_shell(command)),
+                )
             }
         },
         ToolKind::Read if !file.is_empty() => ("读取 ", "Reading ", "Read ", file),
@@ -74,6 +79,26 @@ pub fn describe(tool: &ToolCall, cwd: &Path, running: bool) -> String {
     let english = if running { doing } else { done };
     let verb = if in_english() { english } else { chinese };
     format!("{now}{verb}{object}")
+}
+
+/// Codex 的命令外面包着 `bash -lc '…'` 或 `powershell.exe -Command '…'`，标题里只留里面的。
+/// 审批时仍然显示完整的命令。
+fn unwrap_shell(command: &str) -> &str {
+    let wrapped = [" -lc ", " -c ", " -Command "].iter().find_map(|flag| {
+        let (shell, inner) = command.split_once(flag)?;
+        let shell = shell.to_lowercase();
+        let known = ["sh", "powershell", "pwsh"]
+            .iter()
+            .any(|name| shell.contains(name));
+        (known && !shell.contains(['|', ';', '&'])).then_some(inner.trim())
+    });
+    let Some(inner) = wrapped else {
+        return command;
+    };
+    let quoted = ['\'', '"']
+        .iter()
+        .find_map(|quote| inner.strip_prefix(*quote)?.strip_suffix(*quote));
+    quoted.unwrap_or(inner)
 }
 
 fn in_english() -> bool {
@@ -165,6 +190,11 @@ pub fn summary(entries: &[Entry]) -> String {
         .join(tr("，", ", "))
 }
 
+/// 思考过程。Codex 把每段标题写成粗体，前后两段可能直接连在一起，这里分开。
+pub fn thought(text: &str) -> String {
+    text.trim().replace("****", "**\n\n**")
+}
+
 /// 现在正在做什么。
 pub fn activity(entries: &[Entry], cwd: &Path) -> String {
     let running = entries.iter().rev().find_map(|entry| match entry {
@@ -206,7 +236,7 @@ mod tests {
 
     use nova_agents::{Entry, FileChange, ToolCall, ToolKind, ToolStatus};
 
-    use super::{activity, describe, duration, group, summary};
+    use super::{activity, describe, duration, group, summary, thought};
 
     fn tool(kind: ToolKind, status: ToolStatus) -> ToolCall {
         ToolCall {
@@ -229,6 +259,13 @@ mod tests {
         let mut run = tool(ToolKind::Execute, ToolStatus::Completed);
         run.command = Some("npm test\necho".into());
         assert_eq!(describe(&run, cwd, false), "运行命令：npm test…");
+        for command in [
+            "/bin/bash -lc 'npm test'",
+            "\"C:\\\\PowerShell\\\\powershell.exe\" -Command \"npm test\"",
+        ] {
+            run.command = Some(command.into());
+            assert_eq!(describe(&run, cwd, false), "运行命令：npm test");
+        }
         run.note = Some("检查有没有写错".into());
         assert_eq!(describe(&run, cwd, false), "运行命令：检查有没有写错");
 
@@ -267,6 +304,11 @@ mod tests {
         assert!(activity(&entries[..5], Path::new("/w")).starts_with("正在运行"));
         assert_eq!(activity(&entries[..1], Path::new("/w")), "正在写回复");
         assert_eq!(activity(&[], Path::new("/w")), "正在思考");
+    }
+
+    #[test]
+    fn separates_thoughts() {
+        assert_eq!(thought("**A****B**\n"), "**A**\n\n**B**");
     }
 
     #[test]

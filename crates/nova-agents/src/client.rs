@@ -166,6 +166,8 @@ struct Client<'a> {
     session: Option<String>,
     ready: bool,
     queued: VecDeque<Prompt>,
+    /// 等用户审批或回答时补充的话。这时交出去，对方会拖到整轮结束才看，所以等答完再交。
+    held: Vec<Prompt>,
     prompting: bool,
     permissions: HashMap<u64, Value>,
     questions: HashMap<u64, (Value, Vec<QuestionField>)>,
@@ -203,6 +205,7 @@ async fn run(
         session: None,
         ready: false,
         queued: VecDeque::new(),
+        held: Vec::new(),
         prompting: false,
         permissions: HashMap::new(),
         questions: HashMap::new(),
@@ -320,7 +323,8 @@ impl Client<'_> {
                 // 停止之后才发的消息属于下一轮。
                 let running = self.prompting && self.queued.is_empty() && self.kill_at.is_none();
                 if running && *steering == true {
-                    self.steer(prompt);
+                    self.held.push(prompt);
+                    self.send_held();
                 } else {
                     self.queued.push_back(prompt);
                     self.send_queued();
@@ -330,11 +334,13 @@ impl Client<'_> {
             AgentRequest::Answer { key, choice } => {
                 if let Some(id) = self.permissions.remove(&key) {
                     self.answer(id, choice);
+                    self.send_held();
                 }
             }
             AgentRequest::Reply { key, answers } => {
                 if let Some((id, fields)) = self.questions.remove(&key) {
                     self.reply(id, question_reply(&fields, answers));
+                    self.send_held();
                 }
             }
             AgentRequest::SetOption { id, value } => {
@@ -366,6 +372,14 @@ impl Client<'_> {
         self.request("_session/steering", params, Pending::Steer(prompt));
     }
 
+    fn send_held(&mut self) {
+        if self.permissions.is_empty() && self.questions.is_empty() {
+            for prompt in std::mem::take(&mut self.held) {
+                self.steer(prompt);
+            }
+        }
+    }
+
     fn answer(&mut self, id: Value, choice: Option<String>) {
         let outcome = match choice {
             Some(choice) => json!({"outcome": "selected", "optionId": choice}),
@@ -387,6 +401,7 @@ impl Client<'_> {
         self.outbox
             .push_back(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": params}));
         self.queued.clear();
+        self.held.clear();
         // 协议要求：取消时，所有等待中的审批都回答“已取消”。
         for (_, id) in std::mem::take(&mut self.permissions) {
             self.answer(id, None);
@@ -586,6 +601,7 @@ impl Client<'_> {
                     None => TurnEnd::parse(&result),
                 };
                 self.emit(AgentEvent::TurnEnded(end));
+                self.queued.extend(self.held.drain(..));
                 self.send_queued();
             }
             (Pending::Steer(_), None) if result["outcome"] == "injected" => {}
@@ -636,7 +652,7 @@ impl Client<'_> {
                 continue;
             }
             let option = options.iter().find(|option| {
-                option.category == category
+                (option.category == category || option.id == category)
                     && option.current != value
                     && option.choices.iter().any(|choice| choice.value == value)
             });

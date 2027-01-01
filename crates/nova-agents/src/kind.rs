@@ -43,6 +43,20 @@ impl AgentKind {
         }
     }
 
+    /// 各家的权限方式对应哪一档。没有准确对应的返回 `None`，界面会显示它自己的名字和说明，
+    /// 不能把它归到更严的档位里。
+    pub fn approval(self, mode: &str) -> Option<Approval> {
+        Some(match (self, mode) {
+            (Self::Claude | Self::Grok | Self::DeepSeek, "default")
+            | (Self::Codex, "read-only") => Approval::Ask,
+            (Self::Claude | Self::Grok | Self::DeepSeek, "acceptEdits") => Approval::Edits,
+            (Self::Claude, "auto") | (Self::Codex, "agent") => Approval::Judged,
+            (Self::Claude | Self::Grok | Self::DeepSeek, "bypassPermissions")
+            | (Self::Codex, "agent-full-access") => Approval::Everything,
+            _ => return None,
+        })
+    }
+
     /// 第一次使用大约要下载多少 MB。`reuse` 表示沿用电脑上已有的命令行程序。
     pub fn download_size(self, reuse: bool) -> u32 {
         let tool = self.tool();
@@ -143,6 +157,19 @@ const GROK_PACKAGE: &str = if cfg!(all(windows, target_arch = "aarch64")) {
 } else {
     "@xai-official/grok-linux-x64"
 };
+
+/// 统一的审批档位，从严到松。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+    /// 改文件、运行命令都先问。
+    Ask,
+    /// 改文件不用问，运行命令先问。
+    Edits,
+    /// 由它判断，有风险的才问。
+    Judged,
+    /// 全部自动，什么都不问。
+    Everything,
+}
 
 /// 一个 npm 包，里面的程序用 ACP 对话。
 pub(crate) struct Tool {
