@@ -1,0 +1,257 @@
+use std::{fs, path::PathBuf, thread, time::Duration};
+
+use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+use nova_core::tr;
+
+use crate::{
+    AgentEvent, AgentHandle, AgentRequest, ChoiceKind, ConfigChoice, ConfigOption, FileChange,
+    PermissionChoice, PermissionRequest, PlanStep, PlanStepStatus, ToolKind, ToolStatus,
+    ToolUpdate, TurnEnd,
+};
+
+const FILE: &str = "nova-demo.txt";
+
+/// 演示用的假智能体：不联网，也不需要安装。同意后会真的在工作文件夹里改
+/// `nova-demo.txt`，命令只是假装运行。
+pub fn connect_demo(cwd: PathBuf) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
+    let (handle, mut inbox) = AgentHandle::channel();
+    let (events, stream) = unbounded();
+    thread::spawn(move || {
+        let mut demo = Demo {
+            cwd,
+            events,
+            next: 0,
+            mode: "default".into(),
+        };
+        demo.emit(AgentEvent::Ready {
+            id: "demo".into(),
+            options: demo.options(),
+            context_lost: false,
+        });
+        while let Some(request) = inbox.blocking_recv() {
+            match request {
+                AgentRequest::Prompt(text) => {
+                    let end = demo.turn(&text, &mut inbox);
+                    demo.emit(AgentEvent::TurnEnded(end));
+                }
+                AgentRequest::SetOption { value, .. } => demo.set_mode(value),
+                _ => {}
+            }
+        }
+    });
+    (handle, stream)
+}
+
+struct Demo {
+    cwd: PathBuf,
+    events: UnboundedSender<AgentEvent>,
+    next: u64,
+    mode: String,
+}
+
+impl Demo {
+    fn emit(&self, event: AgentEvent) {
+        let _ = self.events.unbounded_send(event);
+    }
+
+    fn options(&self) -> Vec<ConfigOption> {
+        let choice = |value: &str, name: &str| ConfigChoice {
+            value: value.into(),
+            name: name.into(),
+            description: String::new(),
+        };
+        vec![ConfigOption {
+            id: "mode".into(),
+            name: "Mode".into(),
+            category: "mode".into(),
+            current: self.mode.clone(),
+            choices: vec![
+                choice("default", "Manual"),
+                choice("acceptEdits", "Accept edits"),
+            ],
+        }]
+    }
+
+    fn set_mode(&mut self, mode: String) {
+        self.mode = mode;
+        self.emit(AgentEvent::Options(self.options()));
+    }
+
+    fn say(&self, text: &str) {
+        for part in text.chars().collect::<Vec<_>>().chunks(4) {
+            self.emit(AgentEvent::Text {
+                message: Some(self.next.to_string()),
+                text: part.iter().collect(),
+            });
+            thread::sleep(Duration::from_millis(15));
+        }
+    }
+
+    fn plan(&self, done: usize) {
+        let steps = [
+            tr("修改演示文件", "Edit the demo file"),
+            tr("运行检查命令", "Run a check"),
+        ];
+        let status = |index: usize| match index.cmp(&done) {
+            std::cmp::Ordering::Less => PlanStepStatus::Completed,
+            std::cmp::Ordering::Equal => PlanStepStatus::InProgress,
+            std::cmp::Ordering::Greater => PlanStepStatus::Pending,
+        };
+        self.emit(AgentEvent::Plan(
+            steps
+                .iter()
+                .enumerate()
+                .map(|(index, step)| PlanStep {
+                    content: step.to_string(),
+                    status: status(index),
+                })
+                .collect(),
+        ));
+    }
+
+    fn turn(&mut self, text: &str, inbox: &mut Inbox) -> TurnEnd {
+        self.next += 1;
+        self.plan(0);
+        self.say(&format!(
+            "{} {text}\n\n{}",
+            tr("收到：", "Received:"),
+            tr(
+                "这是**演示智能体**，没有连接 Claude Code 或 Codex。",
+                "This is the **demo agent**. Claude Code and Codex are not connected."
+            )
+        ));
+
+        let path = self.cwd.join(FILE);
+        let old = fs::read_to_string(&path).ok();
+        let new = format!("{}{text}\n", old.as_deref().unwrap_or_default());
+        let edit = ToolUpdate {
+            id: format!("edit-{}", self.next),
+            title: Some(format!("Write {FILE}")),
+            kind: Some(ToolKind::Edit),
+            changes: Some(vec![FileChange {
+                path: path.to_string_lossy().into_owned(),
+                old,
+                new: new.clone(),
+            }]),
+            ..Default::default()
+        };
+        let allowed = self.mode == "acceptEdits" || {
+            let Some(allowed) = self.ask(edit.clone(), inbox) else {
+                return TurnEnd::Cancelled;
+            };
+            allowed
+        };
+        let result = if allowed {
+            fs::write(&path, new).map_err(|error| error.to_string())
+        } else {
+            Err(tr("用户拒绝", "Rejected by the user").into())
+        };
+        self.emit(AgentEvent::Tool(ToolUpdate {
+            status: Some(if result.is_ok() {
+                ToolStatus::Completed
+            } else {
+                ToolStatus::Failed
+            }),
+            output: result.err(),
+            ..edit
+        }));
+
+        self.plan(1);
+        let run = ToolUpdate {
+            id: format!("run-{}", self.next),
+            title: Some("echo nova-demo".into()),
+            kind: Some(ToolKind::Execute),
+            command: Some("echo nova-demo".into()),
+            ..Default::default()
+        };
+        let Some(allowed) = self.ask(run.clone(), inbox) else {
+            return TurnEnd::Cancelled;
+        };
+        self.emit(AgentEvent::Tool(ToolUpdate {
+            status: Some(if allowed {
+                ToolStatus::Completed
+            } else {
+                ToolStatus::Failed
+            }),
+            output: allowed.then(|| "nova-demo".into()),
+            ..run
+        }));
+        self.plan(2);
+        self.next += 1;
+        self.say(tr("演示完成。", "Demo finished."));
+        TurnEnd::Done
+    }
+
+    /// 等用户审批。返回 `None` 表示用户停止了这一轮。
+    fn ask(&mut self, tool: ToolUpdate, inbox: &mut Inbox) -> Option<bool> {
+        self.next += 1;
+        let choice = |id: &str, name: &str, kind| PermissionChoice {
+            id: id.into(),
+            name: name.into(),
+            kind,
+        };
+        let mut choices = vec![choice("yes", "Yes", ChoiceKind::AllowOnce)];
+        if tool.kind == Some(ToolKind::Edit) {
+            choices.push(choice(
+                "always",
+                "Yes, allow all edits during this session",
+                ChoiceKind::AllowAlways,
+            ));
+        }
+        choices.push(choice("no", "No", ChoiceKind::RejectOnce));
+        self.emit(AgentEvent::Permission(PermissionRequest {
+            key: self.next,
+            tool,
+            choices,
+        }));
+        loop {
+            match inbox.blocking_recv()? {
+                AgentRequest::Answer { key, choice } if key == self.next => {
+                    let choice = choice?;
+                    if choice == "always" {
+                        self.set_mode("acceptEdits".into());
+                    }
+                    return Some(choice != "no");
+                }
+                AgentRequest::Cancel => return None,
+                AgentRequest::SetOption { value, .. } => self.set_mode(value),
+                _ => {}
+            }
+        }
+    }
+}
+
+type Inbox = tokio::sync::mpsc::UnboundedReceiver<AgentRequest>;
+
+#[cfg(test)]
+mod tests {
+    use futures_util::StreamExt as _;
+
+    use super::*;
+
+    #[test]
+    fn edits_only_after_approval() {
+        let dir = std::env::temp_dir().join(format!("nova-demo-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (agent, mut events) = connect_demo(dir.clone());
+        let mut until = |wanted: fn(&AgentEvent) -> bool| loop {
+            let event = futures_executor::block_on(events.next()).unwrap();
+            if wanted(&event) {
+                return event;
+            }
+        };
+        let permission = |event: &AgentEvent| matches!(event, AgentEvent::Permission(_));
+        agent.prompt("一".into());
+        let AgentEvent::Permission(request) = until(permission) else {
+            unreachable!()
+        };
+        assert!(!dir.join(FILE).exists());
+        agent.answer(request.key, Some("yes".into()));
+        until(permission);
+        assert_eq!(fs::read_to_string(dir.join(FILE)).unwrap(), "一\n");
+        agent.cancel();
+        let end = until(|event| matches!(event, AgentEvent::TurnEnded(_)));
+        assert_eq!(end, AgentEvent::TurnEnded(TurnEnd::Cancelled));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

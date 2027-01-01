@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod agent;
 mod attachments;
 mod brand;
 mod chat_view;
@@ -10,7 +11,7 @@ mod settings_view;
 mod theme;
 mod workspace;
 
-use std::{error::Error, rc::Rc};
+use std::{error::Error, path::PathBuf, rc::Rc};
 
 use gpui_kit::{
     AppContext as _, Bounds, Pixels, TaskExt as _, WindowBounds, WindowOptions, px, size,
@@ -18,14 +19,17 @@ use gpui_kit::{
 use nova_core::{Backend, DemoBackend, tr};
 use nova_store::Store;
 
+use agent::{DemoHost, LocalHost};
 use language::LanguageChoice;
 use model::{ModelBackend, SharedModels};
 use workspace::Workspace;
 
+fn data_dir() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|dir| dir.join("nova-ai"))
+}
+
 fn open_store() -> Result<Store, Box<dyn Error>> {
-    let dir = dirs::data_local_dir()
-        .ok_or(tr("找不到用户数据目录", "No user data folder"))?
-        .join("nova-ai");
+    let dir = data_dir().ok_or(tr("找不到用户数据目录", "No user data folder"))?;
     std::fs::create_dir_all(&dir)?;
     Ok(Store::open(&dir.join("nova.db"))?)
 }
@@ -60,11 +64,18 @@ fn main() {
             gpui_kit::init(cx);
             LanguageChoice::default().apply(cx);
             let models = SharedModels::default();
-            // 设置 NOVA_DEMO 后使用本地演示模型，方便不联网调试界面。
-            let backend: Rc<dyn Backend> = if std::env::var_os("NOVA_DEMO").is_some() {
+            // 设置 NOVA_DEMO 后使用本地演示模型和演示智能体，方便不联网调试界面。
+            let demo = std::env::var_os("NOVA_DEMO").is_some();
+            let backend: Rc<dyn Backend> = if demo {
                 Rc::new(DemoBackend::default())
             } else {
                 Rc::new(ModelBackend::new(models.clone()))
+            };
+            let dir = data_dir().unwrap_or_else(|| std::env::temp_dir().join("nova-ai"));
+            let host = if demo {
+                DemoHost::shared(&dir)
+            } else {
+                LocalHost::shared(&dir)
             };
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(initial_bounds(
@@ -77,7 +88,7 @@ fn main() {
             gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Nova AI");
                 hotkey::listen(window.window_handle(), cx);
-                cx.new(|cx| Workspace::new(backend, models, store, notice, window, cx))
+                cx.new(|cx| Workspace::new(backend, models, host, store, notice, window, cx))
             })
             .detach_and_log_err(cx);
             cx.on_app_quit(move |_| {
