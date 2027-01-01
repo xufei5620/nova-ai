@@ -10,6 +10,12 @@ use crate::{
 pub enum Entry {
     User {
         text: String,
+        /// 附件的名字。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        /// 工作期间补充的，不算新的一轮。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        added: bool,
     },
     Text {
         text: String,
@@ -35,6 +41,12 @@ pub struct ToolCall {
     pub kind: ToolKind,
     pub status: ToolStatus,
     pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
     pub changes: Vec<FileChange>,
     pub output: String,
 }
@@ -60,7 +72,12 @@ impl ToolCall {
             self.output.push_str(&delta);
             self.output = clip(&self.output).to_string();
         }
+        if let Some(paths) = update.paths {
+            self.paths = paths;
+        }
         self.command = update.command.or(self.command.take());
+        self.note = update.note.or(self.note.take());
+        self.target = update.target.or(self.target.take());
     }
 
     pub fn is_finished(&self) -> bool {
@@ -105,11 +122,17 @@ impl Transcript {
     pub fn apply(&mut self, event: AgentEvent) -> Option<usize> {
         match event {
             AgentEvent::Text { message, text } => {
+                // 说到一半用户补充了一句，同一条消息接着写在原来那段，不拆成两截。
+                let last = self
+                    .entries
+                    .iter()
+                    .rposition(|entry| !matches!(entry, Entry::User { added: true, .. }));
                 if self.message == message
-                    && let Some(Entry::Text { text: last }) = self.entries.last_mut()
+                    && let Some(index) = last
+                    && let Entry::Text { text: last } = &mut self.entries[index]
                 {
                     last.push_str(&text);
-                    return Some(self.entries.len() - 1);
+                    return Some(index);
                 }
                 // 段首的空白没有意义，纯空白不单独成段。
                 let text = text.trim_start();
@@ -146,10 +169,11 @@ impl Transcript {
         }
     }
 
-    fn turn_start(&self) -> usize {
+    /// 这一轮从哪一项开始。
+    pub fn turn_start(&self) -> usize {
         self.entries
             .iter()
-            .rposition(|entry| matches!(entry, Entry::User { .. }))
+            .rposition(|entry| matches!(entry, Entry::User { added: false, .. }))
             .unwrap_or(0)
     }
 
@@ -213,6 +237,14 @@ mod tests {
         }
     }
 
+    fn user(text: &str, added: bool) -> Entry {
+        Entry::User {
+            text: text.into(),
+            files: Vec::new(),
+            added,
+        }
+    }
+
     fn tool(id: &str) -> ToolUpdate {
         ToolUpdate {
             id: id.into(),
@@ -255,12 +287,34 @@ mod tests {
             })
         };
         let mut log = Transcript::default();
-        log.push(Entry::User { text: "一".into() });
+        log.push(user("一", false));
         assert_eq!(log.apply(call("a")), Some(1));
-        log.push(Entry::User { text: "二".into() });
+        log.push(user("二", false));
         assert_eq!(log.apply(AgentEvent::Tool(tool("t"))), Some(1));
         assert_eq!(log.apply(call("b")), Some(3));
         assert_eq!(log.tool("t").unwrap().title, "b");
+    }
+
+    #[test]
+    fn additions_stay_in_the_same_turn() {
+        let call = || {
+            AgentEvent::Tool(ToolUpdate {
+                title: Some("a".into()),
+                ..tool("t")
+            })
+        };
+        let mut log = Transcript::default();
+        log.push(user("一", false));
+        log.apply(call());
+        log.apply(text("1", "正在"));
+        log.push(user("再加一点", true));
+        assert_eq!(log.apply(text("1", "做")), Some(2));
+        assert_eq!(log.apply(call()), Some(1));
+        assert_eq!(log.entries().len(), 4);
+
+        // 以前保存的内容没有新字段。
+        let old: Entry = serde_json::from_str(r#"{"type":"user","text":"旧"}"#).unwrap();
+        assert_eq!(old, user("旧", false));
     }
 
     #[test]
@@ -270,10 +324,10 @@ mod tests {
             status: Default::default(),
         };
         let mut log = Transcript::default();
-        log.push(Entry::User { text: "一".into() });
+        log.push(user("一", false));
         assert_eq!(log.apply(AgentEvent::Plan(vec![step("a")])), Some(1));
         assert_eq!(log.apply(AgentEvent::Plan(vec![step("b")])), Some(1));
-        log.push(Entry::User { text: "二".into() });
+        log.push(user("二", false));
         assert_eq!(log.apply(AgentEvent::Plan(vec![step("c")])), Some(3));
     }
 

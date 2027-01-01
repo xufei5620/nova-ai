@@ -5,22 +5,27 @@ use std::{
 
 use futures_channel::mpsc::UnboundedReceiver;
 use nova_agents::{
-    AgentCommand, AgentEvent, AgentHandle, AgentKind, Setup, Snapshot, check, connect,
-    connect_demo, install,
+    AgentCommand, AgentEvent, AgentHandle, AgentKind, InstallStep, SessionStart, Setup, Snapshot,
+    check, connect, connect_demo, install,
 };
 
-/// 智能体从哪里来。换成演示或测试用的实现时，界面不变。
+/// Claude Code 和 Codex 从哪里来。换成演示或测试用的实现时，界面不变。
 pub trait AgentHost: Send + Sync + 'static {
     /// 检查能否启动，会运行外部程序，在后台线程上调用。
     fn check(&self, kind: AgentKind) -> Setup;
     /// 下载适配器，在后台线程上调用。
-    fn install(&self, kind: AgentKind, reuse: bool) -> Result<(), String>;
+    fn install(
+        &self,
+        kind: AgentKind,
+        reuse: bool,
+        progress: &dyn Fn(InstallStep),
+    ) -> Result<(), String>;
     fn connect(
         &self,
         kind: AgentKind,
         command: AgentCommand,
         cwd: PathBuf,
-        resume: Option<String>,
+        start: SessionStart,
     ) -> (AgentHandle, UnboundedReceiver<AgentEvent>);
     /// 存放各会话改动记录的文件夹。
     fn snapshots(&self) -> &Path;
@@ -50,8 +55,13 @@ impl AgentHost for LocalHost {
         check(kind, &self.adapters)
     }
 
-    fn install(&self, kind: AgentKind, reuse: bool) -> Result<(), String> {
-        install(kind, &self.adapters, reuse)
+    fn install(
+        &self,
+        kind: AgentKind,
+        reuse: bool,
+        progress: &dyn Fn(InstallStep),
+    ) -> Result<(), String> {
+        install(kind, &self.adapters, reuse, progress)
     }
 
     fn connect(
@@ -59,9 +69,9 @@ impl AgentHost for LocalHost {
         kind: AgentKind,
         command: AgentCommand,
         cwd: PathBuf,
-        resume: Option<String>,
+        start: SessionStart,
     ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
-        connect(kind, command, cwd, resume)
+        connect(kind, command, cwd, start)
     }
 
     fn snapshots(&self) -> &Path {
@@ -91,7 +101,7 @@ impl AgentHost for DemoHost {
         })
     }
 
-    fn install(&self, _: AgentKind, _: bool) -> Result<(), String> {
+    fn install(&self, _: AgentKind, _: bool, _: &dyn Fn(InstallStep)) -> Result<(), String> {
         Ok(())
     }
 
@@ -100,7 +110,7 @@ impl AgentHost for DemoHost {
         _: AgentKind,
         _: AgentCommand,
         cwd: PathBuf,
-        _: Option<String>,
+        _: SessionStart,
     ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
         connect_demo(cwd)
     }

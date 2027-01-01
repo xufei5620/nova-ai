@@ -3,22 +3,26 @@
 
 mod client;
 mod demo;
+mod failure;
 mod kind;
+mod node;
 mod patch;
 mod process;
 mod protocol;
+mod proxy;
 mod setup;
 mod snapshot;
 mod transcript;
 
-pub use client::{AgentHandle, AgentRequest, connect};
+pub use client::{AgentHandle, AgentRequest, SessionStart, connect};
 pub use demo::connect_demo;
 pub use kind::AgentKind;
 pub use patch::{file_patch, preview_change, relative_path};
 pub use protocol::{
-    AgentEvent, ChoiceKind, ConfigChoice, ConfigOption, FileChange, LoginMethod, PermissionChoice,
-    PermissionRequest, PlanStep, PlanStepStatus, ToolKind, ToolStatus, ToolUpdate, TurnEnd,
+    AgentEvent, ChoiceKind, ConfigChoice, ConfigOption, FieldAnswer, FileChange, LoginMethod,
+    PermissionChoice, PermissionRequest, PlanStep, PlanStepStatus, Prompt, QuestionChoice,
+    QuestionField, QuestionRequest, ToolKind, ToolStatus, ToolUpdate, TurnEnd, question_request,
 };
-pub use setup::{AgentCommand, Setup, check, install, open_login};
+pub use setup::{AgentCommand, InstallStep, Setup, check, install, open_login};
 pub use snapshot::{Snapshot, SnapshotError};
 pub use transcript::{Entry, ToolCall, Transcript};

@@ -89,6 +89,19 @@ fn read_all(mut pipe: impl std::io::Read + Send + 'static) -> thread::JoinHandle
     })
 }
 
+/// 刚写好的文件可能正被安全软件检查，Windows 上这时改名会失败，稍等再试。
+pub(crate) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    for _ in 0..20 {
+        match std::fs::rename(from, to) {
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                thread::sleep(Duration::from_millis(500));
+            }
+            result => return result,
+        }
+    }
+    std::fs::rename(from, to)
+}
+
 #[cfg(windows)]
 fn hide_console(command: &mut std::process::Command) {
     use std::os::windows::process::CommandExt as _;

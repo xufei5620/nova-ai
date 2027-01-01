@@ -5,14 +5,15 @@ use nova_core::tr;
 
 use crate::{
     AgentEvent, AgentHandle, AgentRequest, ChoiceKind, ConfigChoice, ConfigOption, FileChange,
-    PermissionChoice, PermissionRequest, PlanStep, PlanStepStatus, ToolKind, ToolStatus,
-    ToolUpdate, TurnEnd,
+    PermissionChoice, PermissionRequest, PlanStep, PlanStepStatus, Prompt, ToolKind, ToolStatus,
+    ToolUpdate, TurnEnd, failure::explain, protocol::question_request,
 };
+use serde_json::json;
 
 const FILE: &str = "nova-demo.txt";
 
 /// 演示用的假智能体：不联网，也不需要安装。同意后会真的在工作文件夹里改
-/// `nova-demo.txt`，命令只是假装运行。
+/// `nova-demo.txt`，命令只是假装运行。消息里有“提问”会先问一个问题，有“额度”会演示额度用完。
 pub fn connect_demo(cwd: PathBuf) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
     let (handle, mut inbox) = AgentHandle::channel();
     let (events, stream) = unbounded();
@@ -21,7 +22,7 @@ pub fn connect_demo(cwd: PathBuf) -> (AgentHandle, UnboundedReceiver<AgentEvent>
             cwd,
             events,
             next: 0,
-            mode: "default".into(),
+            chosen: ["default", "large", "medium"].map(Into::into),
         };
         demo.emit(AgentEvent::Ready {
             id: "demo".into(),
@@ -30,11 +31,12 @@ pub fn connect_demo(cwd: PathBuf) -> (AgentHandle, UnboundedReceiver<AgentEvent>
         });
         while let Some(request) = inbox.blocking_recv() {
             match request {
-                AgentRequest::Prompt(text) => {
-                    let end = demo.turn(&text, &mut inbox);
+                AgentRequest::Prompt(prompt) => {
+                    demo.emit(AgentEvent::TurnStarted);
+                    let end = demo.turn(&prompt, &mut inbox);
                     demo.emit(AgentEvent::TurnEnded(end));
                 }
-                AgentRequest::SetOption { value, .. } => demo.set_mode(value),
+                AgentRequest::SetOption { id, value } => demo.set_option(&id, value),
                 _ => {}
             }
         }
@@ -46,7 +48,8 @@ struct Demo {
     cwd: PathBuf,
     events: UnboundedSender<AgentEvent>,
     next: u64,
-    mode: String,
+    /// 权限、模型和思考强度现在的值。
+    chosen: [String; 3],
 }
 
 impl Demo {
@@ -55,26 +58,89 @@ impl Demo {
     }
 
     fn options(&self) -> Vec<ConfigOption> {
-        let choice = |value: &str, name: &str| ConfigChoice {
-            value: value.into(),
-            name: name.into(),
-            description: String::new(),
+        let option = |index: usize, id: &str, category: &str, choices: [(&str, &str); 2]| {
+            let choices = choices.map(|(value, name)| ConfigChoice {
+                value: value.into(),
+                name: name.into(),
+                description: String::new(),
+            });
+            ConfigOption {
+                id: id.into(),
+                name: id.into(),
+                category: category.into(),
+                current: self.chosen[index].clone(),
+                choices: choices.into(),
+            }
         };
-        vec![ConfigOption {
-            id: "mode".into(),
-            name: "Mode".into(),
-            category: "mode".into(),
-            current: self.mode.clone(),
-            choices: vec![
-                choice("default", "Manual"),
-                choice("acceptEdits", "Accept edits"),
-            ],
-        }]
+        vec![
+            option(
+                0,
+                "mode",
+                "mode",
+                [("default", "Manual"), ("acceptEdits", "Accept edits")],
+            ),
+            option(
+                1,
+                "model",
+                "model",
+                [("large", "Demo Large"), ("small", "Demo Small")],
+            ),
+            option(
+                2,
+                "effort",
+                "thought_level",
+                [("medium", "Medium"), ("high", "High")],
+            ),
+        ]
     }
 
-    fn set_mode(&mut self, mode: String) {
-        self.mode = mode;
+    fn set_option(&mut self, id: &str, value: String) {
+        let index = ["mode", "model", "effort"].iter().position(|o| *o == id);
+        self.chosen[index.unwrap_or(0)] = value;
         self.emit(AgentEvent::Options(self.options()));
+    }
+
+    fn step(&self, id: &str, kind: ToolKind, path: Option<String>, target: Option<&str>) {
+        let step = ToolUpdate {
+            id: format!("{id}-{}", self.next),
+            title: Some(id.into()),
+            kind: Some(kind),
+            paths: path.map(|path| vec![path]),
+            target: target.map(Into::into),
+            ..Default::default()
+        };
+        for status in [ToolStatus::InProgress, ToolStatus::Completed] {
+            self.emit(AgentEvent::Tool(ToolUpdate {
+                status: Some(status),
+                ..step.clone()
+            }));
+            thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    /// 返回 `None` 表示用户停止了这一轮。
+    fn question(&mut self, inbox: &mut Inbox) -> Option<()> {
+        self.next += 1;
+        let choice = |name: &str| json!({"const": name, "title": name});
+        let form = json!({
+            "mode": "form",
+            "message": tr("演示提问：文件里写什么语气？", "Demo question: which tone should the file use?"),
+            "requestedSchema": {"properties": {
+                "tone": {"type": "string", "oneOf": [
+                    choice(tr("正式", "Formal")), choice(tr("轻松", "Casual")),
+                ]},
+                "tone_custom": {"type": "string"},
+            }},
+        });
+        self.emit(AgentEvent::Question(question_request(self.next, &form)?));
+        loop {
+            match inbox.blocking_recv()? {
+                AgentRequest::Reply { key, .. } if key == self.next => return Some(()),
+                AgentRequest::Cancel => return None,
+                AgentRequest::SetOption { id, value } => self.set_option(&id, value),
+                _ => {}
+            }
+        }
     }
 
     fn say(&self, text: &str) {
@@ -109,21 +175,46 @@ impl Demo {
         ));
     }
 
-    fn turn(&mut self, text: &str, inbox: &mut Inbox) -> TurnEnd {
+    fn turn(&mut self, prompt: &Prompt, inbox: &mut Inbox) -> TurnEnd {
+        let text = prompt.text.as_str();
+        let has = |words: [&str; 2]| words.iter().any(|word| text.contains(word));
         self.next += 1;
+        if has(["额度", "quota"]) {
+            self.emit(AgentEvent::Error(explain(
+                &json!({"code": -32003, "message": "Demo: usage limit reached"}),
+            )));
+            return TurnEnd::Failed;
+        }
+        if has(["提问", "question"]) && self.question(inbox).is_none() {
+            return TurnEnd::Cancelled;
+        }
         self.plan(0);
+        self.emit(AgentEvent::Thought(
+            tr("先看看文件夹里有什么。", "Look at the folder first.").into(),
+        ));
+        let file = self.cwd.join(FILE).to_string_lossy().into_owned();
+        self.step("search", ToolKind::Search, None, Some("nova-demo"));
+        self.step("read", ToolKind::Read, Some(file), None);
         self.say(&format!(
             "{} {text}\n\n{}",
             tr("收到：", "Received:"),
             tr(
-                "这是**演示智能体**，没有连接 Claude Code 或 Codex。",
-                "This is the **demo agent**. Claude Code and Codex are not connected."
+                "这是**演示**，没有连接 Claude Code 或 Codex。",
+                "This is a **demo**. Claude Code and Codex are not connected."
             )
         ));
 
         let path = self.cwd.join(FILE);
         let old = fs::read_to_string(&path).ok();
-        let new = format!("{}{text}\n", old.as_deref().unwrap_or_default());
+        let files = prompt.files.iter().filter_map(|file| file.file_name());
+        let names = files.map(|name| name.to_string_lossy().into_owned());
+        let names = names.chain(prompt.attachments.iter().map(|a| a.name.clone()));
+        let added: String = [text.to_string()]
+            .into_iter()
+            .chain(names)
+            .map(|line| line + "\n")
+            .collect();
+        let new = format!("{}{added}", old.as_deref().unwrap_or_default());
         let edit = ToolUpdate {
             id: format!("edit-{}", self.next),
             title: Some(format!("Write {FILE}")),
@@ -135,7 +226,7 @@ impl Demo {
             }]),
             ..Default::default()
         };
-        let allowed = self.mode == "acceptEdits" || {
+        let allowed = self.chosen[0] == "acceptEdits" || {
             let Some(allowed) = self.ask(edit.clone(), inbox) else {
                 return TurnEnd::Cancelled;
             };
@@ -162,6 +253,7 @@ impl Demo {
             title: Some("echo nova-demo".into()),
             kind: Some(ToolKind::Execute),
             command: Some("echo nova-demo".into()),
+            note: Some(tr("检查演示文件", "Check the demo file").into()),
             ..Default::default()
         };
         let Some(allowed) = self.ask(run.clone(), inbox) else {
@@ -177,6 +269,10 @@ impl Demo {
             ..run
         }));
         self.plan(2);
+        self.emit(AgentEvent::Usage {
+            used: (self.next * 2_000).min(200_000),
+            size: 200_000,
+        });
         self.next += 1;
         self.say(tr("演示完成。", "Demo finished."));
         TurnEnd::Done
@@ -209,12 +305,15 @@ impl Demo {
                 AgentRequest::Answer { key, choice } if key == self.next => {
                     let choice = choice?;
                     if choice == "always" {
-                        self.set_mode("acceptEdits".into());
+                        self.set_option("mode", "acceptEdits".into());
                     }
                     return Some(choice != "no");
                 }
                 AgentRequest::Cancel => return None,
-                AgentRequest::SetOption { value, .. } => self.set_mode(value),
+                AgentRequest::SetOption { id, value } => self.set_option(&id, value),
+                AgentRequest::Prompt(added) => {
+                    self.say(&format!("{} {}", tr("收到补充：", "Noted:"), added.text))
+                }
                 _ => {}
             }
         }
@@ -241,7 +340,7 @@ mod tests {
             }
         };
         let permission = |event: &AgentEvent| matches!(event, AgentEvent::Permission(_));
-        agent.prompt("一".into());
+        agent.prompt("一".to_string());
         let AgentEvent::Permission(request) = until(permission) else {
             unreachable!()
         };
