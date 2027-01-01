@@ -63,7 +63,7 @@ impl Workspace {
     }
 
     /// 会话所在的项目：用户指定的优先，否则是它的工作文件夹。
-    fn project_of(&self, id: &str) -> Option<String> {
+    pub(super) fn project_of(&self, id: &str) -> Option<String> {
         match self.place(id).project {
             Some(key) => Some(key).filter(|key| !key.is_empty()),
             None => self.agent_records.get(id).map(|record| record.cwd.clone()),

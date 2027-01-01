@@ -425,8 +425,22 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let project = self.planned.remove(&self.active);
-        self.new_agent(window, cx);
+        let project = self
+            .planned
+            .remove(&self.active)
+            .or_else(|| self.project_of(&self.active));
+        // 项目是用过的文件夹时，直接在那里开始。
+        let folder = project
+            .as_ref()
+            .filter(|key| self.agent_records.values().any(|r| r.cwd == **key));
+        // 之前开着的空任务可能有没发的内容，不要盖掉。
+        let unused = self.unused(self.agents.keys());
+        if folder.is_some() || unused.is_some_and(|id| self.agents[&id].read(cx).has_draft(cx)) {
+            let id = uuid::Uuid::new_v4().to_string();
+            self.show_agent(id, None, folder.map(PathBuf::from), window, cx);
+        } else {
+            self.new_agent(window, cx);
+        }
         self.agents[&self.active].update(cx, |agent, cx| {
             agent.set_kind(kind, cx);
             agent.set_draft(text, attachments, window, cx);
