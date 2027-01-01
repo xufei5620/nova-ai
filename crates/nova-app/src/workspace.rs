@@ -204,6 +204,7 @@ impl Workspace {
     /// 聊天输入框里的模型选择。选中后所有会话都换过去。
     fn model_menu(&self, cx: &mut Context<Self>) -> ModelMenu {
         let (choose, settings) = (cx.weak_entity(), cx.weak_entity());
+        let drawing = cx.weak_entity();
         ModelMenu {
             models: self.models.clone(),
             choose: Rc::new(move |provider, model, window, cx| {
@@ -211,6 +212,13 @@ impl Workspace {
                     this.settings.update(cx, |settings, cx| {
                         settings.choose(provider, model, window, cx)
                     });
+                    cx.notify();
+                });
+            }),
+            choose_drawing: Rc::new(move |provider, model, _, cx| {
+                let _ = drawing.update(cx, |this, cx| {
+                    this.settings
+                        .update(cx, |settings, _| settings.choose_drawing(provider, model));
                     cx.notify();
                 });
             }),
@@ -681,8 +689,11 @@ impl Workspace {
     ) {
         match event {
             ChatEvent::Sent(session) => self.move_to_top(session, cx),
-            ChatEvent::UseDirect => {
-                let provider = self.models.borrow().active;
+            ChatEvent::UseDirect { drawing } => {
+                let models = self.models.borrow();
+                let drawn = models.drawing().filter(|_| *drawing);
+                let provider = drawn.map_or(models.active, |(provider, _)| provider);
+                drop(models);
                 self.settings.update(cx, |settings, cx| {
                     settings.set_direct(provider, true, window, cx)
                 });

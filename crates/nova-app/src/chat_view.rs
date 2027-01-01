@@ -8,10 +8,11 @@ use std::{
 use futures_util::{FutureExt as _, StreamExt as _};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         clipboard::Clipboard,
         input::{InputEvent, Textarea, TextareaState},
+        menu::{DropdownMenu as _, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
         spinner::Spinner,
         text::{TextView, TextViewState},
@@ -20,7 +21,10 @@ use gpui_kit::{
     *,
 };
 use nova_agents::AgentKind;
-use nova_core::{Attachment, Backend, ChatSession, Message, MessageStatus, Role, SessionEvent, tr};
+use nova_core::{
+    Attachment, AttachmentContent, Backend, ChatSession, Message, MessageStatus, Role,
+    SessionEvent, Shape, tr,
+};
 use nova_store::{SessionSummary, Store};
 
 use crate::{
@@ -38,7 +42,13 @@ const FRAME: Duration = Duration::from_millis(16);
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const TITLE_CHARS: usize = 30;
 
-fn placeholder() -> &'static str {
+fn placeholder(drawing: bool) -> &'static str {
+    if drawing {
+        return tr(
+            "描述想要的图片，每次都会画一张新的",
+            "Describe the picture. Each message draws a new one",
+        );
+    }
     tr(
         "输入消息，Enter 发送，Shift+Enter 换行",
         "Message. Enter sends, Shift+Enter adds a line",
@@ -49,8 +59,10 @@ pub enum ChatEvent {
     /// 用户发出了一条消息。第一条消息决定标题。
     Sent(SessionSummary),
     SaveFailed(String),
-    /// 用户同意当前提供商改为直连。
-    UseDirect,
+    /// 用户同意改为直连。`drawing` 表示是画图用的提供商，否则是聊天用的。
+    UseDirect {
+        drawing: bool,
+    },
     /// 第一次问答后起好了标题。`from` 是之前自动取的标题。
     Titled {
         id: String,
@@ -79,6 +91,9 @@ pub struct ChatView {
     /// 这条回复开始生成的时间。
     started: Instant,
     models: Option<ModelMenu>,
+    /// 下一条消息用来画图，不是聊天。
+    drawing: bool,
+    shape: Shape,
     /// 最后一条回复是因为系统代理用不了才失败的。
     proxy_failed: bool,
     last_saved: Instant,
@@ -105,11 +120,13 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Self {
         let count = messages.len();
+        // 上次在画图的会话，打开后接着画。
+        let drawing = messages.last().is_some_and(has_drawing);
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder(placeholder())
+                .placeholder(placeholder(drawing))
         });
         let subscription = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -125,6 +142,8 @@ impl ChatView {
             reasoning_shown: HashMap::new(),
             started: Instant::now(),
             models: None,
+            drawing,
+            shape: Shape::default(),
             proxy_failed: false,
             last_saved: Instant::now(),
             editing: None,
@@ -146,6 +165,26 @@ impl ChatView {
     pub fn with_models(mut self, models: ModelMenu) -> Self {
         self.models = Some(models);
         self
+    }
+
+    /// 下一条消息会不会用来画图。没有能画图的模型时只能聊天。
+    fn draws(&self) -> bool {
+        self.drawing && self.backend.drawing_model().is_some()
+    }
+
+    fn set_drawing(&mut self, drawing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawing = drawing;
+        self.attachment_error = None;
+        self.input.update(cx, |input, cx| {
+            input.set_placeholder(placeholder(drawing), window, cx)
+        });
+        cx.notify();
+    }
+
+    /// 这条回复是不是画的图，包括没画成的。
+    fn is_drawing(&self, message: &Message) -> bool {
+        let by_drawing_model = |model: &String| self.backend.can_draw(model);
+        has_drawing(message) || message.model.as_ref().is_some_and(by_drawing_model)
     }
 
     /// 填入还没发送的内容。
@@ -189,7 +228,7 @@ impl ChatView {
 
     pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            input.set_placeholder(placeholder(), window, cx)
+            input.set_placeholder(placeholder(self.drawing), window, cx)
         });
         // 按钮文字的长度变了，消息高度可能也变了。
         let count = self.session.messages().len();
@@ -282,6 +321,18 @@ impl ChatView {
         {
             return;
         }
+        let draw = self.draws();
+        if draw && (!self.attachments.is_empty() || text.trim().is_empty()) {
+            self.attachment_error = Some(
+                tr(
+                    "画图暂时只能用文字描述，请先移除附件",
+                    "Drawing only works from text for now. Remove the attachments first",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
         if let Some(index) = self.editing.take() {
             self.truncate(index, cx);
         }
@@ -290,7 +341,7 @@ impl ChatView {
         if !self.session.submit_with(&text, attachments) {
             return;
         }
-        self.session.set_model(self.backend.model());
+        self.set_model(draw);
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.rendered.resize(self.session.messages().len(), None);
@@ -311,7 +362,15 @@ impl ChatView {
         self.save(count - 1, cx);
         cx.emit(ChatEvent::Sent(summary));
 
-        self.start_reply(cx);
+        self.start_reply(draw, cx);
+    }
+
+    fn set_model(&mut self, draw: bool) {
+        self.session.set_model(if draw {
+            self.backend.drawing_model()
+        } else {
+            self.backend.model()
+        });
     }
 
     #[cfg(test)]
@@ -335,16 +394,23 @@ impl ChatView {
     }
 
     pub fn regenerate(&mut self, cx: &mut Context<Self>) {
-        if self.editing.is_some() || crate::update::blocked(cx) || !self.session.regenerate() {
+        let last = self.session.messages().last();
+        // 画的图只能重新画，没有能画图的模型时不要改成聊天，旧的图也留着。
+        let draw = last.is_some_and(|message| self.is_drawing(message));
+        if self.editing.is_some()
+            || (draw && self.backend.drawing_model().is_none())
+            || crate::update::blocked(cx)
+            || !self.session.regenerate()
+        {
             return;
         }
         let index = self.session.messages().len() - 1;
         self.rendered[index] = None;
         self.reasoning_shown.remove(&index);
-        self.session.set_model(self.backend.model());
+        self.set_model(draw);
         self.save(index, cx);
         self.remeasure(index, cx);
-        self.start_reply(cx);
+        self.start_reply(draw, cx);
     }
 
     fn start_edit(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -354,7 +420,9 @@ impl ChatView {
         let message = &self.session.messages()[index];
         let text = message.text.clone();
         self.attachments = message.attachments.clone();
-        self.attachment_error = None;
+        let reply = self.session.messages().get(index + 1);
+        let drawing = reply.is_some_and(|reply| self.is_drawing(reply));
+        self.set_drawing(drawing, window, cx);
         self.editing = Some(index);
         self.input.update(cx, |input, cx| {
             let end = text.len();
@@ -375,9 +443,12 @@ impl ChatView {
     }
 
     /// 为末尾的空回复请求内容。
-    fn start_reply(&mut self, cx: &mut Context<Self>) {
+    fn start_reply(&mut self, draw: bool, cx: &mut Context<Self>) {
         let history = self.session.messages();
-        let mut events = self.backend.start(&history[..history.len() - 1]);
+        let history = &history[..history.len() - 1];
+        let prompt = history.last().filter(|_| draw);
+        let drawn = prompt.and_then(|message| self.backend.draw(&message.text, self.shape));
+        let mut events = drawn.unwrap_or_else(|| self.backend.start(history));
         self.started = Instant::now();
         self.proxy_failed = false;
         // 没有新内容时也要让用时继续走，看得出没有卡住。
@@ -451,7 +522,7 @@ impl ChatView {
             while let Some(event) = events.next().await {
                 match event {
                     SessionEvent::TextDelta(delta) => text.push_str(&delta),
-                    SessionEvent::ReasoningDelta(_) => {}
+                    SessionEvent::ReasoningDelta(_) | SessionEvent::Attachment(_) => {}
                     SessionEvent::Completed => break,
                     SessionEvent::Failed(_) | SessionEvent::ProxyFailed(_) => return,
                 }
@@ -506,6 +577,29 @@ impl ChatView {
         self.scroller.update(cx, |scroller, cx| {
             scroller.remeasure_items(index..index + 1, cx);
         });
+    }
+
+    fn save_drawing(&mut self, attachment: &Attachment, cx: &mut Context<Self>) {
+        let AttachmentContent::Image(_, data) = &attachment.content else {
+            return;
+        };
+        let folder = dirs::picture_dir().or_else(dirs::home_dir);
+        let picked = cx.prompt_for_new_path(&folder.unwrap_or_default(), Some(&attachment.name));
+        let data = data.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let write = cx.background_spawn(async move { std::fs::write(path, &data) });
+            if let Err(error) = write.await {
+                let _ = this.update(cx, |this, cx| {
+                    let reason = tr("图片没有存上", "The image was not saved");
+                    this.attachment_error = Some(format!("{reason}: {error}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn render_message(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -567,6 +661,7 @@ impl ChatView {
         let (note, working) = match &message.status {
             MessageStatus::Streaming => {
                 let step = match (message.text.is_empty(), message.reasoning.is_empty()) {
+                    _ if self.is_drawing(message) => tr("正在画图", "Drawing"),
                     (true, true) => tr("等待回复", "Waiting for a reply"),
                     (true, false) => tr("正在思考", "Thinking"),
                     (false, _) => tr("正在写", "Writing"),
@@ -579,16 +674,20 @@ impl ChatView {
             MessageStatus::Failed(reason) => {
                 (Some(format!("{}: {reason}", tr("出错", "Error"))), false)
             }
-            MessageStatus::Done if message.text.trim().is_empty() => (
-                Some(
-                    tr(
-                        "模型没有返回内容，可以重新生成",
-                        "The model returned nothing. Try regenerating.",
-                    )
-                    .into(),
-                ),
-                false,
-            ),
+            MessageStatus::Done
+                if message.text.trim().is_empty() && message.attachments.is_empty() =>
+            {
+                (
+                    Some(
+                        tr(
+                            "模型没有返回内容，可以重新生成",
+                            "The model returned nothing. Try regenerating.",
+                        )
+                        .into(),
+                    ),
+                    false,
+                )
+            }
             MessageStatus::Done => (None, false),
         };
         let reasoning = (!message.reasoning.is_empty()).then(|| {
@@ -621,7 +720,13 @@ impl ChatView {
         let finished = message.status != MessageStatus::Streaming;
         let last = index + 1 == self.session.messages().len();
         // 失败后换了模型，就不是那个提供商的问题了。
-        let offer = last && finished && self.proxy_failed && message.model == self.backend.model();
+        let drawing = self.is_drawing(message);
+        let model = if drawing {
+            self.backend.drawing_model()
+        } else {
+            self.backend.model()
+        };
+        let offer = last && finished && self.proxy_failed && message.model == model;
         let direct = offer.then(|| {
             div()
                 .p_3()
@@ -653,9 +758,56 @@ impl ChatView {
                     Button::new("use-direct")
                         .small()
                         .label(tr("改为直连并重试", "Connect directly and retry"))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::UseDirect))),
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(ChatEvent::UseDirect { drawing })
+                        })),
                 )
         });
+        let images = message.attachments.iter().enumerate();
+        let images: Vec<_> = images
+            .filter_map(|(at, attachment)| match &attachment.content {
+                AttachmentContent::Image(kind, data) => Some((at, attachment, *kind, data)),
+                AttachmentContent::Text(_) => None,
+            })
+            .collect();
+        let pictures: Vec<_> = images
+            .iter()
+            .map(|(at, attachment, kind, data)| {
+                let image = self.images.image(*kind, data);
+                let attachment = (*attachment).clone();
+                let id = index * 100 + at;
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(self.images.drawn(*kind, data, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                Button::new(("save-image", id))
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(gpui_kit::assets::IconName::Download))
+                                    .label(tr("保存图片", "Save image"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.save_drawing(&attachment, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new(("copy-image", id))
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(gpui_kit::assets::IconName::Copy))
+                                    .label(tr("复制图片", "Copy image"))
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_image(&image))
+                                    }),
+                            ),
+                    )
+            })
+            .collect();
         let actions = finished.then(|| {
             div()
                 .flex()
@@ -669,6 +821,7 @@ impl ChatView {
                             .ghost()
                             .small()
                             .label(tr("重新生成", "Regenerate"))
+                            .disabled(drawing && model.is_none())
                             .on_click(cx.listener(|this, _, _, cx| this.regenerate(cx))),
                     )
                 })
@@ -699,6 +852,7 @@ impl ChatView {
                     }),
             )
             .children(invisible.then(|| SharedString::from(message.text.clone())))
+            .children(pictures)
             .children(note.map(|note| {
                 div()
                     .flex()
@@ -713,6 +867,11 @@ impl ChatView {
             .children(actions)
             .into_any_element()
     }
+}
+
+/// 回复里有模型画的图。用户消息里的图片是附件，不算。
+fn has_drawing(message: &Message) -> bool {
+    message.role == Role::Assistant && !message.attachments.is_empty()
 }
 
 /// 去掉模型爱加的引号、句号和“标题：”。
@@ -776,7 +935,58 @@ impl Render for ChatView {
             }
         });
         left.push(picker.into_any_element());
-        let models = self.models.as_ref().map(ModelMenu::button);
+        let (draws, can_draw) = (self.draws(), self.backend.drawing_model().is_some());
+        left.push(
+            Button::new("draw")
+                .ghost()
+                .small()
+                .icon(Icon::new(gpui_kit::assets::IconName::Image))
+                .label(tr("画图", "Draw"))
+                .tooltip(if can_draw {
+                    tr("按文字描述画一张图", "Draw a picture from a description")
+                } else {
+                    tr(
+                        "已设置的接口里没有能画图的模型",
+                        "None of your services has a model that can draw",
+                    )
+                })
+                .selected(draws)
+                .disabled(!can_draw)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_drawing(!draws, window, cx);
+                    this.focus_input(window, cx);
+                }))
+                .into_any_element(),
+        );
+        let mut models = Vec::new();
+        if draws {
+            let (this, current) = (cx.weak_entity(), self.shape);
+            let shape = Button::new("shape")
+                .ghost()
+                .small()
+                .label(current.label())
+                .tooltip(tr("画面形状", "Picture shape"))
+                .dropdown_caret(true)
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                    Shape::ALL.into_iter().fold(menu, |menu, shape| {
+                        let this = this.clone();
+                        menu.item(
+                            PopupMenuItem::new(shape.label())
+                                .checked(shape == current)
+                                .on_click(move |_, _, cx| {
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.shape = shape;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                    })
+                });
+            models.push(shape.into_any_element());
+            models.extend(self.models.as_ref().and_then(ModelMenu::drawing_button));
+        } else {
+            models.extend(self.models.as_ref().map(ModelMenu::button));
+        }
         let right = models.into_iter().chain([action.into_any_element()]);
         let attached = (!pending.is_empty() || self.attachment_error.is_some()).then(|| {
             div()
@@ -861,7 +1071,8 @@ mod tests {
         AppContext as _, Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _,
     };
     use nova_core::{
-        Backend, EventSender, EventStream, Message, MessageStatus, SessionEvent, event_channel,
+        Attachment, Backend, EventSender, EventStream, Message, MessageStatus, SessionEvent, Shape,
+        event_channel,
     };
     use nova_store::{SessionSummary, Store};
 
@@ -875,6 +1086,15 @@ mod tests {
     impl Backend for ManualBackend {
         fn model(&self) -> Option<String> {
             Some("测试模型".into())
+        }
+
+        fn drawing_model(&self) -> Option<String> {
+            Some("画图模型".into())
+        }
+
+        fn draw(&self, prompt: &str, shape: Shape) -> Option<EventStream> {
+            let request = format!("画 {shape:?}：{prompt}");
+            Some(self.start(&[Message::user(request)]))
         }
 
         fn start(&self, history: &[Message]) -> EventStream {
@@ -998,6 +1218,55 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn draws_saves_and_redraws(cx: &mut TestAppContext) {
+        let Fixture {
+            window,
+            view,
+            backend,
+            store,
+        } = open(Vec::new(), cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("draw", cx);
+        })
+        .unwrap();
+        type_and_enter(window, "一只猫", cx);
+        assert_eq!(backend.0.borrow()[0].0, [Message::user("画 Auto：一只猫")]);
+        let image = Attachment::generated(b"\x89PNG\r\n\x1a\n".to_vec()).unwrap();
+        backend.emit(SessionEvent::Attachment(image.clone()));
+        backend.emit(SessionEvent::Completed);
+        settle(cx);
+        cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let drawn = Message {
+            attachments: vec![image],
+            model: Some("画图模型".into()),
+            ..Message::assistant("")
+        };
+        assert_eq!(saved(&store), [Message::user("一只猫"), drawn]);
+
+        // 关掉画图后，重新生成上一张仍然是画图，新消息则是聊天。
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("draw", cx);
+        })
+        .unwrap();
+        view.update(cx, |view, cx| view.regenerate(cx));
+        assert_eq!(
+            backend.0.borrow().last().unwrap().0,
+            [Message::user("画 Auto：一只猫")]
+        );
+        backend.emit(SessionEvent::Failed("断网".into()));
+        settle(cx);
+        type_and_enter(window, "谢谢", cx);
+        assert_eq!(backend.0.borrow().last().unwrap().0.len(), 3);
+        view.read_with(cx, |view, _| {
+            let last = view.session.messages().last().unwrap();
+            assert_eq!(last.model.as_deref(), Some("测试模型"));
+        });
+    }
+
+    #[gpui_kit::test]
     fn reasoning_is_collapsed_until_clicked(cx: &mut TestAppContext) {
         let mut reply = Message::assistant("答");
         reply.reasoning = "想".into();
@@ -1060,7 +1329,10 @@ mod tests {
         let seen = asked.clone();
         cx.update(|cx| {
             cx.subscribe(&view, move |_, event, _| {
-                seen.set(matches!(event, super::ChatEvent::UseDirect));
+                seen.set(matches!(
+                    event,
+                    super::ChatEvent::UseDirect { drawing: false }
+                ));
             })
             .detach()
         });
