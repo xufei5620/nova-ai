@@ -21,6 +21,8 @@ pub enum AgentEvent {
         id: String,
         options: Vec<ConfigOption>,
         context_lost: bool,
+        /// 工作途中补充的话能马上看到。不能的会等这一轮结束再发。
+        steering: bool,
     },
     LoginRequired(Vec<LoginMethod>),
     /// 在浏览器里登录完成，需要重新连接。

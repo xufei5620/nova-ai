@@ -70,7 +70,13 @@ fn resume_text() -> &'static str {
     tr("继续", "Continue")
 }
 
-fn placeholder(running: bool) -> &'static str {
+fn placeholder(running: bool, steering: bool) -> &'static str {
+    if running && !steering {
+        return tr(
+            "可以先发下一条，它做完这一轮就看",
+            "Send the next message now. It reads it after this turn",
+        );
+    }
     if running {
         return tr(
             "可以随时补充要求，它会边做边看",
@@ -246,7 +252,9 @@ pub struct AgentView {
     show_changes: bool,
     input: Entity<TextareaState>,
     /// 输入框里的提示是不是工作期间的那一句。
-    hinted: bool,
+    hinted: (bool, bool),
+    /// 工作途中能不能马上看到补充的话。不能的会等这一轮结束。
+    steering: bool,
     attached: Vec<Attached>,
     attach_error: Option<SharedString>,
     images: ImageCache,
@@ -271,7 +279,7 @@ impl AgentView {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder(placeholder(false))
+                .placeholder(placeholder(false, true))
         });
         let changes = cx.new(ChangesView::new);
         let subscriptions = [
@@ -355,7 +363,8 @@ impl AgentView {
             changes_error: None,
             show_changes: false,
             input,
-            hinted: false,
+            hinted: (false, true),
+            steering: true,
             attached: Vec::new(),
             attach_error: None,
             images: ImageCache::default(),
@@ -379,7 +388,7 @@ impl AgentView {
 
     pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            input.set_placeholder(placeholder(self.running), window, cx)
+            input.set_placeholder(placeholder(self.running, self.steering), window, cx)
         });
         self.changes.update(cx, |_, cx| cx.notify());
         let count = self.log.entries().len();
@@ -1016,7 +1025,9 @@ impl AgentView {
                 id,
                 options,
                 context_lost,
+                steering,
             } => {
+                self.steering = steering;
                 self.options = options;
                 self.save_options();
                 self.broken = false;
@@ -2910,10 +2921,11 @@ impl AgentView {
 impl Render for AgentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_question(window, cx);
-        if self.hinted != self.running {
-            self.hinted = self.running;
+        let hint = (self.running, self.steering);
+        if self.hinted != hint {
+            self.hinted = hint;
             self.input.update(cx, |input, cx| {
-                input.set_placeholder(placeholder(self.running), window, cx)
+                input.set_placeholder(placeholder(self.running, self.steering), window, cx)
             });
         }
         let wide = window.viewport_size().width >= SIDE_BY_SIDE;
@@ -2963,7 +2975,9 @@ mod tests {
     use nova_store::Store;
     use tokio::sync::mpsc;
 
-    use super::{AgentEventKind, AgentHost, AgentView, Attached, FRAME, Source, Worker};
+    use super::{
+        AgentEventKind, AgentHost, AgentView, Attached, FRAME, Source, Worker, placeholder,
+    };
 
     type Connection = (
         mpsc::UnboundedReceiver<AgentRequest>,
@@ -3102,6 +3116,7 @@ mod tests {
             id: "remote".into(),
             options: Vec::new(),
             context_lost: false,
+            steering: true,
         }
     }
 
@@ -3298,6 +3313,20 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn says_when_an_addition_has_to_wait(cx: &mut TestAppContext) {
+        let f = Fixture::new("waits", cx);
+        let mut event = ready();
+        if let AgentEvent::Ready { steering, .. } = &mut event {
+            *steering = false;
+        }
+        f.emit(event, cx);
+        f.submit("开始", cx);
+        f.view.read_with(cx, |view, _| {
+            assert!(placeholder(view.running, view.steering).contains("这一轮"));
+        });
+    }
+
+    #[gpui_kit::test]
     fn continues_after_a_failure_halfway(cx: &mut TestAppContext) {
         let f = Fixture::new("retry", cx);
         f.emit(ready(), cx);
@@ -3346,6 +3375,7 @@ mod tests {
                 id: "remote".into(),
                 options,
                 context_lost: false,
+                steering: true,
             },
             cx,
         );
@@ -3436,6 +3466,7 @@ mod tests {
                     option("collaboration_mode", "default", &["default", "plan"]),
                 ],
                 context_lost: false,
+                steering: true,
             },
             cx,
         );
