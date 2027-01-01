@@ -28,6 +28,7 @@ pub fn connect_demo(cwd: PathBuf) -> (AgentHandle, UnboundedReceiver<AgentEvent>
             id: "demo".into(),
             options: demo.options(),
             context_lost: false,
+            steering: true,
         });
         demo.emit(AgentEvent::Commands(demo.commands()));
         while let Some(request) = inbox.blocking_recv() {

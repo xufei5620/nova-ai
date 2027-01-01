@@ -21,11 +21,15 @@ use gpui_kit::{
 };
 use nova_agents::AgentKind;
 use nova_core::{Attachment, Backend, ChatSession, Message, MessageStatus, Role, SessionEvent, tr};
-use nova_store::{SessionSummary, Store};
+use nova_store::{Project, SessionSummary, Store};
 
 use crate::{
+    agent::Downloads,
     attachments::{ImageCache, Source, from_clipboard},
-    composer::{Worker, composer, send_button, stop_button, worker_picker},
+    composer::{
+        PlaceChoice, Worker, composer, folder_project, place_picker, send_button, stop_button,
+        worker_picker,
+    },
     handoff,
     model_menu::ModelMenu,
     reply_text::shown,
@@ -41,8 +45,8 @@ const TITLE_CHARS: usize = 30;
 
 fn placeholder() -> &'static str {
     tr(
-        "输入消息，Enter 发送，Shift+Enter 换行",
-        "Message. Enter sends, Shift+Enter adds a line",
+        "想问什么，想做什么，都可以写在这里",
+        "Ask anything, or say what you need",
     )
 }
 
@@ -64,7 +68,12 @@ pub enum ChatEvent {
         text: String,
         attachments: Vec<Attachment>,
     },
+    /// 发第一条消息之前，用户选了在哪里做。
+    ChoosePlace(Option<Project>),
 }
+
+/// 有哪些项目可以选。
+pub type Projects = Rc<dyn Fn(&App) -> Vec<Project>>;
 
 impl EventEmitter<ChatEvent> for ChatView {}
 
@@ -80,6 +89,10 @@ pub struct ChatView {
     /// 这条回复开始生成的时间。
     started: Instant,
     models: Option<ModelMenu>,
+    projects: Option<Projects>,
+    /// 发出第一条消息后会放进的项目。
+    project: Option<Project>,
+    downloads: Option<Entity<Downloads>>,
     /// 最后一条回复是因为系统代理用不了才失败的。
     proxy_failed: bool,
     last_saved: Instant,
@@ -143,6 +156,9 @@ impl ChatView {
             reasoning_shown: HashMap::new(),
             started: Instant::now(),
             models: None,
+            projects: None,
+            project: None,
+            downloads: None,
             proxy_failed: false,
             last_saved: Instant::now(),
             editing: None,
@@ -174,6 +190,49 @@ impl ChatView {
         self
     }
 
+    /// 新对话可以选项目，也能看到正在后台准备什么。
+    pub fn with_projects(
+        mut self,
+        projects: Projects,
+        downloads: Entity<Downloads>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        self.projects = Some(projects);
+        cx.observe(&downloads, |_, _, cx| cx.notify()).detach();
+        self.downloads = Some(downloads);
+        self
+    }
+
+    pub fn set_project(&mut self, project: Option<Project>, cx: &mut Context<Self>) {
+        self.project = project;
+        cx.notify();
+    }
+
+    fn choose_place(&mut self, place: PlaceChoice, cx: &mut Context<Self>) {
+        match place {
+            PlaceChoice::Project(project) => cx.emit(ChatEvent::ChoosePlace(Some(project))),
+            PlaceChoice::Nowhere => cx.emit(ChatEvent::ChoosePlace(None)),
+            PlaceChoice::PickFolder => {
+                let picked = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: None,
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(Some(paths))) = picked.await
+                        && let Some(path) = paths.first()
+                    {
+                        let project = folder_project(path);
+                        let _ =
+                            this.update(cx, |_, cx| cx.emit(ChatEvent::ChoosePlace(Some(project))));
+                    }
+                })
+                .detach();
+            }
+        }
+    }
+
     /// 填入还没发送的内容。
     pub fn set_draft(
         &mut self,
@@ -203,7 +262,7 @@ impl ChatView {
         write(&requests, reply, &[])
     }
 
-    fn switch_to(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn switch_to(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
         let mut text = self.input.read(cx).value().to_string();
         if !self.session.messages().is_empty() {
             text = self
@@ -261,6 +320,8 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| {
                 for result in results {
                     match result {
+                        // 同一个文件拖两次只留一份。
+                        Ok(attachment) if this.attachments.contains(&attachment) => {}
                         Ok(attachment) => this.attachments.push(attachment),
                         Err(error) => this.attachment_error = Some(error.into()),
                     }
@@ -855,7 +916,20 @@ impl Render for ChatView {
             .appearance(false)
             .aria_label(tr("消息", "Message"))
             .on_paste(move |item, _, cx| paste_view.update(cx, |this, cx| this.paste(item, cx)));
-        let input = composer(attached, input, left, right.collect(), cx);
+        let place = self.projects.clone().filter(|_| fresh).map(|projects| {
+            let this = cx.weak_entity();
+            place_picker(
+                self.project.clone(),
+                true,
+                move |cx| projects(cx),
+                move |place, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.choose_place(place, cx));
+                },
+            )
+        });
+        let downloads = self.downloads.as_ref().filter(|_| fresh);
+        let downloads = downloads.and_then(|downloads| Downloads::render_line(downloads, cx));
+        let input = composer(place, attached, input, left, right.collect(), cx);
         let toggle = if aside {
             None
         } else {
@@ -927,7 +1001,8 @@ impl Render for ChatView {
                             ),
                     )
             }))
-            .child(div().w_full().max_w(px(760.)).mx_auto().p_4().child(input));
+            .child(div().w_full().max_w(px(760.)).mx_auto().p_4().child(input))
+            .children(downloads);
         if aside {
             return conversation.into_any_element();
         }
