@@ -1,0 +1,48 @@
+name: Tools live (temporary)
+on:
+  push:
+    branches: [claude/project-thread-rlokro]
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: |
+          function Say($title, $text) {
+            $text = ($text | Out-String).Trim(); $text = $text.Substring([Math]::Max(0, $text.Length - 3500))
+            $text = $text.Replace('%','%25').Replace("`r",'').Replace("`n",'%0A')
+            Write-Output "::notice title=$title::$text"
+          }
+          cargo build -q -p nova-tools --example tools
+          $t = 'target\debug\examples\tools.exe'
+          Say before (& $t status 2>&1)
+          Stop-Service InstallService -Force -ErrorAction Ignore
+          Set-Service InstallService -StartupType Disabled -ErrorAction Ignore
+          Say store ((Get-Service InstallService | Format-List Status,StartType | Out-String) + (Get-CimInstance Win32_OperatingSystem).Caption)
+          foreach ($tool in 'claude','codex','chatgpt') {
+            $time = Measure-Command { $script:out = & $t install $tool 2>&1 }
+            Say "install $tool" (($out | Out-String) + $time.TotalSeconds)
+          }
+          Say after (& $t status 2>&1)
+          Say again (& $t install chatgpt 2>&1)
+          foreach ($tool in 'claude','codex','chatgpt') { Say "update $tool" (& $t update $tool 2>&1) }
+          Say open (& $t open chatgpt 2>&1)
+          Say processes (Get-Process | Where-Object Path -match 'OpenAI|ChatGPT|Codex' | Select-Object Name,Path | Format-Table -AutoSize -Wrap | Out-String -Width 300)
+          Say home (Get-ChildItem $HOME\.codex -ErrorAction Ignore | Select-Object Name | Out-String)
+          $env:NOVA_TOOLS_URL = 'http://127.0.0.1:9'; $env:NOVA_TOOLS_KEY = 'sk-nova'; $env:NOVA_TOOLS_LANGUAGE = 'zh-CN'
+          Say "nova while open" (& $t nova codex 2>&1)
+          Get-Process | Where-Object Path -match 'OpenAI' | Stop-Process -Force -ErrorAction Ignore; Start-Sleep 3
+          Say nova (& $t nova codex 2>&1)
+          Say config ((Get-Content $HOME\.codex\config.toml) -join "`n")
+          Say "nova status" (& $t status 2>&1)
+          & $t open chatgpt | Out-Null; Start-Sleep 5
+          Say "config after open" ((Get-Content $HOME\.codex\config.toml) -join "`n")
+          Get-Process | Where-Object Path -match 'OpenAI' | Stop-Process -Force -ErrorAction Ignore; Start-Sleep 3
+          Remove-Item Env:NOVA_TOOLS_LANGUAGE
+          Say keep (& $t keep codex 2>&1)
+          Say "config after keep" ((Get-Content $HOME\.codex\config.toml -ErrorAction Ignore) -join "`n")
+          exit 0
