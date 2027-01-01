@@ -234,8 +234,21 @@ impl Workspace {
     ) {
         let mut place = self.place(id);
         change(&mut place);
-        drop(self.store.set_place(id, place.clone()));
+        let saved = self.store.set_place(id, place.clone());
         self.sidebar.places.insert(id.into(), place);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(error)) = saved.await {
+                let _ = this.update(cx, |this, cx| {
+                    let title = tr(
+                        "侧边栏的改动没有保存成功",
+                        "The sidebar change was not saved",
+                    );
+                    this.notice = Some(format!("{title}: {error}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -1002,25 +1015,30 @@ impl Workspace {
             }
             if !sections.archived.is_empty() {
                 let open = self.sidebar.show_archived;
-                let label = tr("已归档", "Archived");
-                list.push(
-                    Button::new("archived")
-                        .ghost()
-                        .small()
-                        .mt_2()
-                        .justify_start()
-                        .icon(if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .label(format!("{label} ({})", sections.archived.len()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar.show_archived = !this.sidebar.show_archived;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                );
+                let count = sections.archived.len();
+                let icon = Icon::new(match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                });
+                let archived = Button::new("archived")
+                    .ghost()
+                    .small()
+                    .mt_2()
+                    .text_color(muted)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_xs()
+                            .child(format!("{} ({count})", tr("已归档", "Archived")))
+                            .child(icon.xsmall()),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar.show_archived = !this.sidebar.show_archived;
+                        cx.notify();
+                    }));
+                list.push(div().flex().child(archived).into_any_element());
                 if open {
                     list.extend(self.render_sessions(&sections.archived, cx));
                 }
