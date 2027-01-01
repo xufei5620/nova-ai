@@ -50,13 +50,13 @@ type ReadProgress = Rc<dyn Fn(&App) -> Progress>;
 /// 主对话的近况，写成一段给 AI 看的文字。
 pub type Recap = Rc<dyn Fn(&App) -> String>;
 
-type UseDirect = Rc<dyn Fn(&mut Window, &mut App)>;
+type UseDirect = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
 /// 侧边聊天用的模型，所有会话共用。
 pub struct SideChats {
     pub backend: Rc<dyn Backend>,
     pub models: ModelMenu,
-    /// 系统代理用不了时改为直连。
+    /// 系统代理用不了时改为直连。参数表示是不是画图时失败的。
     pub use_direct: UseDirect,
 }
 
@@ -405,10 +405,10 @@ impl SidePanel {
                 .beside(recap)
         });
         cx.subscribe_in(&chat, window, |_, chat, event, window, cx| {
-            if let ChatEvent::UseDirect = event {
+            if let ChatEvent::UseDirect { drawing } = event {
                 let shared = cx.try_global::<SideChats>();
                 if let Some(use_direct) = shared.map(|shared| shared.use_direct.clone()) {
-                    use_direct(window, cx);
+                    use_direct(*drawing, window, cx);
                     chat.update(cx, |chat, cx| chat.regenerate(cx));
                 }
             }

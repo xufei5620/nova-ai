@@ -22,6 +22,7 @@ type OpenSettings = Rc<dyn Fn(&mut Window, &mut App)>;
 pub struct ModelMenu {
     pub models: SharedModels,
     pub choose: Choose,
+    pub choose_drawing: Choose,
     pub open_settings: OpenSettings,
 }
 
@@ -39,7 +40,11 @@ impl ModelMenu {
             .ready
             .iter()
             .map(|(provider, config)| {
-                let mut names = models.available.get(provider).cloned().unwrap_or_default();
+                let mut names = models
+                    .available
+                    .get(provider)
+                    .map(|list| list.chat.clone())
+                    .unwrap_or_default();
                 let chosen = config.model().to_string();
                 if !names.contains(&chosen) {
                     names.insert(0, chosen.clone());
@@ -87,5 +92,37 @@ impl ModelMenu {
                 )
             })
             .into_any_element()
+    }
+
+    /// 画图用的模型。不影响聊天用的模型。
+    pub fn drawing_button(&self) -> Option<AnyElement> {
+        let models = self.models.borrow();
+        let (active, current) = models.drawing()?;
+        let choices = Rc::new(models.drawing_models());
+        let choose = self.choose_drawing.clone();
+        let button = Button::new("drawing-model")
+            .ghost()
+            .small()
+            .icon(active.icon())
+            .label(current.clone())
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                let mut menu = menu.scrollable(true).max_h(px(360.));
+                for (provider, names) in choices.iter() {
+                    menu = menu.label(provider.label());
+                    for name in names {
+                        let (choose, provider, model) = (choose.clone(), *provider, name.clone());
+                        menu = menu.item(
+                            PopupMenuItem::new(name.clone())
+                                .checked(provider == active && *name == current)
+                                .on_click(move |_, window, cx| {
+                                    choose(provider, &model, window, cx)
+                                }),
+                        );
+                    }
+                }
+                menu
+            });
+        Some(button.into_any_element())
     }
 }
