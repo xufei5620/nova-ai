@@ -1,0 +1,156 @@
+use crate::SessionEvent;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageStatus {
+    Streaming,
+    Done,
+    Stopped,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub role: Role,
+    pub text: String,
+    pub status: MessageStatus,
+}
+
+impl Message {
+    pub fn user(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::User,
+            text: text.into(),
+            status: MessageStatus::Done,
+        }
+    }
+
+    pub fn assistant(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::Assistant,
+            text: text.into(),
+            status: MessageStatus::Done,
+        }
+    }
+}
+
+/// 一段对话。同一时间最多有一条正在生成的回复，且总在末尾。
+#[derive(Debug, Default)]
+pub struct ChatSession {
+    messages: Vec<Message>,
+}
+
+impl ChatSession {
+    pub fn with_history(messages: Vec<Message>) -> Self {
+        Self { messages }
+    }
+
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.messages
+            .last()
+            .is_some_and(|m| m.status == MessageStatus::Streaming)
+    }
+
+    /// 加入用户消息和一条空的回复。空白内容或正在生成时不接受，返回 `false`。
+    pub fn submit(&mut self, text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() || self.is_streaming() {
+            return false;
+        }
+        self.messages.push(Message::user(text));
+        self.messages.push(Message {
+            role: Role::Assistant,
+            text: String::new(),
+            status: MessageStatus::Streaming,
+        });
+        true
+    }
+
+    /// 应用后端事件。停止之后才到的事件会被忽略。
+    pub fn apply(&mut self, event: SessionEvent) {
+        let Some(message) = self.streaming_mut() else {
+            return;
+        };
+        match event {
+            SessionEvent::TextDelta(delta) => message.text.push_str(&delta),
+            SessionEvent::Completed => message.status = MessageStatus::Done,
+            SessionEvent::Failed(reason) => message.status = MessageStatus::Failed(reason),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(message) = self.streaming_mut() {
+            message.status = MessageStatus::Stopped;
+        }
+    }
+
+    fn streaming_mut(&mut self) -> Option<&mut Message> {
+        self.messages
+            .last_mut()
+            .filter(|m| m.status == MessageStatus::Streaming)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_into_the_last_message() {
+        let mut session = ChatSession::default();
+        assert!(session.submit("  你好  "));
+        session.apply(SessionEvent::TextDelta("你".into()));
+        session.apply(SessionEvent::TextDelta("好！".into()));
+        assert!(session.is_streaming());
+        session.apply(SessionEvent::Completed);
+        assert_eq!(
+            session.messages(),
+            [Message::user("你好"), Message::assistant("你好！")]
+        );
+    }
+
+    #[test]
+    fn rejects_blank_and_concurrent_submits() {
+        let mut session = ChatSession::default();
+        assert!(!session.submit(" \n"));
+        assert!(session.submit("一"));
+        assert!(!session.submit("二"));
+        assert_eq!(session.messages().len(), 2);
+    }
+
+    #[test]
+    fn ignores_events_after_stop() {
+        let mut session = ChatSession::default();
+        session.submit("一");
+        session.apply(SessionEvent::TextDelta("部分".into()));
+        session.stop();
+        session.apply(SessionEvent::TextDelta("迟到".into()));
+        session.apply(SessionEvent::Completed);
+        let last = session.messages().last().unwrap();
+        assert_eq!(
+            (last.text.as_str(), &last.status),
+            ("部分", &MessageStatus::Stopped)
+        );
+        assert!(session.submit("二"));
+    }
+
+    #[test]
+    fn failure_keeps_partial_text() {
+        let mut session = ChatSession::default();
+        session.submit("一");
+        session.apply(SessionEvent::TextDelta("部分".into()));
+        session.apply(SessionEvent::Failed("断网".into()));
+        let last = session.messages().last().unwrap();
+        assert_eq!(last.text, "部分");
+        assert_eq!(last.status, MessageStatus::Failed("断网".into()));
+    }
+}
