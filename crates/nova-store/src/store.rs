@@ -73,8 +73,9 @@ impl Store {
     pub fn create_session(&self, session: SessionSummary) -> oneshot::Receiver<Result<(), Error>> {
         self.run(move |db| {
             db.execute(
-                "INSERT OR IGNORE INTO sessions (id, title, updated)
-                 VALUES (?1, ?2, (SELECT COALESCE(MAX(updated), 0) + 1 FROM sessions))",
+                "INSERT OR IGNORE INTO sessions (id, title, updated, used)
+                 VALUES (?1, ?2, (SELECT COALESCE(MAX(updated), 0) + 1 FROM sessions),
+                         unixepoch())",
                 params![session.id, session.title],
             )?;
             Ok(())
@@ -130,8 +131,8 @@ impl Store {
                 )?;
             }
             tx.execute(
-                "UPDATE sessions SET updated = (SELECT MAX(updated) + 1 FROM sessions)
-                 WHERE id = ?1",
+                "UPDATE sessions SET updated = (SELECT MAX(updated) + 1 FROM sessions),
+                     used = unixepoch() WHERE id = ?1",
                 params![session],
             )?;
             tx.commit()
@@ -327,6 +328,11 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
              CREATE TABLE projects (key TEXT PRIMARY KEY, name TEXT NOT NULL);
              PRAGMA user_version = 5;",
         )?;
+        tx.commit()?;
+    }
+    if version < 6 {
+        let tx = db.transaction()?;
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN used INTEGER; PRAGMA user_version = 6;")?;
         tx.commit()?;
     }
     Ok(())

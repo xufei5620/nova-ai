@@ -1,3 +1,4 @@
+mod selection;
 mod sidebar;
 
 use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
@@ -118,6 +119,18 @@ impl Workspace {
         };
         this.new_chat(window, cx);
         this.load_sessions(cx);
+        // 侧边栏里“几分钟前”要跟着时间变。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(60))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
         this
     }
 
@@ -228,11 +241,17 @@ impl Workspace {
         let sessions = self.store.sessions();
         let (places, projects) = (self.store.places(), self.store.projects());
         let collapsed = self.store.setting(sidebar::COLLAPSED);
+        let (closed, sort) = (
+            self.store.setting(sidebar::CLOSED),
+            self.store.setting(sidebar::SORT),
+        );
         cx.spawn(async move |this, cx| {
             let records = records.await;
             let places = places.await.ok().and_then(Result::ok);
             let projects = projects.await.ok().and_then(Result::ok);
             let collapsed = collapsed.await.ok().and_then(Result::ok).flatten();
+            let closed = closed.await.ok().and_then(Result::ok).flatten();
+            let sort = sort.await.ok().and_then(Result::ok).flatten();
             let Ok(result) = sessions.await else { return };
             let _ = this.update(cx, |this, cx| {
                 for (id, place) in places.unwrap_or_default() {
@@ -240,6 +259,12 @@ impl Workspace {
                 }
                 this.sidebar.projects = projects.unwrap_or_default();
                 this.sidebar.collapsed = collapsed.as_deref() == Some("true");
+                this.sidebar.closed = closed
+                    .iter()
+                    .flat_map(|keys| keys.lines())
+                    .map(Into::into)
+                    .collect();
+                this.sidebar.by_name = sort.as_deref() == Some(sidebar::BY_NAME);
                 // 先认出智能体会话，否则点开时会被当成普通聊天。
                 let result = match records {
                     Ok(Ok(records)) => {
@@ -413,7 +438,15 @@ impl Workspace {
             }
             None => self.new_chat(window, cx),
         }
-        self.planned.insert(self.active.clone(), key.into());
+        self.plan_project(Some(key.into()));
+    }
+
+    /// 给还没发消息的会话指定项目，发出第一条时归进去。
+    pub fn plan_project(&mut self, key: Option<String>) {
+        match key {
+            Some(key) => drop(self.planned.insert(self.active.clone(), key)),
+            None => drop(self.planned.remove(&self.active)),
+        }
     }
 
     /// 改由 Claude Code 或 Codex 来做，带上已经输入的内容。
@@ -653,6 +686,8 @@ impl Workspace {
         let entry = known.map(|index| self.sessions.remove(index));
         self.sessions
             .insert(0, entry.unwrap_or_else(|| session.clone()));
+        let place = self.sidebar.places.entry(session.id.clone()).or_default();
+        place.used = Some(sidebar::now());
         if let Some(key) = self.planned.remove(&session.id) {
             self.change_place(&session.id, |place| place.project = Some(key), cx);
         }
@@ -1093,7 +1128,7 @@ mod tests {
         assert_eq!(layout(&view, cx), expected);
         click(window.into(), "collapse-sidebar", cx);
         // 重新打开后还在原来的位置，侧边栏也还是收起的。
-        let (window, view) = open(store, cx);
+        let (window, view) = open(store.clone(), cx);
         wait(cx, |cx| {
             view.read_with(cx, |view, _| view.sessions.len() == 3)
         });
@@ -1105,5 +1140,30 @@ mod tests {
             layout(&view, cx),
             (vec![], ids(&["chat"]), ids(&["task"]), ids(&["other"]))
         );
+
+        // 收起的分区和排序方式重新打开后还在；选中的会话一起移动。
+        click(window.into(), "@recent", cx);
+        view.update(cx, |view, cx| {
+            view.sidebar.selected = Some(Vec::new());
+            cx.notify();
+        });
+        click(window.into(), "session-task", cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.sidebar.selected, Some(vec!["task".into()]));
+            view.change_selected(|place| place.archived = true, cx);
+            assert!(view.sidebar.selected.is_none());
+            assert_eq!(view.sections(cx).archived, ids(&["task", "other"]));
+            view.set_by_name(true, cx);
+            view.change_place("other", |place| place.archived = false, cx);
+            assert_eq!(view.sections(cx).recent, ids(&["chat", "other"]));
+        });
+        let (_, view) = open(store.clone(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 3)
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.sidebar.closed, ["@recent"]);
+            assert_eq!(view.sections(cx).recent, ids(&["chat", "other"]));
+        });
     }
 }
