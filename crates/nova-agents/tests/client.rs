@@ -129,6 +129,14 @@ fn fake_agent() {
 }
 
 fn start(scenario: &str, resume: Option<&str>) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
+    start_kind(AgentKind::Claude, scenario, resume)
+}
+
+fn start_kind(
+    kind: AgentKind,
+    scenario: &str,
+    resume: Option<&str>,
+) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
     let command = AgentCommand {
         program: std::env::current_exe().unwrap(),
         args: ["fake_agent", "--exact", "--ignored", "--nocapture"]
@@ -142,7 +150,7 @@ fn start(scenario: &str, resume: Option<&str>) -> (AgentHandle, UnboundedReceive
             .map(|(category, value)| (category.into(), value.into()))
             .to_vec(),
     };
-    connect(AgentKind::Claude, command, std::env::temp_dir(), start)
+    connect(kind, command, std::env::temp_dir(), start)
 }
 
 fn next(events: &mut UnboundedReceiver<AgentEvent>) -> AgentEvent {
@@ -184,6 +192,37 @@ fn asks_before_acting_and_reports_the_turn() {
         panic!("应更新工具");
     };
     assert_eq!(tool.status, Some(ToolStatus::Completed));
+    assert_eq!(next(&mut events), AgentEvent::TurnEnded(TurnEnd::Done));
+}
+
+/// 没有权限方式的工具由 Nova 代管，设置不发给对方，默认每次都问。
+#[test]
+fn nova_decides_for_tools_without_modes() {
+    let (agent, mut events) = start_kind(AgentKind::Grok, "locked", None);
+    agent.prompt("一".to_string());
+    let AgentEvent::Ready { options, .. } = next(&mut events) else {
+        panic!("应先就绪");
+    };
+    assert_eq!(options[0].category, "mode");
+    assert_eq!(options[0].current, "acceptEdits");
+    assert_eq!(next(&mut events), AgentEvent::TurnStarted);
+    next(&mut events);
+    let AgentEvent::Permission(request) = next(&mut events) else {
+        panic!("说不清改什么文件时仍要询问");
+    };
+    agent.answer(request.key, Some("yes".into()));
+    next(&mut events);
+    assert_eq!(next(&mut events), AgentEvent::TurnEnded(TurnEnd::Done));
+
+    agent.set_option("mode".into(), "bypassPermissions".into());
+    let AgentEvent::Options(options) = next(&mut events) else {
+        panic!("应更新选项");
+    };
+    assert_eq!(options[0].current, "bypassPermissions");
+    agent.prompt("二".to_string());
+    assert_eq!(next(&mut events), AgentEvent::TurnStarted);
+    next(&mut events);
+    assert!(matches!(next(&mut events), AgentEvent::Tool(_)));
     assert_eq!(next(&mut events), AgentEvent::TurnEnded(TurnEnd::Done));
 }
 

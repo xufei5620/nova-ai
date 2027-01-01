@@ -10,7 +10,8 @@ use std::{
 use nova_core::tr;
 
 use crate::{
-    AgentKind,
+    AgentKind, guard,
+    kind::GUARD,
     node::{self, Node, PROBE_TIMEOUT, find_program, parse_version},
     process, proxy,
 };
@@ -68,9 +69,33 @@ fn install_dir(kind: AgentKind, root: &Path, slim: bool) -> PathBuf {
 
 fn entry(kind: AgentKind, dir: &Path) -> PathBuf {
     let tool = kind.tool();
+    if tool.native {
+        let suffix = env::consts::EXE_SUFFIX;
+        return dir.join(format!("{}{suffix}", kind.key()));
+    }
+    packed(kind, dir)
+}
+
+/// 包里的脚本，或还没解压的程序。
+fn packed(kind: AgentKind, dir: &Path) -> PathBuf {
+    let tool = kind.tool();
     dir.join("node_modules")
         .join(tool.package)
         .join(tool.script)
+}
+
+/// 启动参数，其中规则文件的位置换成实际的。规则没写好时返回错误，不能启动。
+fn arguments(kind: AgentKind, dir: &Path) -> io::Result<Vec<OsString>> {
+    let guard = guard::prepare(kind, dir)?;
+    Ok(kind
+        .tool()
+        .args
+        .iter()
+        .map(|arg| match &guard {
+            Some(path) if *arg == GUARD => path.into(),
+            _ => arg.into(),
+        })
+        .collect())
 }
 
 /// 检查能否启动。会运行外部程序，不要在界面线程上调用。`root` 是存放适配器的文件夹。
@@ -80,19 +105,28 @@ pub fn check(kind: AgentKind, root: &Path) -> Setup {
     let full = entry(kind, &install_dir(kind, root, false));
     let slim = entry(kind, &install_dir(kind, root, true));
     let cli = (!full.is_file()).then(|| installed_cli(kind)).flatten();
-    if let Some(node) = &node {
-        let command = |script: PathBuf| AgentCommand {
+    let args = arguments_if_installed(kind, root, &full);
+    if let (true, Some(args)) = (tool.native, &args) {
+        // 没有 Node.js 时只是 PATH 里少了它，不影响运行。
+        let node = node.as_ref().map_or(&full, |node| &node.program);
+        return Setup::Ready(AgentCommand {
+            program: full.clone(),
+            args: args.clone(),
+            env: tool_environment(kind, node),
+        });
+    }
+    if let (false, Some(node)) = (tool.native, &node) {
+        let command = |script: PathBuf, args: Vec<OsString>| AgentCommand {
             program: node.program.clone(),
-            args: iter::once(script.into())
-                .chain(tool.args.iter().map(Into::into))
-                .collect(),
-            env: environment(&node.program),
+            args: iter::once(script.into()).chain(args).collect(),
+            env: tool_environment(kind, &node.program),
         };
-        if full.is_file() {
-            return Setup::Ready(command(full));
+        if let Some(args) = args {
+            return Setup::Ready(command(full, args));
         }
         if let (Some(program), Some(cli), true) = (&cli, &tool.cli, slim.is_file()) {
-            let mut command = command(slim);
+            let args = tool.args.iter().map(Into::into).collect();
+            let mut command = command(slim, args);
             command.env.push((cli.variable.into(), program.into()));
             return Setup::Ready(command);
         }
@@ -105,6 +139,21 @@ pub fn check(kind: AgentKind, root: &Path) -> Setup {
         reuse: cli.is_some(),
         node: !usable,
     }
+}
+
+/// 装好了而且规则也写好了才有。写不进去时当作没装，重新安装会说明原因。
+fn arguments_if_installed(kind: AgentKind, root: &Path, entry: &Path) -> Option<Vec<OsString>> {
+    entry
+        .is_file()
+        .then(|| arguments(kind, &install_dir(kind, root, false)).ok())
+        .flatten()
+}
+
+fn tool_environment(kind: AgentKind, node: &Path) -> Vec<(OsString, OsString)> {
+    let own = kind.tool().env.iter();
+    let mut variables = environment(node);
+    variables.extend(own.map(|(name, value)| (name.into(), value.into())));
+    variables
 }
 
 /// 代理设置，以及能找到 Node.js 的 PATH：用户没装 Node.js 时，智能体运行的命令也能用上这一份。
@@ -162,12 +211,16 @@ pub fn install(
         .envs(environment(&node.program))
         .current_dir(&partial);
     let output = process::run(&mut command, INSTALL_TIMEOUT).map_err(|error| failed(&error))?;
-    if !output.status.success() || !entry(kind, &partial).is_file() {
+    if !output.status.success() || !packed(kind, &partial).is_file() {
         let text = String::from_utf8_lossy(&output.stderr);
         let lines: Vec<_> = text.lines().filter(|l| l.contains("npm error")).collect();
         let _ = fs::remove_dir_all(&partial);
         return Err(explain_npm(&lines.join("\n")));
     }
+    if tool.native {
+        unpack(&node, kind, &partial).map_err(|error| failed(&error))?;
+    }
+    arguments(kind, &partial).map_err(|error| failed(&error))?;
     let publish = || -> io::Result<()> {
         if target.exists() {
             fs::remove_dir_all(&target)?;
@@ -175,6 +228,23 @@ pub fn install(
         process::rename(&partial, &target)
     };
     publish().map_err(|error| failed(&error))
+}
+
+/// 解压程序。用 Node.js 自带的解压，不为这一处增加依赖。
+fn unpack(node: &Node, kind: AgentKind, dir: &Path) -> io::Result<()> {
+    const SCRIPT: &str = "const [, from, to] = process.argv, fs = require('fs');\
+        require('stream').pipeline(fs.createReadStream(from),\
+        require('zlib').createBrotliDecompress(), fs.createWriteStream(to, {mode: 0o755}),\
+        error => { if (error) throw error });";
+    let (from, to) = (packed(kind, dir), entry(kind, dir));
+    let mut command = Command::new(&node.program);
+    command.args(["-e", SCRIPT]).arg(&from).arg(&to);
+    let output = process::run(&mut command, INSTALL_TIMEOUT)?;
+    if !output.status.success() {
+        let text = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(io::Error::other(text));
+    }
+    fs::remove_file(from)
 }
 
 /// 把 npm 的报错变成看得懂的原因，原文留在后面。

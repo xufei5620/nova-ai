@@ -14,7 +14,7 @@ pub fn choice_label(kind: AgentKind, option: &ConfigOption, choice: &ConfigChoic
     let value = choice.value.as_str();
     let known = match option.category.as_str() {
         "thought_level" => match value {
-            "none" => Some(tr("不思考", "None")),
+            "none" | "off" => Some(tr("不思考", "None")),
             "minimal" => Some(tr("极低", "Minimal")),
             "low" => Some(tr("低", "Low")),
             "medium" => Some(tr("中", "Medium")),
@@ -90,6 +90,8 @@ pub fn brand_icon(kind: AgentKind) -> Icon {
     match kind {
         AgentKind::Claude => Brand::Claude,
         AgentKind::Codex => Brand::OpenAi,
+        AgentKind::Grok => Brand::Grok,
+        AgentKind::DeepSeek => Brand::DeepSeek,
     }
     .icon()
 }
