@@ -3,7 +3,7 @@ use nova_core::{Message, Role, SessionEvent, tr};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::http::{ApiError, Part, Progress, parts, unreadable};
+use crate::http::{ApiError, Part, Progress, Usage, parts, unreadable};
 
 pub fn request_body(model: &str, history: &[Message]) -> Value {
     let messages: Vec<Value> = parts(history)
@@ -42,6 +42,15 @@ struct Chunk {
     #[serde(default)]
     choices: Vec<Choice>,
     error: Option<ApiError>,
+    usage: Option<Tokens>,
+}
+
+#[derive(Deserialize)]
+struct Tokens {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
 }
 
 #[derive(Deserialize)]
@@ -66,6 +75,12 @@ pub fn parse(data: &str) -> Result<Progress, String> {
     let chunk: Chunk = serde_json::from_str(data).map_err(|_| unreadable())?;
     if let Some(error) = chunk.error {
         return Err(error.message);
+    }
+    if let Some(tokens) = chunk.usage {
+        progress.usage = Usage {
+            input: tokens.prompt_tokens,
+            output: tokens.completion_tokens,
+        };
     }
     let Some(choice) = chunk.choices.into_iter().next() else {
         return Ok(progress);

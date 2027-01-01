@@ -6,6 +6,7 @@ use nova_core::{
 };
 use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::runtime::Runtime;
 
 use crate::{
@@ -69,9 +70,9 @@ pub fn endpoint(protocol: Protocol, base_url: &str, path: &str) -> Result<Url, C
 
 #[derive(Clone)]
 pub struct ProviderConfig {
-    protocol: Protocol,
-    endpoint: Url,
-    model: String,
+    pub(crate) protocol: Protocol,
+    pub(crate) endpoint: Url,
+    pub(crate) model: String,
     api_key: String,
     /// 不走系统代理。
     direct: bool,
@@ -222,9 +223,27 @@ pub struct Progress {
     pub closed: bool,
     /// 回复不完整的原因。之前的内容仍然保留。
     pub error: Option<&'static str>,
+    /// 到目前为止的用量。没有给出的部分是 0。
+    pub usage: Usage,
 }
 
-type Parse = fn(&str) -> Result<Progress, String>;
+/// 接口报告的用量，单位是 token。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: u64,
+    /// 包含思考过程。
+    pub output: u64,
+}
+
+impl Usage {
+    /// 接口分几次给出累计值，取较大的。
+    pub(crate) fn merge(&mut self, later: Usage) {
+        self.input = self.input.max(later.input);
+        self.output = self.output.max(later.output);
+    }
+}
+
+pub(crate) type Parse = fn(&str) -> Result<Progress, String>;
 
 pub fn unreadable() -> String {
     tr(
@@ -244,35 +263,42 @@ struct ErrorBody {
     error: ApiError,
 }
 
-async fn run(
+/// 发出请求，等到开始回复为止。
+pub(crate) async fn open(
     config: &ProviderConfig,
-    history: &[Message],
-    tx: &EventSender,
-) -> Result<(), RequestError> {
+    body: &Value,
+) -> Result<(Route, Response, Parse), RequestError> {
     let route = Route::to(&config.endpoint, config.direct)?;
-    let request = route.client.post(config.endpoint.clone());
+    let request = route.client.post(config.endpoint.clone()).json(body);
     let (request, parse): (RequestBuilder, Parse) = match config.protocol {
-        Protocol::OpenAi => (
-            request
-                .bearer_auth(&config.api_key)
-                .json(&openai::request_body(&config.model, history)),
-            openai::parse,
-        ),
+        Protocol::OpenAi => (request.bearer_auth(&config.api_key), openai::parse),
         Protocol::Anthropic => (
             request
                 .header("x-api-key", &config.api_key)
-                .header("anthropic-version", anthropic::VERSION)
-                .json(&anthropic::request_body(&config.model, history)),
+                .header("anthropic-version", anthropic::VERSION),
             anthropic::parse,
         ),
     };
-    let mut response = match request.send().await {
+    let response = match request.send().await {
         Ok(response) => response,
         Err(error) => return Err(route.explain(error).await),
     };
     if !response.status().is_success() {
         return Err(describe_status(response).await.into());
     }
+    Ok((route, response, parse))
+}
+
+async fn run(
+    config: &ProviderConfig,
+    history: &[Message],
+    tx: &EventSender,
+) -> Result<(), RequestError> {
+    let body = match config.protocol {
+        Protocol::OpenAi => openai::request_body(&config.model, history),
+        Protocol::Anthropic => anthropic::request_body(&config.model, history),
+    };
+    let (route, mut response, parse) = open(config, &body).await?;
     let mut decoder = SseDecoder::default();
     let mut finished = false;
     loop {
@@ -355,7 +381,6 @@ pub mod tests {
 
     use futures_executor::block_on;
     use futures_util::StreamExt;
-    use serde_json::Value;
 
     use super::*;
 

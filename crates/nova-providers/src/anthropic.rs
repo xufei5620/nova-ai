@@ -3,7 +3,7 @@ use nova_core::{Message, Role, SessionEvent, tr};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::http::{ApiError, Part, Progress, parts, unreadable};
+use crate::http::{ApiError, Part, Progress, Usage, parts, unreadable};
 
 pub const VERSION: &str = "2026-10-21";
 const MAX_TOKENS: u32 = 64_000;
@@ -59,11 +59,16 @@ fn part(part: &Part) -> Value {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Event {
+    MessageStart {
+        message: Start,
+    },
     ContentBlockDelta {
         delta: Delta,
     },
     MessageDelta {
         delta: Stop,
+        #[serde(default)]
+        usage: Tokens,
     },
     MessageStop,
     Error {
@@ -85,6 +90,35 @@ enum Delta {
 }
 
 #[derive(Deserialize)]
+struct Start {
+    #[serde(default)]
+    usage: Tokens,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Tokens {
+    input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+    cache_read_input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
+impl From<Tokens> for Usage {
+    fn from(tokens: Tokens) -> Self {
+        let input = [
+            tokens.input_tokens,
+            tokens.cache_creation_input_tokens,
+            tokens.cache_read_input_tokens,
+        ];
+        Self {
+            input: input.into_iter().flatten().sum(),
+            output: tokens.output_tokens.unwrap_or_default(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 struct Stop {
     stop_reason: Option<String>,
 }
@@ -92,6 +126,7 @@ struct Stop {
 pub fn parse(data: &str) -> Result<Progress, String> {
     let mut progress = Progress::default();
     match serde_json::from_str(data).map_err(|_| unreadable())? {
+        Event::MessageStart { message } => progress.usage = message.usage.into(),
         Event::ContentBlockDelta { delta } => match delta {
             Delta::Text { text } if !text.is_empty() => {
                 progress.events.push(SessionEvent::TextDelta(text));
@@ -101,7 +136,8 @@ pub fn parse(data: &str) -> Result<Progress, String> {
             }
             _ => {}
         },
-        Event::MessageDelta { delta } => {
+        Event::MessageDelta { delta, usage } => {
+            progress.usage = usage.into();
             progress.finished = delta.stop_reason.is_some();
             progress.error = match delta.stop_reason.as_deref() {
                 Some("max_tokens" | "model_context_window_exceeded") => Some(tr(
