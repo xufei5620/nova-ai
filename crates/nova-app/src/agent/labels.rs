@@ -1,6 +1,8 @@
-use gpui_kit::component::IconName;
-use nova_agents::{ConfigChoice, ConfigOption, ToolKind};
+use gpui_kit::component::{Icon, IconName};
+use nova_agents::{AgentKind, ConfigChoice, ConfigOption, ToolKind};
 use nova_core::tr;
+
+use crate::brand::Brand;
 
 /// 完全放行的模式，切换前要再确认一次。
 pub fn is_unrestricted(mode: &str) -> bool {
@@ -44,4 +46,13 @@ pub fn tool_icon(kind: ToolKind) -> IconName {
         ToolKind::Fetch => IconName::Globe,
         ToolKind::Other => IconName::Settings,
     }
+}
+
+/// 智能体的官方标志。
+pub fn brand_icon(kind: AgentKind) -> Icon {
+    match kind {
+        AgentKind::Claude => Brand::Claude,
+        AgentKind::Codex => Brand::OpenAi,
+    }
+    .icon()
 }

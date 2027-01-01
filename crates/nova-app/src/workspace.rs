@@ -16,7 +16,7 @@ use nova_core::{Backend, Message, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
 
 use crate::{
-    agent::{AgentEventKind, AgentHost, AgentView, Restored},
+    agent::{AgentEventKind, AgentHost, AgentView, Restored, brand_icon},
     chat_view::{ChatEvent, ChatView},
     model::SharedModels,
     settings_view::{SettingsEvent, SettingsView},
@@ -64,7 +64,9 @@ impl Workspace {
                 SettingsEvent::ModelsListed => return cx.notify(),
                 SettingsEvent::Loaded(_) | SettingsEvent::Saved => {}
             }
-            this.show_settings = matches!(event, SettingsEvent::Loaded(false));
+            // 智能体任务不需要 API 密钥，已经打开时不跳到设置页。
+            this.show_settings = matches!(event, SettingsEvent::Loaded(false))
+                && !this.agents.contains_key(&this.active);
             if !this.show_settings {
                 this.focus_chat(window, cx);
             }
@@ -558,7 +560,12 @@ impl Render for Workspace {
             .map(|(index, session)| {
                 let id = session.id.clone();
                 let (this, menu_session) = (cx.weak_entity(), session.clone());
-                let is_agent = self.agent_records.contains_key(&id);
+                let record = self.agent_records.get(&id);
+                let agent_icon = record.map(|record| {
+                    AgentKind::from_key(&record.agent)
+                        .map_or_else(|| Icon::new(IconName::Bot), brand_icon)
+                        .small()
+                });
                 let waiting = self
                     .agents
                     .get(&id)
@@ -579,7 +586,7 @@ impl Render for Workspace {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .children(is_agent.then(|| Icon::new(IconName::Bot).small()))
+                                    .children(agent_icon)
                                     .child(
                                         div()
                                             .flex_1()

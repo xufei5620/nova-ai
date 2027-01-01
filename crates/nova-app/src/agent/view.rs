@@ -35,7 +35,7 @@ use nova_store::{AgentRecord, SessionSummary, Store};
 use super::{
     AgentHost,
     changes::{ChangesEvent, ChangesView},
-    labels::{choice_label, is_unrestricted, option_label, tool_icon},
+    labels::{brand_icon, choice_label, is_unrestricted, option_label, tool_icon},
 };
 
 /// 两次界面刷新的最小间隔。期间到达的事件合并成一次更新。
@@ -953,7 +953,7 @@ impl AgentView {
                     .gap_2()
                     .px_1()
                     .text_sm()
-                    .child(Icon::new(IconName::Bot).small())
+                    .child(brand_icon(self.kind).small())
                     .child(self.kind.label())
                     .children(
                         title.map(|title| {
@@ -983,6 +983,7 @@ impl AgentView {
     fn render_start(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let kinds = AgentKind::ALL.into_iter().enumerate().map(|(index, kind)| {
             Button::new(("agent", index))
+                .icon(brand_icon(kind))
                 .label(kind.label())
                 .selected(self.kind == kind)
                 .on_click(cx.listener(move |this, _, _, cx| this.select(kind, cx)))
