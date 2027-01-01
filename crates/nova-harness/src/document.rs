@@ -3,6 +3,8 @@ use std::{fmt, sync::mpsc, thread, time::Duration};
 use nova_core::tr;
 use pdf_oxide::PdfDocument;
 
+use crate::Place;
+
 const MAX_BYTES: usize = 50 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// 一页少于这么多字，就当作没有读出文字。
@@ -112,6 +114,20 @@ impl Document {
             });
         }
         Ok(Self { pages })
+    }
+
+    /// 出处的位置是否有效。
+    pub(crate) fn has(&self, place: &Place) -> bool {
+        place
+            .page
+            .checked_sub(1)
+            .and_then(|index| self.pages.get(index))
+            .is_some_and(|page| page.text.get(place.range.clone()).is_some())
+    }
+
+    /// 一处出处对应的原文。
+    pub(crate) fn quoted(&self, place: &Place) -> &str {
+        &self.pages[place.page - 1].text[place.range.clone()]
     }
 
     /// 读不出文字的页码。

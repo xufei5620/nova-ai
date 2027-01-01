@@ -4,23 +4,7 @@ use std::fmt::Write as _;
 
 use nova_core::tr;
 
-use crate::{Brief, Depth, Document, Estimate, Familiarity, Money, Outcome};
-
-impl Brief {
-    /// 用户要的是什么，用一句话复述。
-    pub fn describe(&self) -> String {
-        let depth = match self.depth {
-            Depth::Quick => tr("快速看懂这篇论文", "The quick picture of this paper"),
-            Depth::Full => tr("逐段讲解这篇论文", "This paper, section by section"),
-        };
-        let reader = match self.familiarity {
-            Familiarity::New => tr("按完全不懂来讲", "for someone new to the field"),
-            Familiarity::Some => tr("按懂一点来讲", "for someone who knows the basics"),
-            Familiarity::Expert => tr("按内行来讲", "for an expert"),
-        };
-        format!("{depth}{}{reader}", tr("，", ", "))
-    }
-}
+use crate::{Document, Estimate, Money, Outcome};
 
 /// 金额。不准时注明。
 pub fn show_money(money: Money, currency: &str) -> String {
@@ -71,7 +55,7 @@ impl Outcome {
                             .replace("{page}", &place.page.to_string())
                             .replace("{n}", &count.to_string())
                     );
-                    let text = &document.pages[place.page - 1].text[place.range.clone()];
+                    let text = document.quoted(place);
                     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
                     let _ = writeln!(
                         sources,
@@ -97,7 +81,7 @@ impl Outcome {
     }
 
     /// 验收单。
-    pub fn receipt_markdown(&self, brief: &Brief, estimate: &Estimate, currency: &str) -> String {
+    pub fn receipt_markdown(&self, estimate: &Estimate, currency: &str) -> String {
         let light = if self.is_done() {
             tr("🟢 做完了", "🟢 Done")
         } else {
@@ -114,7 +98,7 @@ impl Outcome {
         let mut row = |name: &str, text: String| {
             let _ = writeln!(out, "- **{name}**{}{text}", tr("：", ": "));
         };
-        row(tr("你要的", "You asked for"), brief.describe());
+        row(tr("你要的", "You asked for"), self.asked.clone());
         row(
             tr("做了什么", "What was done"),
             tr(
@@ -188,11 +172,11 @@ impl Outcome {
         }
         row(
             tr("没查什么", "What was not checked"),
-            tr(
-                "论文本身的实验和结论对不对；图片和表格里的图像；有没有漏讲重要内容",
-                "Whether the paper itself is right; images in figures; whether something important was left out",
-            )
-            .into(),
+            self.not_checked.into(),
+        );
+        row(
+            tr("用了哪些插件", "Plugins used"),
+            self.plugins.join(tr("、", ", ")),
         );
         row(
             tr("花了多少", "Cost"),

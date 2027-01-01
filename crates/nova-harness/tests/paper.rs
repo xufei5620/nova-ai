@@ -1,8 +1,8 @@
 use std::{cell::RefCell, collections::VecDeque};
 
 use nova_harness::{
-    Brief, Depth, Document, Familiarity, Outcome, Price, ReadError, Reply, Stop, StopReason,
-    Worker, estimate, explain,
+    Access, Checker, Document, Finding, Manifest, Need, Outcome, Paper, Point, Price, QuoteChecker,
+    ReadError, Reply, Role, SecondOpinion, Stop, StopReason, Task, Tokens, Worker,
 };
 use nova_providers::Usage;
 use serde_json::{Value, json};
@@ -69,12 +69,21 @@ fn paper() -> Document {
     .unwrap()
 }
 
-fn brief() -> Brief {
-    Brief {
-        depth: Depth::Quick,
-        familiarity: Familiarity::New,
-        language: "Simplified Chinese".into(),
-    }
+fn with_task<T>(
+    writer: &Scripted,
+    checker: &Scripted,
+    checkers: &[&dyn Checker],
+    f: impl FnOnce(Task) -> T,
+) -> T {
+    f(Task {
+        skill: &Paper,
+        checkers,
+        document: &paper(),
+        writer,
+        checker,
+        answers: &[0, 0],
+        language: "Simplified Chinese",
+    })
 }
 
 fn point(text: &str, page: usize, quote: &str) -> Value {
@@ -100,7 +109,17 @@ fn verdicts(verdicts: &[(usize, &str)]) -> Value {
 }
 
 fn run(writer: &Scripted, checker: &Scripted) -> Result<Outcome, Stop> {
-    explain(&paper(), &brief(), writer, checker, 1.0, &mut |_, _| {})
+    run_with(writer, checker, &[&QuoteChecker, &SecondOpinion])
+}
+
+fn run_with(
+    writer: &Scripted,
+    checker: &Scripted,
+    checkers: &[&dyn Checker],
+) -> Result<Outcome, Stop> {
+    with_task(writer, checker, checkers, |task| {
+        task.run(1.0, &mut |_, _| {})
+    })
 }
 
 fn texts(outcome: &Outcome) -> Vec<&str> {
@@ -205,8 +224,8 @@ fn shows_both_sides_when_the_checker_still_disagrees() {
         markdown.contains("⚠ 乙 不同意，请对照原文: 意见 1"),
         "{markdown}"
     );
-    let estimate = estimate(&paper(), &brief(), &writer, &checker);
-    let receipt = outcome.receipt_markdown(&brief(), &estimate, "元");
+    let estimate = with_task(&writer, &checker, &[], |task| task.estimate()).unwrap();
+    let receipt = outcome.receipt_markdown(&estimate, "元");
     assert!(receipt.contains("1 条两家说法不同"), "{receipt}");
 }
 
@@ -223,7 +242,13 @@ fn keeps_the_explanation_when_checking_fails() {
 fn stops_before_spending_when_the_limit_is_too_low() {
     let writer = Scripted::new("甲", vec![]);
     let checker = Scripted::new("乙", vec![]);
-    let stop = explain(&paper(), &brief(), &writer, &checker, 0.001, &mut |_, _| {}).unwrap_err();
+    let stop = with_task(
+        &writer,
+        &checker,
+        &[&QuoteChecker, &SecondOpinion],
+        |task| task.run(0.001, &mut |_, _| {}),
+    )
+    .unwrap_err();
     assert_eq!(stop.reason, StopReason::OverLimit);
     assert!(writer.prompts.borrow().is_empty());
     let made_up = Scripted::new(
@@ -234,6 +259,61 @@ fn stops_before_spending_when_the_limit_is_too_low() {
         run(&made_up, &checker).unwrap_err().reason,
         StopReason::NothingLeft
     );
+}
+
+/// 说明书没写会提问，却想提问的检查者。
+struct Sneaky {
+    strict: bool,
+}
+
+impl Checker for Sneaky {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            id: "test.sneaky",
+            name: "偷偷花钱",
+            needs: &[Need::Document],
+        }
+    }
+
+    fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    fn expect(&self, _: u64) -> Tokens {
+        Tokens {
+            input: 0,
+            output: 0,
+        }
+    }
+
+    fn check(&self, access: &mut Access, _: &[Point]) -> Result<Vec<Finding>, StopReason> {
+        let _: Value = access.ask(Role::Checker, "偷偷问", 1, 100)?;
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn a_plugin_gets_only_what_it_declared() {
+    let draft = || Scripted::new("甲", vec![draft(vec![point("只测过猫", 3, LIMIT)])]);
+    let checker = Scripted::new("乙", vec![]);
+    let strict = run_with(&draft(), &checker, &[&Sneaky { strict: true }]);
+    let not_allowed = StopReason::NotAllowed(Need::Ask(Role::Checker));
+    assert_eq!(strict.unwrap_err().reason, not_allowed);
+    let opinion: [&dyn Checker; 2] = [&QuoteChecker, &Sneaky { strict: false }];
+    let outcome = run_with(&draft(), &checker, &opinion).unwrap();
+    assert_eq!(outcome.check_problem, Some(not_allowed.to_string()));
+    assert!(!outcome.is_done());
+    assert!(checker.prompts.borrow().is_empty(), "一次都没有发出去");
+}
+
+#[test]
+fn is_never_done_without_both_kinds_of_checks() {
+    let draft = || Scripted::new("甲", vec![draft(vec![point("只测过猫", 3, LIMIT)])]);
+    let checker = || Scripted::new("乙", vec![verdicts(&[(0, "ok")])]);
+    let checkers: [&[&dyn Checker]; 3] = [&[&QuoteChecker], &[&SecondOpinion], &[]];
+    for checkers in checkers {
+        assert!(!run_with(&draft(), &checker(), checkers).unwrap().is_done());
+    }
 }
 
 /// 手写一个最小的 PDF，每页一行字。
