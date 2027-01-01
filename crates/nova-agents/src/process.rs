@@ -1,0 +1,99 @@
+use std::{
+    path::Path,
+    process::{Output, Stdio},
+    sync::OnceLock,
+    thread,
+    time::{Duration, Instant},
+};
+
+use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
+use tokio::runtime::Runtime;
+
+use crate::AgentCommand;
+
+pub(crate) fn runtime() -> &'static Runtime {
+    static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("nova-agents")
+            .enable_all()
+            .build()
+            .expect("无法启动智能体线程")
+    })
+}
+
+/// 启动适配器。结束时连同它启动的子进程一起结束。
+pub(crate) fn spawn(command: &AgentCommand, cwd: &Path) -> std::io::Result<Box<dyn ChildWrapper>> {
+    let mut wrap = CommandWrap::with_new(&command.program, |process| {
+        process
+            .args(&command.args)
+            .envs(command.env.iter().map(|(key, value)| (key, value)))
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    });
+    #[cfg(windows)]
+    {
+        use process_wrap::tokio::{CreationFlags, JobObject};
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+        wrap.wrap(CreationFlags(CREATE_NO_WINDOW)).wrap(JobObject);
+    }
+    #[cfg(unix)]
+    wrap.wrap(process_wrap::tokio::ProcessGroup::leader());
+    wrap.wrap(KillOnDrop).spawn()
+}
+
+/// 同步运行一个命令并收集输出，不弹出控制台窗口。超时就结束它。
+pub(crate) fn run(
+    command: &mut std::process::Command,
+    timeout: Duration,
+) -> std::io::Result<Output> {
+    hide_console(command);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    // 先开始读，否则输出占满管道后子进程会卡住。
+    let stdout = child.stdout.take().map(read_all);
+    let stderr = child.stderr.take().map(read_all);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let join = |reader: Option<thread::JoinHandle<Vec<u8>>>| {
+        reader.and_then(|r| r.join().ok()).unwrap_or_default()
+    };
+    Ok(Output {
+        status,
+        stdout: join(stdout),
+        stderr: join(stderr),
+    })
+}
+
+fn read_all(mut pipe: impl std::io::Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        let _ = pipe.read_to_end(&mut buffer);
+        buffer
+    })
+}
+
+#[cfg(windows)]
+fn hide_console(command: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt as _;
+    command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+}
+
+#[cfg(not(windows))]
+fn hide_console(_: &mut std::process::Command) {}

@@ -27,21 +27,24 @@ gpui-kit = { workspace = true, features = [
     "tree-sitter-typescript",
     "tree-sitter-yaml",
 ] }
+nova-agents.workspace = true
 nova-core.workspace = true
 nova-providers.workspace = true
 nova-store.workspace = true
+futures-channel = "0.3"
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
+serde_json = "1"
 sys-locale = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
-futures-channel = "0.3"
 global-hotkey = "0.11"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm"] }
 
 [dev-dependencies]
 futures-executor = "0.3"
+tokio = { version = "1", features = ["sync"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 
 [build-dependencies]

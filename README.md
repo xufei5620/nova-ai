@@ -7,6 +7,7 @@
 - 连接 DeepSeek、OpenAI、Anthropic 和其他 OpenAI 兼容接口，随时切换。
 - 流式回复、停止、重新生成、编辑后重发，可以展开思考过程。
 - 添加图片和文本文件：点“+”选择、拖进窗口，或直接粘贴截图。
+- 让 Claude Code 或 Codex 在选定的文件夹里干活：默认每次改文件、运行命令前都要你批准，改动可以按文件查看、撤销、逐行批注。
 - 会话保存在本机，可以搜索、重命名和删除。
 - 明暗主题，中文和英文界面。
 - 全局快捷键唤起窗口，默认 Ctrl+Shift+Space。
@@ -19,7 +20,16 @@
 cargo run --release -p nova-app
 ```
 
-首次启动会打开设置页，填写 API 密钥后即可使用。设置环境变量 `NOVA_DEMO=1` 可以改用本地演示模型，不联网。
+首次启动会打开设置页，填写 API 密钥后即可使用。设置环境变量 `NOVA_DEMO=1` 可以改用本地演示模型和演示智能体，不联网。
+
+### 智能体
+
+点“新智能体任务”，选 Claude Code 或 Codex，再选工作文件夹。
+
+- 需要 [Node.js](https://nodejs.org/) 22 或更新的版本。第一次使用时，应用会征得同意后从 npm 下载官方的 [ACP](https://agentclientprotocol.com/) 适配器。
+- 电脑上已有够新的 Claude Code 或 Codex 命令行程序时直接使用，否则一起下载。使用你自己的账号登录，应用不经手登录信息。
+- 审阅和撤销改动需要 [Git](https://git-scm.com/)。文件夹本身不必是 Git 仓库，已有的仓库也不会被改动。
+- 智能体以你的身份运行，应用不提供额外的隔离。请只选信任的文件夹，放宽权限前想清楚。
 
 Linux 上编译还需要 OpenSSL、xkbcommon、Wayland 和 XCB 的开发包。
 
@@ -36,12 +46,15 @@ ISCC /DAppVersion=0.1.0 installer\nova-ai.iss
 ## 数据
 
 - 会话、附件和设置：`%LOCALAPPDATA%\nova-ai\nova.db`，未加密。
+- 智能体适配器：`%LOCALAPPDATA%\nova-ai\agents`。
+- 审阅用的文件快照：`%LOCALAPPDATA%\nova-ai\snapshots`，删除会话时一起删除。
 - API 密钥：Windows 凭据管理器，按接口地址分开保存。
 
 ## 结构
 
 - `crates/nova-core`：会话状态和后端接口，不依赖界面。
 - `crates/nova-providers`：模型接口。
+- `crates/nova-agents`：连接 Claude Code 和 Codex，记录文件快照。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-app`：界面。
 - `installer`：安装包脚本。

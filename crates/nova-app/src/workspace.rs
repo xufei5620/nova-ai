@@ -1,8 +1,8 @@
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, IconName, Selectable as _, WindowExt as _,
+        ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
         dialog::{DialogAction, DialogFooter},
         input::{Input, InputEvent, InputState},
@@ -11,10 +11,12 @@ use gpui_kit::{
     prelude::*,
     *,
 };
+use nova_agents::AgentKind;
 use nova_core::{Backend, Message, tr};
-use nova_store::{SessionSummary, Store};
+use nova_store::{AgentRecord, SessionSummary, Store};
 
 use crate::{
+    agent::{AgentEventKind, AgentHost, AgentView, Restored},
     chat_view::{ChatEvent, ChatView},
     model::{Provider, SharedModels},
     settings_view::{SettingsEvent, SettingsView},
@@ -33,6 +35,11 @@ pub struct Workspace {
     found: Option<Vec<SessionSummary>>,
     /// 打开过的会话一直保留，切走后回复继续在后台生成。
     chats: HashMap<String, Entity<ChatView>>,
+    agent_host: Arc<dyn AgentHost>,
+    /// 打开过的智能体会话，同样一直保留。
+    agents: HashMap<String, Entity<AgentView>>,
+    /// 哪些会话属于智能体，以及它们的设置。
+    agent_records: HashMap<String, AgentRecord>,
     active: String,
     settings: Entity<SettingsView>,
     models: SharedModels,
@@ -44,6 +51,7 @@ impl Workspace {
     pub fn new(
         backend: Rc<dyn Backend>,
         models: SharedModels,
+        agent_host: Arc<dyn AgentHost>,
         store: Store,
         notice: Option<String>,
         window: &mut Window,
@@ -76,6 +84,9 @@ impl Workspace {
             store,
             sessions: Vec::new(),
             chats: HashMap::new(),
+            agent_host,
+            agents: HashMap::new(),
+            agent_records: HashMap::new(),
             active: String::new(),
             settings,
             models,
@@ -93,6 +104,9 @@ impl Workspace {
         });
         for chat in self.chats.values() {
             chat.update(cx, |chat, cx| chat.language_changed(window, cx));
+        }
+        for agent in self.agents.values() {
+            agent.update(cx, |agent, cx| agent.language_changed(window, cx));
         }
         cx.notify();
     }
@@ -147,10 +161,23 @@ impl Workspace {
     }
 
     fn load_sessions(&self, cx: &mut Context<Self>) {
+        let records = self.store.agent_records();
         let sessions = self.store.sessions();
         cx.spawn(async move |this, cx| {
+            let records = records.await;
             let Ok(result) = sessions.await else { return };
             let _ = this.update(cx, |this, cx| {
+                // 先认出智能体会话，否则点开时会被当成普通聊天。
+                let result = match records {
+                    Ok(Ok(records)) => {
+                        for (id, record) in records {
+                            this.agent_records.entry(id).or_insert(record);
+                        }
+                        result
+                    }
+                    Ok(Err(error)) => Err(error),
+                    Err(_) => return,
+                };
                 match result {
                     // 读取期间用户可能已经发了消息，保留已有的条目。
                     Ok(loaded) => {
@@ -222,6 +249,16 @@ impl Workspace {
         if let Some(chat) = self.chats.remove(id) {
             chat.update(cx, |chat, cx| chat.stop(cx));
         }
+        if let Some(agent) = self.agents.remove(id) {
+            agent.update(cx, |agent, cx| agent.close(cx));
+        } else if self.agent_records.contains_key(id) {
+            let store = self.agent_host.snapshots().join(id);
+            cx.background_spawn(async move {
+                let _ = nova_agents::Snapshot::remove(&store);
+            })
+            .detach();
+        }
+        self.agent_records.remove(id);
         self.sessions.retain(|s| s.id != id);
         if let Some(found) = &mut self.found {
             found.retain(|s| s.id != id);
@@ -303,14 +340,64 @@ impl Workspace {
 
     fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 已经在一个还没发过消息的新会话里，就不再新建。
-        let unused = !self.active.is_empty() && self.sessions.iter().all(|s| s.id != self.active);
-        if unused {
-            self.show_settings = false;
-            self.focus_chat(window, cx);
-            cx.notify();
+        if let Some(id) = self.unused(self.chats.keys()) {
+            self.activate(id, window, cx);
             return;
         }
         self.show_chat(uuid::Uuid::new_v4().to_string(), Vec::new(), window, cx);
+    }
+
+    /// 还没发过消息的会话。
+    fn unused<'a>(&self, mut open: impl Iterator<Item = &'a String>) -> Option<String> {
+        open.find(|id| self.sessions.iter().all(|s| s.id != **id))
+            .cloned()
+    }
+
+    fn new_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.unused(self.agents.keys()) {
+            self.activate(id, window, cx);
+            return;
+        }
+        self.show_agent(uuid::Uuid::new_v4().to_string(), None, window, cx);
+    }
+
+    fn show_agent(
+        &mut self,
+        id: String,
+        restored: Option<Restored>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut recent: Vec<PathBuf> = Vec::new();
+        let records = self.sessions.iter();
+        for record in records.filter_map(|session| self.agent_records.get(&session.id)) {
+            let path = PathBuf::from(&record.cwd);
+            if !recent.contains(&path) {
+                recent.push(path);
+            }
+        }
+        let (host, store) = (self.agent_host.clone(), self.store.clone());
+        let agent =
+            cx.new(|cx| AgentView::new(id.clone(), host, store, recent, restored, window, cx));
+        let key = id.clone();
+        cx.subscribe(&agent, move |this, _, event, cx| {
+            this.on_agent_event(&key, event, cx)
+        })
+        .detach();
+        self.agents.insert(id.clone(), agent);
+        self.activate(id, window, cx);
+    }
+
+    fn on_agent_event(&mut self, id: &str, event: &AgentEventKind, cx: &mut Context<Self>) {
+        match event {
+            AgentEventKind::Sent(session) => self.move_to_top(session),
+            AgentEventKind::Record(record) => {
+                self.agent_records.insert(id.into(), record.clone());
+            }
+            AgentEventKind::Approval => {}
+            AgentEventKind::SaveFailed(error) => self.save_failed(error),
+        }
+        cx.notify();
     }
 
     fn show_chat(
@@ -338,11 +425,18 @@ impl Workspace {
         if let Some(chat) = self.chats.get(&self.active) {
             chat.update(cx, |chat, cx| chat.focus_input(window, cx));
         }
+        if let Some(agent) = self.agents.get(&self.active) {
+            agent.update(cx, |agent, cx| agent.focus_input(window, cx));
+        }
     }
 
     fn open_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chats.contains_key(&id) {
+        if self.is_open(&id) {
             self.activate(id, window, cx);
+            return;
+        }
+        if let Some(record) = self.agent_records.get(&id).cloned() {
+            self.open_agent(id, record, window, cx);
             return;
         }
         let messages = self.store.messages(&id);
@@ -350,38 +444,81 @@ impl Workspace {
             let Ok(result) = messages.await else { return };
             let _ = this.update_in(cx, |this, window, cx| match result {
                 // 连点两次时第二次直接切换，不覆盖已打开的会话。
-                Ok(_) if this.chats.contains_key(&id) => this.activate(id, window, cx),
+                Ok(_) if this.is_open(&id) => this.activate(id, window, cx),
                 Ok(messages) => this.show_chat(id, messages, window, cx),
-                Err(error) => {
-                    this.notice = Some(
-                        format!("{}: {error}", tr("打不开这个会话", "Cannot open this chat"))
-                            .into(),
-                    );
-                    cx.notify();
+                Err(error) => this.open_failed(&error.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn is_open(&self, id: &str) -> bool {
+        self.chats.contains_key(id) || self.agents.contains_key(id)
+    }
+
+    fn open_failed(&mut self, error: &str, cx: &mut Context<Self>) {
+        let title = tr("打不开这个会话", "Cannot open this chat");
+        self.notice = Some(format!("{title}: {error}").into());
+        cx.notify();
+    }
+
+    fn open_agent(
+        &mut self,
+        id: String,
+        record: AgentRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(kind) = AgentKind::from_key(&record.agent) else {
+            self.open_failed(&record.agent, cx);
+            return;
+        };
+        let entries = self.store.agent_entries(&id);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = entries.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.is_open(&id) {
+                    this.activate(id, window, cx);
+                    return;
+                }
+                let entries = result.map_err(|error| error.to_string()).and_then(|rows| {
+                    rows.iter()
+                        .map(|row| serde_json::from_str(row).map_err(|e| e.to_string()))
+                        .collect()
+                });
+                match entries {
+                    Ok(entries) => {
+                        let restored = Restored {
+                            kind,
+                            record,
+                            entries,
+                        };
+                        this.show_agent(id, Some(restored), window, cx);
+                    }
+                    Err(error) => this.open_failed(&error, cx),
                 }
             });
         })
         .detach();
     }
 
+    /// 已有的会话只移到最前，保留用户改过的名字。
+    fn move_to_top(&mut self, session: &SessionSummary) {
+        let known = self.sessions.iter().position(|s| s.id == session.id);
+        let entry = known.map(|index| self.sessions.remove(index));
+        self.sessions
+            .insert(0, entry.unwrap_or_else(|| session.clone()));
+    }
+
+    fn save_failed(&mut self, error: &str) {
+        let title = tr("对话没有保存成功", "The chat was not saved");
+        self.notice = Some(format!("{title}: {error}").into());
+    }
+
     fn on_chat_event(&mut self, _: Entity<ChatView>, event: &ChatEvent, cx: &mut Context<Self>) {
         match event {
-            ChatEvent::Sent(session) => {
-                // 已有的会话只移到最前，保留用户改过的名字。
-                let known = self.sessions.iter().position(|s| s.id == session.id);
-                let entry = known.map(|index| self.sessions.remove(index));
-                self.sessions
-                    .insert(0, entry.unwrap_or_else(|| session.clone()));
-            }
-            ChatEvent::SaveFailed(error) => {
-                self.notice = Some(
-                    format!(
-                        "{}: {error}",
-                        tr("对话没有保存成功", "The chat was not saved")
-                    )
-                    .into(),
-                );
-            }
+            ChatEvent::Sent(session) => self.move_to_top(session),
+            ChatEvent::SaveFailed(error) => self.save_failed(error),
         }
         cx.notify();
     }
@@ -397,6 +534,11 @@ impl Render for Workspace {
             .map(|(index, session)| {
                 let id = session.id.clone();
                 let (this, menu_session) = (cx.weak_entity(), session.clone());
+                let is_agent = self.agent_records.contains_key(&id);
+                let waiting = self
+                    .agents
+                    .get(&id)
+                    .is_some_and(|agent| agent.read(cx).needs_approval());
                 div()
                     .flex()
                     .items_center()
@@ -410,8 +552,24 @@ impl Render for Workspace {
                             .child(
                                 div()
                                     .w_full()
-                                    .truncate()
-                                    .child(SharedString::from(session.title.clone())),
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .children(is_agent.then(|| Icon::new(IconName::Bot).small()))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(SharedString::from(session.title.clone())),
+                                    )
+                                    .children(waiting.then(|| {
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(cx.theme().warning)
+                                            .child(tr("待批准", "Waiting"))
+                                    })),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_session(id.clone(), window, cx)
@@ -462,6 +620,12 @@ impl Render for Workspace {
                     .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx))),
             )
             .child(
+                Button::new("new-agent")
+                    .w_full()
+                    .label(tr("新智能体任务", "New agent task"))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_agent(window, cx))),
+            )
+            .child(
                 Input::new(&self.search)
                     .id("search")
                     .cleanable(true)
@@ -495,10 +659,13 @@ impl Render for Workspace {
                         cx.notify();
                     })),
             );
-        let content = match self.chats.get(&self.active) {
-            Some(chat) if !self.show_settings => chat.clone().into_any_element(),
-            _ => self.settings.clone().into_any_element(),
+        let content = match (self.chats.get(&self.active), self.agents.get(&self.active)) {
+            _ if self.show_settings => self.settings.clone().into_any_element(),
+            (Some(chat), _) => chat.clone().into_any_element(),
+            (None, Some(agent)) => agent.clone().into_any_element(),
+            (None, None) => self.settings.clone().into_any_element(),
         };
+        let show_models = !self.show_settings && self.chats.contains_key(&self.active);
         div()
             .size_full()
             .flex()
@@ -521,8 +688,7 @@ impl Render for Workspace {
                             .child(notice)
                     }))
                     .children(
-                        (!self.show_settings)
-                            .then(|| div().px_2().pt_2().flex().child(self.model_menu(cx))),
+                        show_models.then(|| div().px_2().pt_2().flex().child(self.model_menu(cx))),
                     )
                     .child(div().flex_1().min_h_0().child(content)),
             )
@@ -536,9 +702,10 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, AppContext as _};
     use gpui_kit::{Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _};
     use nova_core::{DemoBackend, Message};
-    use nova_store::{SessionSummary, Store};
+    use nova_store::{AgentRecord, SessionSummary, Store};
 
     use super::Workspace;
+    use crate::agent::{AgentView, DemoHost};
 
     fn open(store: Store, cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Workspace>) {
         cx.update(gpui_kit::init);
@@ -549,8 +716,10 @@ mod tests {
         });
         let mut view = None;
         let window = cx.add_window(|window, cx| {
-            let workspace =
-                cx.new(|cx| Workspace::new(backend, Default::default(), store, None, window, cx));
+            let workspace = cx.new(|cx| {
+                let host = DemoHost::shared(&std::env::temp_dir().join("nova-workspace"));
+                Workspace::new(backend, Default::default(), host, store, None, window, cx)
+            });
             view = Some(workspace.clone());
             Root::new(workspace, window, cx)
         });
@@ -655,5 +824,74 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(left.len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn runs_and_reopens_an_agent_task(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dir = std::env::temp_dir().join(format!("nova-task-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::in_memory().unwrap();
+        // 之前用过的文件夹会自动选中。
+        drop(store.create_session(SessionSummary {
+            id: "old".into(),
+            title: "旧任务".into(),
+        }));
+        drop(store.save_agent_record(
+            "old",
+            AgentRecord {
+                agent: "claude".into(),
+                cwd: dir.to_string_lossy().into_owned(),
+                remote: None,
+                baseline: None,
+            },
+        ));
+        let (window, view) = open(store.clone(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 1)
+        });
+
+        click(window.into(), "new-agent", cx);
+        let id = view.read_with(cx, |view, _| view.active.clone());
+        let agent = view.read_with(cx, |view, _| view.agents[&id].clone());
+        let tick = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_millis(50));
+        };
+        wait(cx, |cx| {
+            tick(cx);
+            agent.update(cx, |agent, cx| agent.submit("写文件".into(), cx))
+        });
+        for _ in 0..2 {
+            wait(cx, |cx| {
+                tick(cx);
+                agent.read_with(cx, |agent, _| agent.needs_approval())
+            });
+            click(window.into(), ("permission", 0usize), cx);
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("nova-demo.txt")).unwrap(),
+            "写文件\n"
+        );
+        wait(cx, |cx| {
+            tick(cx);
+            agent.read_with(cx, |agent, _| !agent.is_running())
+        });
+
+        // 从存储重新打开后仍是智能体会话，内容也在。
+        cx.run_until_parked();
+        let (window, view) = open(store, cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 2)
+        });
+        click(window.into(), ("session", 0usize), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.agents.contains_key(&id))
+        });
+        let count = |agent: &gpui_kit::Entity<AgentView>, cx: &mut TestAppContext| {
+            agent.read_with(cx, |agent, _| agent.entry_count())
+        };
+        let reopened = view.read_with(cx, |view, _| view.agents[&id].clone());
+        assert_eq!(count(&reopened, cx), count(&agent, cx));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
