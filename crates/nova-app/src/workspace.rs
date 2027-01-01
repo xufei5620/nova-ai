@@ -19,9 +19,11 @@ use self::sidebar::Sidebar;
 use crate::{
     agent::{AgentEventKind, AgentHost, AgentView, Restored},
     chat_view::{ChatEvent, ChatView},
+    composer::Worker,
     model::SharedModels,
     model_menu::ModelMenu,
     settings_view::{SettingsEvent, SettingsView},
+    team::{self, TeamEvent, TeamView},
     update::{self, UpdatesEvent},
 };
 
@@ -41,6 +43,8 @@ pub struct Workspace {
     agent_host: Arc<dyn AgentHost>,
     /// 打开过的智能体会话，同样一直保留。
     agents: HashMap<String, Entity<AgentView>>,
+    /// 打开过的分工协作，同样一直保留。
+    teams: HashMap<String, Entity<TeamView>>,
     /// 哪些会话属于智能体，以及它们的设置。
     agent_records: HashMap<String, AgentRecord>,
     active: String,
@@ -72,7 +76,8 @@ impl Workspace {
             }
             // 智能体任务不需要 API 密钥，已经打开时不跳到设置页。
             this.show_settings = matches!(event, SettingsEvent::Loaded(false))
-                && !this.agents.contains_key(&this.active);
+                && !this.agents.contains_key(&this.active)
+                && !this.teams.contains_key(&this.active);
             if !this.show_settings {
                 this.focus_chat(window, cx);
             }
@@ -107,6 +112,7 @@ impl Workspace {
             chats: HashMap::new(),
             agent_host,
             agents: HashMap::new(),
+            teams: HashMap::new(),
             agent_records: HashMap::new(),
             active: String::new(),
             settings,
@@ -128,6 +134,7 @@ impl Workspace {
                 .agents
                 .values()
                 .any(|agent| agent.read(cx).is_running())
+            || self.teams.values().any(|team| team.read(cx).is_running())
     }
 
     /// 有没发出去的内容，重启后就没有了。
@@ -137,6 +144,7 @@ impl Workspace {
                 .agents
                 .values()
                 .any(|agent| agent.read(cx).has_draft(cx))
+            || self.teams.values().any(|team| team.read(cx).has_draft(cx))
     }
 
     fn restart_to_update(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -197,6 +205,9 @@ impl Workspace {
         }
         for agent in self.agents.values() {
             agent.update(cx, |agent, cx| agent.language_changed(window, cx));
+        }
+        for team in self.teams.values() {
+            team.update(cx, |team, cx| team.language_changed(window, cx));
         }
         cx.notify();
     }
@@ -324,6 +335,15 @@ impl Workspace {
         }
         if let Some(agent) = self.agents.remove(id) {
             agent.update(cx, |agent, cx| agent.close(cx));
+        } else if let Some(team) = self.teams.remove(id) {
+            team.update(cx, |team, cx| team.close(cx));
+        } else if let Some(record) = self
+            .agent_records
+            .get(id)
+            .filter(|record| record.agent == team::KEY)
+        {
+            let disk = team::disk(&*self.agent_host, id, PathBuf::from(&record.cwd));
+            cx.background_spawn(async move { disk.remove() }).detach();
         } else if self.agent_records.contains_key(id) {
             let store = self.agent_host.snapshots().join(id);
             cx.background_spawn(async move {
@@ -398,8 +418,8 @@ impl Workspace {
         let records = self.sessions.iter();
         let last = records
             .filter_map(|session| self.agent_records.get(&session.id))
-            .find(|record| record.cwd == key)
-            .and_then(|record| AgentKind::from_key(&record.agent));
+            .filter(|record| record.cwd == key)
+            .find_map(|record| AgentKind::from_key(&record.agent));
         match last {
             Some(kind) => {
                 // 文件夹在创建时确定，所以不用之前开着的空任务。
@@ -465,6 +485,76 @@ impl Workspace {
             .extend(project.map(|key| (self.active.clone(), key)));
     }
 
+    /// 改由几个 AI 分工来做，带上已经输入的内容。
+    fn switch_to_team(
+        &mut self,
+        folder: Option<PathBuf>,
+        text: String,
+        attachments: Vec<Attachment>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self
+            .planned
+            .remove(&self.active)
+            .or_else(|| self.project_of(&self.active));
+        let folder = folder.or_else(|| {
+            project
+                .as_ref()
+                .filter(|key| self.agent_records.values().any(|r| r.cwd == **key))
+                .map(PathBuf::from)
+        });
+        let id = uuid::Uuid::new_v4().to_string();
+        let team = self.show_team(id, folder, window, cx);
+        team.update(cx, |team, cx| team.set_draft(text, attachments, window, cx));
+        self.planned
+            .extend(project.map(|key| (self.active.clone(), key)));
+    }
+
+    fn show_team(
+        &mut self,
+        id: String,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TeamView> {
+        // 没开始过、也没写东西的不留着。
+        if let Some(empty) = self.unused(self.teams.keys())
+            && !self.teams[&empty].read(cx).has_draft(cx)
+        {
+            self.teams.remove(&empty);
+        }
+        let (host, store) = (self.agent_host.clone(), self.store.clone());
+        let recent = self.recent_folders(folder);
+        let team = cx.new(|cx| TeamView::new(id.clone(), host, store, recent, window, cx));
+        let key = id.clone();
+        cx.subscribe_in(&team, window, move |this, _, event, window, cx| {
+            match event {
+                TeamEvent::Sent(session) => this.move_to_top(session, cx),
+                TeamEvent::Record(record) => {
+                    this.agent_records.insert(key.clone(), record.clone());
+                }
+                TeamEvent::Switch {
+                    worker,
+                    text,
+                    attachments,
+                } => match worker {
+                    Worker::Agent(kind) => {
+                        this.switch_to_agent(*kind, text.clone(), attachments.clone(), window, cx)
+                    }
+                    _ => this.switch_to_chat(text.clone(), attachments.clone(), window, cx),
+                },
+                TeamEvent::SaveFailed(error) => this.save_failed(error),
+            }
+            cx.notify();
+        })
+        .detach();
+        cx.observe(&team, |_, _, cx| cx.notify()).detach();
+        self.teams.insert(id.clone(), team.clone());
+        self.activate(id, window, cx);
+        team
+    }
+
     /// 还没发过消息的会话。
     fn unused<'a>(&self, mut open: impl Iterator<Item = &'a String>) -> Option<String> {
         open.find(|id| self.sessions.iter().all(|s| s.id != **id))
@@ -479,6 +569,19 @@ impl Workspace {
         self.show_agent(uuid::Uuid::new_v4().to_string(), None, None, window, cx);
     }
 
+    /// 用过的工作文件夹，第一个是默认的。
+    fn recent_folders(&self, first: Option<PathBuf>) -> Vec<PathBuf> {
+        let mut recent: Vec<PathBuf> = first.into_iter().collect();
+        let records = self.sessions.iter();
+        for record in records.filter_map(|session| self.agent_records.get(&session.id)) {
+            let path = PathBuf::from(&record.cwd);
+            if !recent.contains(&path) {
+                recent.push(path);
+            }
+        }
+        recent
+    }
+
     fn show_agent(
         &mut self,
         id: String,
@@ -487,15 +590,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 第一个是默认的工作文件夹。
-        let mut recent: Vec<PathBuf> = folder.into_iter().collect();
-        let records = self.sessions.iter();
-        for record in records.filter_map(|session| self.agent_records.get(&session.id)) {
-            let path = PathBuf::from(&record.cwd);
-            if !recent.contains(&path) {
-                recent.push(path);
-            }
-        }
+        let recent = self.recent_folders(folder);
         let (host, store) = (self.agent_host.clone(), self.store.clone());
         let agent =
             cx.new(|cx| AgentView::new(id.clone(), host, store, recent, restored, window, cx));
@@ -536,7 +631,11 @@ impl Workspace {
             AgentEventKind::Record(record) => {
                 self.agent_records.insert(id.into(), record.clone());
             }
-            AgentEventKind::Approval => {}
+            AgentEventKind::SwitchToTeam { text, attachments } => {
+                let folder = self.agent_records.get(id).map(|r| PathBuf::from(&r.cwd));
+                self.switch_to_team(folder, text.clone(), attachments.clone(), window, cx)
+            }
+            AgentEventKind::Approval | AgentEventKind::Started | AgentEventKind::Finished(_) => {}
             AgentEventKind::SaveFailed(error) => self.save_failed(error),
         }
         cx.notify();
@@ -573,6 +672,9 @@ impl Workspace {
         if let Some(agent) = self.agents.get(&self.active) {
             agent.update(cx, |agent, cx| agent.focus_input(window, cx));
         }
+        if let Some(team) = self.teams.get(&self.active) {
+            team.update(cx, |team, cx| team.focus_input(window, cx));
+        }
     }
 
     fn open_session(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -598,7 +700,7 @@ impl Workspace {
     }
 
     fn is_open(&self, id: &str) -> bool {
-        self.chats.contains_key(id) || self.agents.contains_key(id)
+        self.chats.contains_key(id) || self.agents.contains_key(id) || self.teams.contains_key(id)
     }
 
     fn open_failed(&mut self, error: &str, cx: &mut Context<Self>) {
@@ -614,6 +716,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if record.agent == team::KEY {
+            self.open_team(id, record, window, cx);
+            return;
+        }
         let Some(kind) = AgentKind::from_key(&record.agent) else {
             self.open_failed(&record.agent, cx);
             return;
@@ -641,6 +747,37 @@ impl Workspace {
                         this.show_agent(id, Some(restored), None, window, cx);
                     }
                     Err(error) => this.open_failed(&error, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_team(
+        &mut self,
+        id: String,
+        record: AgentRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = self.store.agent_entries(&id);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = entries.await else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.is_open(&id) {
+                    this.activate(id, window, cx);
+                    return;
+                }
+                let data = match result {
+                    Ok(rows) => rows.into_iter().next().unwrap_or_default(),
+                    Err(error) => return this.open_failed(&error.to_string(), cx),
+                };
+                let team = this.show_team(id.clone(), None, window, cx);
+                let opened = team.update(cx, |team, cx| team.restore(&record, &data, window, cx));
+                if let Err(error) = opened {
+                    this.teams.remove(&id);
+                    this.new_chat(window, cx);
+                    this.open_failed(&error, cx);
                 }
             });
         })
@@ -703,6 +840,9 @@ impl Workspace {
                 text,
                 attachments,
             } => self.switch_to_agent(*kind, text.clone(), attachments.clone(), window, cx),
+            ChatEvent::SwitchToTeam { text, attachments } => {
+                self.switch_to_team(None, text.clone(), attachments.clone(), window, cx)
+            }
             ChatEvent::SaveFailed(error) => self.save_failed(error),
         }
         cx.notify();
@@ -714,6 +854,9 @@ impl Render for Workspace {
         let sidebar = self.render_sidebar(cx);
         let content = match (self.chats.get(&self.active), self.agents.get(&self.active)) {
             _ if self.show_settings => self.settings.clone().into_any_element(),
+            _ if self.teams.contains_key(&self.active) => {
+                self.teams[&self.active].clone().into_any_element()
+            }
             (Some(chat), _) => chat.clone().into_any_element(),
             (None, Some(agent)) => agent.clone().into_any_element(),
             (None, None) => self.settings.clone().into_any_element(),
@@ -768,6 +911,15 @@ mod tests {
     use crate::agent::{AgentView, DemoHost};
 
     fn open(store: Store, cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Workspace>) {
+        let host = DemoHost::shared(&std::env::temp_dir().join("nova-workspace"));
+        open_with(store, host, cx)
+    }
+
+    fn open_with(
+        store: Store,
+        host: std::sync::Arc<dyn crate::agent::AgentHost>,
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<Root>, Entity<Workspace>) {
         cx.update(gpui_kit::init);
         let backend = Rc::new(DemoBackend {
             sections: 0,
@@ -777,7 +929,6 @@ mod tests {
         let mut view = None;
         let window = cx.add_window(|window, cx| {
             let workspace = cx.new(|cx| {
-                let host = DemoHost::shared(&std::env::temp_dir().join("nova-workspace"));
                 Workspace::new(backend, Default::default(), host, store, None, window, cx)
             });
             view = Some(workspace.clone());
@@ -788,7 +939,7 @@ mod tests {
 
     /// 存储在真实线程上执行，等到条件成立为止。
     fn wait(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
-        for _ in 0..200 {
+        for _ in 0..1500 {
             cx.run_until_parked();
             if done(cx) {
                 return;
@@ -1028,6 +1179,100 @@ mod tests {
         assert_eq!(count(&reopened, cx), count(&agent, cx));
         // 后台可能还在对比文件夹，Windows 上这时删不掉。
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 主 AI 分活，两个 AI 各做各的并处理冲突，检查之后放进文件夹，再撤回、重新打开、删除。
+    #[gpui_kit::test]
+    fn a_team_plans_works_checks_and_applies(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let root = std::env::temp_dir().join(format!("nova-team-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("work");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "原来的\n").unwrap();
+        let store = Store::in_memory().unwrap();
+        let data = root.join("data");
+        let host = || DemoHost::shared(&data);
+        let (window, view) = open_with(store.clone(), host(), cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                view.switch_to_team(Some(dir.clone()), "写两句话".into(), vec![], window, cx)
+            });
+        })
+        .unwrap();
+        let id = view.read_with(cx, |view, _| view.active.clone());
+        let tick = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(Duration::from_millis(50));
+        };
+        let team = view.read_with(cx, |view, _| view.teams[&id].clone());
+        wait(cx, |cx| team.read_with(cx, |team, cx| team.can_send(cx)));
+        click(window.into(), "send-team", cx);
+        // 改副本不用问，运行命令要问。一共三次：两件活，加上处理冲突那次。
+        let mut asked = 0;
+        wait(cx, |cx| {
+            tick(cx);
+            let asking = team.read_with(cx, |team, cx| team.asking(cx));
+            if !asking.is_empty() {
+                view.read_with(cx, |view, cx| {
+                    assert_eq!(view.sections(cx).waiting, std::slice::from_ref(&id));
+                    assert!(view.is_busy(cx));
+                });
+            }
+            for member in asking {
+                assert!(
+                    !dir.join("nova-demo.txt").exists(),
+                    "同意之前不动用户的文件夹"
+                );
+                member.update(cx, |member, cx| member.allow_first(cx));
+                asked += 1;
+            }
+            team.read_with(cx, |team, cx| team.can_apply(cx))
+        });
+        assert_eq!(asked, 3);
+        assert!(!dir.join("nova-demo.txt").exists());
+        click(window.into(), "team-apply", cx);
+        let written = || std::fs::read_to_string(dir.join("nova-demo.txt")).unwrap_or_default();
+        wait(cx, |cx| {
+            tick(cx);
+            !written().is_empty() && !team.read_with(cx, |team, _| team.is_running())
+        });
+        let text = written();
+        assert!(text.contains("欢迎") && text.contains("告别"), "{text}");
+        assert!(!text.contains("nova: "), "{text}");
+
+        // 重新打开后还能撤回，成员的会话不单独列出来。
+        cx.run_until_parked();
+        let (window, view) = open_with(store.clone(), host(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 1)
+        });
+        click(
+            window.into(),
+            SharedString::from(format!("session-{id}")),
+            cx,
+        );
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.teams.contains_key(&id))
+        });
+        click(window.into(), "team-undo", cx);
+        wait(cx, |_| !dir.join("nova-demo.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "原来的\n"
+        );
+        let team = view.read_with(cx, |view, _| view.teams[&id].clone());
+        wait(cx, |cx| team.read_with(cx, |team, cx| team.can_apply(cx)));
+
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.delete(&id, window, cx));
+        })
+        .unwrap();
+        wait(cx, |_| {
+            let left =
+                |name| std::fs::read_dir(data.join(name)).is_ok_and(|mut dir| dir.next().is_some());
+            !left("teams") && !left("snapshots")
+        });
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[gpui_kit::test]

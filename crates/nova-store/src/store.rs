@@ -59,7 +59,7 @@ impl Store {
 
     pub fn sessions(&self) -> oneshot::Receiver<Result<Vec<SessionSummary>, Error>> {
         self.run(|db| {
-            db.prepare("SELECT id, title FROM sessions ORDER BY updated DESC")?
+            db.prepare("SELECT id, title FROM sessions WHERE parent IS NULL ORDER BY updated DESC")?
                 .query_map([], |row| {
                     Ok(SessionSummary {
                         id: row.get(0)?,
@@ -67,6 +67,22 @@ impl Store {
                     })
                 })?
                 .collect()
+        })
+    }
+
+    /// 新建一个属于 `parent` 的会话。它不单独列出来，和 `parent` 一起删除。
+    pub fn create_member(
+        &self,
+        parent: &str,
+        session: SessionSummary,
+    ) -> oneshot::Receiver<Result<(), Error>> {
+        let parent = parent.to_string();
+        self.run(move |db| {
+            db.execute(
+                "INSERT OR IGNORE INTO sessions (id, title, updated, parent) VALUES (?1, ?2, 0, ?3)",
+                params![session.id, session.title, parent],
+            )?;
+            Ok(())
         })
     }
 
@@ -178,11 +194,17 @@ impl Store {
             let tx = db.transaction()?;
             for table in ["messages", "attachments", "agent_entries", "agent_sessions"] {
                 tx.execute(
-                    &format!("DELETE FROM {table} WHERE session = ?1"),
+                    &format!(
+                        "DELETE FROM {table} WHERE session = ?1
+                         OR session IN (SELECT id FROM sessions WHERE parent = ?1)"
+                    ),
                     params![session],
                 )?;
             }
-            tx.execute("DELETE FROM sessions WHERE id = ?1", params![session])?;
+            tx.execute(
+                "DELETE FROM sessions WHERE id = ?1 OR parent = ?1",
+                params![session],
+            )?;
             tx.commit()
         })
     }
@@ -197,10 +219,11 @@ impl Store {
         self.run(move |db| {
             db.prepare(
                 "SELECT id, title FROM sessions
-                 WHERE title LIKE ?1 ESCAPE '\\' OR id IN
-                     (SELECT session FROM messages WHERE text LIKE ?1 ESCAPE '\\')
-                     OR id IN
-                     (SELECT session FROM agent_entries WHERE text LIKE ?1 ESCAPE '\\')
+                 WHERE parent IS NULL AND (title LIKE ?1 ESCAPE '\\' OR id IN
+                     (SELECT COALESCE(s.parent, s.id) FROM sessions s WHERE s.id IN
+                         (SELECT session FROM messages WHERE text LIKE ?1 ESCAPE '\\'
+                          UNION SELECT session FROM agent_entries
+                          WHERE text LIKE ?1 ESCAPE '\\')))
                  ORDER BY updated DESC",
             )?
             .query_map(params![pattern], |row| {
@@ -327,6 +350,11 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
              CREATE TABLE projects (key TEXT PRIMARY KEY, name TEXT NOT NULL);
              PRAGMA user_version = 5;",
         )?;
+        tx.commit()?;
+    }
+    if version < 6 {
+        let tx = db.transaction()?;
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN parent TEXT; PRAGMA user_version = 6;")?;
         tx.commit()?;
     }
     Ok(())
@@ -458,6 +486,7 @@ mod tests {
              ALTER TABLE sessions DROP COLUMN pinned;
              ALTER TABLE sessions DROP COLUMN archived;
              ALTER TABLE sessions DROP COLUMN project;
+             ALTER TABLE sessions DROP COLUMN parent;
              PRAGMA user_version = 1;
              INSERT INTO sessions VALUES ('a', '旧', 1);
              INSERT INTO messages VALUES ('a', 0, 'user', '你好', '', 'done', NULL);",
@@ -499,6 +528,37 @@ mod tests {
         drop(store.delete_session("a"));
         assert!(block_on(store.messages("a")).unwrap().unwrap().is_empty());
         assert_eq!(block_on(store.sessions()).unwrap().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn members_follow_their_parent() {
+        let store = Store::in_memory().unwrap();
+        drop(store.create_session(summary("team")));
+        drop(store.create_member("team", summary("one")));
+        // 开始时界面还会再建一次，不能因此变成单独的会话。
+        drop(store.create_session(summary("one")));
+        drop(store.save_agent_entry("one", 0, "写页面".into(), "{}".into()));
+        assert_eq!(
+            block_on(store.sessions()).unwrap().unwrap(),
+            [summary("team")]
+        );
+        for query in ["写页面", "标题"] {
+            let found = block_on(store.search(query)).unwrap().unwrap();
+            assert_eq!(found, [summary("team")]);
+        }
+        drop(store.delete_session("team"));
+        assert!(
+            block_on(store.agent_entries("one"))
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        let members = store.create_session(summary("one"));
+        block_on(members).unwrap().unwrap();
+        assert_eq!(
+            block_on(store.sessions()).unwrap().unwrap(),
+            [summary("one")]
+        );
     }
 
     #[test]

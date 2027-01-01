@@ -30,6 +30,11 @@ pub trait AgentHost: Send + Sync + 'static {
     /// 存放各会话改动记录的文件夹。
     fn snapshots(&self) -> &Path;
 
+    /// 存放分工协作的副本的文件夹。名字要短，Windows 上路径太长时有的工具会出错。
+    fn copies(&self) -> PathBuf {
+        self.snapshots().with_file_name("teams")
+    }
+
     fn snapshot(&self, session: &str, cwd: &Path) -> Snapshot {
         Snapshot::new(self.snapshots().join(session), cwd.to_path_buf())
     }

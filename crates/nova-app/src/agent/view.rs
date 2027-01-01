@@ -33,6 +33,7 @@ use nova_agents::{
 };
 use nova_core::{Attachment, AttachmentContent, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
+use nova_team::EditRule;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -101,6 +102,15 @@ pub enum AgentEventKind {
         folder: Option<PathBuf>,
         text: String,
     },
+    /// 发第一条消息之前，用户改选了让几个 AI 分工。
+    SwitchToTeam {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
+    /// 开始工作，包括出错后继续。
+    Started,
+    /// 一轮结束。等登录时不算结束。
+    Finished(TurnEnd),
     SaveFailed(String),
 }
 
@@ -254,6 +264,12 @@ pub struct AgentView {
     sent_images: HashMap<usize, Vec<Attachment>>,
     window: AnyWindowHandle,
     scroller: Entity<MessageScrollerState>,
+    /// 分工协作里的一员：由主 AI 派活，用户只看和审批。
+    member: Option<EditRule>,
+    /// 这一轮里替用户拒绝过改文件。Codex 被拒绝后会停下整轮。
+    edit_refused: bool,
+    /// 准备好之后要发的话。
+    later: Option<Prompt>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -366,6 +382,9 @@ impl AgentView {
                 state.scroll_to_end(cx);
                 state
             }),
+            member: None,
+            edit_refused: false,
+            later: None,
             _subscriptions: subscriptions,
         };
         this.check(fresh, cx);
@@ -414,9 +433,104 @@ impl AgentView {
             || self.changes.read(cx).has_comments()
     }
 
+    /// 作为分工协作里的一员。`rule` 决定哪些改文件的请求不用问用户。
+    pub fn join_team(&mut self, rule: EditRule) {
+        self.member = Some(rule);
+    }
+
+    /// 准备好就发出去。还要下载或登录时，等用户处理完再发。
+    pub fn submit_when_ready(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+        if !self.submit_prompt(prompt.clone(), cx) {
+            self.later = Some(prompt);
+        }
+    }
+
+    /// 等用户下载、登录、审批或回答。
+    pub fn needs_user(&self) -> bool {
+        self.needs_approval()
+            || self.login.is_some()
+            || !matches!(
+                self.setup,
+                SetupState::Checking
+                    | SetupState::Done(Setup::Ready(_))
+                    | SetupState::Installing(_)
+            )
+    }
+
+    /// 需要用户处理的事，可以放在别的界面里显示。
+    pub fn render_requests(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        self.prepare_question(window, cx);
+        let question = self.question.as_ref().map(|(card, _)| card.clone());
+        [
+            self.render_setup(cx),
+            self.render_login(cx),
+            self.render_permission(cx),
+            question.map(IntoElement::into_any_element),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// 正在做什么，一句话。
+    pub fn activity(&self) -> String {
+        let cwd = self.cwd.as_deref().unwrap_or(Path::new(""));
+        steps::activity(&self.log.entries()[self.log.turn_start()..], cwd)
+    }
+
+    /// 最近一轮最后说的那段话。
+    pub fn last_reply(&self) -> String {
+        let turn = self.log.entries()[self.log.turn_start()..].iter();
+        let text = turn.rev().find_map(|entry| match entry {
+            Entry::Text { text } => Some(text.clone()),
+            _ => None,
+        });
+        text.unwrap_or_default()
+    }
+
+    /// 最近一轮里想改文件，被规则拒绝了。
+    pub fn edit_refused(&self) -> bool {
+        self.edit_refused
+    }
+
+    /// 最近一轮显示过的错误。
+    pub fn last_error(&self) -> Option<String> {
+        let turn = self.log.entries()[self.log.turn_start()..].iter();
+        turn.rev().find_map(|entry| match entry {
+            Entry::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    /// 现在用的模型，编号和名字。
+    pub fn model(&self) -> String {
+        let model = self.options.iter().find(|o| o.category == "model");
+        let Some(model) = model else {
+            return String::new();
+        };
+        let chosen = model.choices.iter().find(|c| c.value == model.current);
+        let name = chosen.map_or("", |choice| choice.name.as_str());
+        if name.to_lowercase().contains("default") {
+            return model.current.clone();
+        }
+        format!("{} {name}", model.current)
+    }
+
     /// 正在执行，或者在等用户审批。
     pub fn is_running(&self) -> bool {
         self.running
+    }
+
+    #[cfg(test)]
+    pub fn allow_first(&mut self, cx: &mut Context<Self>) {
+        if let Some(request) = self.permissions.front() {
+            let (key, choice) = (request.key, request.choices[0].id.clone());
+            self.answer(key, choice, cx);
+        }
     }
 
     #[cfg(test)]
@@ -455,6 +569,9 @@ impl AgentView {
                 this.setup = SetupState::Done(setup);
                 if connect {
                     this.connect(cx);
+                }
+                if let Some(prompt) = this.later.take() {
+                    this.submit_when_ready(prompt, cx);
                 }
                 cx.notify();
             });
@@ -600,8 +717,12 @@ impl AgentView {
                 text: self.hand_off_text(cx),
                 attachments: Vec::new(),
             }),
+            Worker::Team if self.started() => cx.emit(AgentEventKind::SwitchToTeam {
+                text: self.hand_off_text(cx),
+                attachments: Vec::new(),
+            }),
             Worker::Agent(kind) => self.set_kind(kind, cx),
-            Worker::Chat => {
+            Worker::Chat | Worker::Team => {
                 let text = self.input.read(cx).value().to_string();
                 let attachments = std::mem::take(&mut self.attached)
                     .into_iter()
@@ -613,7 +734,10 @@ impl AgentView {
                     .collect();
                 self.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
-                cx.emit(AgentEventKind::SwitchToChat { text, attachments });
+                cx.emit(match worker {
+                    Worker::Team => AgentEventKind::SwitchToTeam { text, attachments },
+                    _ => AgentEventKind::SwitchToChat { text, attachments },
+                });
             }
         }
     }
@@ -890,7 +1014,7 @@ impl AgentView {
     }
 
     /// 上一轮出错之后接着做。什么都还没做就重发原来的消息，否则让它继续。
-    fn retry(&mut self, cx: &mut Context<Self>) {
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
         let turn = &self.log.entries()[self.log.turn_start()..];
         let untouched = turn
             .iter()
@@ -952,6 +1076,8 @@ impl AgentView {
 
     fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
         if running && !self.running {
+            self.edit_refused = false;
+            cx.emit(AgentEventKind::Started);
             self.started_at = Some(Instant::now());
             self.took = None;
             self.failed = false;
@@ -976,6 +1102,7 @@ impl AgentView {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.later = None;
         if !self.running {
             return;
         }
@@ -1075,6 +1202,15 @@ impl AgentView {
                 if let Some(index) = self.log.apply(AgentEvent::Permission(request.clone())) {
                     self.changed(index, cx);
                 }
+                let tool = request.tool.id.as_str();
+                if let (Some(rule), Some(tool), Some(agent)) =
+                    (&self.member, self.log.tool(tool), &self.agent)
+                    && let Some(choice) = rule.decide(tool, &request.choices)
+                {
+                    agent.answer(request.key, Some(choice));
+                    self.edit_refused |= *rule == EditRule::Refuse;
+                    return;
+                }
                 self.permissions.push_back(request);
                 self.load_preview(cx);
                 cx.emit(AgentEventKind::Approval);
@@ -1138,6 +1274,7 @@ impl AgentView {
         self.save(cx);
         self.refresh_changes(cx);
         self.rest(cx);
+        cx.emit(AgentEventKind::Finished(end));
         cx.notify();
     }
 
@@ -1670,7 +1807,10 @@ impl AgentView {
         let picker = worker_picker(Worker::Agent(self.kind), move |worker, window, cx| {
             let _ = this.update(cx, |this, cx| this.choose_worker(worker, window, cx));
         });
-        left.push(picker.into_any_element());
+        // 派给它的活不能中途换人。
+        if self.member.is_none() {
+            left.push(picker.into_any_element());
+        }
         left.extend(self.render_option("mode", cx));
         // Claude Code 的计划模式已经显示在权限按钮上。
         if self
@@ -2901,7 +3041,10 @@ impl AgentView {
                     .children(question)
                     .children(self.render_plan(cx))
                     .children(self.render_status(cx))
-                    .child(self.render_composer(cx)),
+                    // 做完的活已经合起来了，要再改就对整个团队说。
+                    .children(
+                        (self.member.is_none() || self.running).then(|| self.render_composer(cx)),
+                    ),
             )
             .into_any_element()
     }

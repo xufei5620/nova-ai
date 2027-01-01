@@ -35,6 +35,16 @@ cargo run --release -p nova-app
 - 改动可以逐个文件查看和撤销。文件夹不必是 Git 仓库，已有的仓库也不会被改动。
 - 它们以你的身份运行，应用不提供额外的隔离。请只选信任的文件夹，放宽审批前想清楚。
 
+### 几个 AI 分工
+
+在同一个位置改选“几个 AI 分工”，再选工作文件夹。
+
+- 可以自动分工：主 AI 先拆任务，几个 AI 同时做，最后由另一家的 AI 检查。也可以自己组队，写清谁负责什么、谁来检查。只有一家可用时也能做，但会说明检查的人和做的人是同一家。
+- 每个 AI 都在自己的一份副本里改，做完自动合到一起。两个 AI 改了同一处时，由后完成的那个处理。全程不需要 Git。
+- 你的文件夹在点“放进我的文件夹”之前不会变，放进去之后也可以撤回。
+- 在副本里改普通文件不再逐个询问，运行命令等其他操作仍然要你同意。
+- 被 `.gitignore` 忽略的文件和超过 32 MB 的文件不会放进副本，用到它们的检查可能做不了。
+
 Linux 上编译还需要 OpenSSL、xkbcommon、Wayland 和 XCB 的开发包。
 
 ## 安装包和发布
@@ -60,6 +70,7 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 - 会话、附件和设置：`%LOCALAPPDATA%\nova-ai\nova.db`，未加密。
 - Claude Code、Codex 的适配器和 Node.js：`%LOCALAPPDATA%\nova-ai\agents`。
 - 审阅用的文件快照：`%LOCALAPPDATA%\nova-ai\snapshots`，删除会话时一起删除。
+- 分工时各个 AI 用的副本：`%LOCALAPPDATA%\nova-ai\teams`，删除会话时一起删除。
 - API 密钥：Windows 凭据管理器，按接口地址分开保存。
 
 ## 结构
@@ -67,6 +78,7 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 - `crates/nova-core`：会话状态和后端接口，不依赖界面。
 - `crates/nova-providers`：模型接口。
 - `crates/nova-agents`：连接 Claude Code 和 Codex，记录文件快照。
+- `crates/nova-team`：几个 AI 分工的流程、提示词和副本的合并，不依赖界面。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-update`：自动更新。
 - `crates/nova-app`：界面。

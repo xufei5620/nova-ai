@@ -4809,6 +4809,7 @@ dependencies = [
  "nova-core",
  "nova-providers",
  "nova-store",
+ "nova-team",
  "nova-update",
  "raw-window-handle",
  "serde",
@@ -4854,6 +4855,16 @@ dependencies = [
  "keyring",
  "nova-core",
  "rusqlite",
+]
+
+[[package]]
+name = "nova-team"
+version = "0.3.0"
+dependencies = [
+ "nova-agents",
+ "nova-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

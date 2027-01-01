@@ -21,7 +21,7 @@ use nova_core::tr;
 use nova_store::{Place, Project, SessionSummary};
 
 use super::{Workspace, search_label};
-use crate::{agent::brand_icon, theme::quiet, update};
+use crate::{agent::brand_icon, team, theme::quiet, update};
 
 /// 每个项目先显示这么多条，其余点“显示全部”。
 const SHOWN_IN_PROJECT: usize = 5;
@@ -75,13 +75,20 @@ impl Workspace {
         named.map_or_else(|| folder_name(key), |project| project.name.clone())
     }
 
+    /// 在等用户审批或回答。
+    fn needs_user(&self, id: &str, cx: &App) -> bool {
+        let agent = self.agents.get(id);
+        let team = self.teams.get(id);
+        agent.is_some_and(|agent| agent.read(cx).needs_approval())
+            || team.is_some_and(|team| team.read(cx).needs_user(cx))
+    }
+
     pub(super) fn sections(&self, cx: &App) -> Sections {
         let mut sections = Sections::default();
         for session in &self.sessions {
             let id = session.id.clone();
             let place = self.place(&id);
-            let waiting = self.agents.get(&id);
-            if waiting.is_some_and(|agent| agent.read(cx).needs_approval()) {
+            if self.needs_user(&id, cx) {
                 sections.waiting.push(id);
             } else if place.archived {
                 sections.archived.push(id);
@@ -239,13 +246,21 @@ impl Workspace {
         let session = self.sessions.iter().chain(found).find(|s| s.id == id)?;
         let record = self.agent_records.get(id);
         let icon = record.map(|record| {
+            let other = || match record.agent.as_str() {
+                team::KEY => Icon::new(Lucide::Users),
+                _ => Icon::new(IconName::Bot),
+            };
             AgentKind::from_key(&record.agent)
-                .map_or_else(|| Icon::new(IconName::Bot), brand_icon)
+                .map_or_else(other, brand_icon)
                 .small()
         });
         let agent = self.agents.get(id).map(|agent| agent.read(cx));
-        let waiting = agent.is_some_and(|agent| agent.needs_approval());
+        let waiting = self.needs_user(id, cx);
         let running = agent.is_some_and(|agent| agent.is_running())
+            || self
+                .teams
+                .get(id)
+                .is_some_and(|team| team.read(cx).is_running())
             || self
                 .chats
                 .get(id)

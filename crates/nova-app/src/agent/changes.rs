@@ -41,6 +41,8 @@ pub struct ChangesView {
     busy: bool,
     /// 只有智能体报告的改动，不能撤销。
     partial: bool,
+    /// 放进用户文件夹之前的结果：撤销就是不要这个文件，没有“接受”。
+    pending: bool,
     message: Option<SharedString>,
     comments: Vec<Comment>,
     draft: Option<(DiffLineRange, Entity<TextareaState>)>,
@@ -59,6 +61,7 @@ impl ChangesView {
             mode: DiffMode::Unified,
             busy: false,
             partial: false,
+            pending: false,
             message: None,
             comments: Vec::new(),
             draft: None,
@@ -66,9 +69,17 @@ impl ChangesView {
         }
     }
 
+    /// 用来看还没有放进用户文件夹的结果。
+    pub fn pending(mut self) -> Self {
+        self.pending = true;
+        self
+    }
+
     pub fn track(&mut self, snapshot: Arc<Snapshot>, baseline: String, cx: &mut Context<Self>) {
         self.snapshot = Some(snapshot);
         self.baseline = Some(baseline);
+        // 起点变了，内容没变也要重新对比。
+        self.current = None;
         self.refresh(cx);
     }
 
@@ -467,7 +478,7 @@ impl ChangesView {
                         Self::confirm_undo(&this, paths.clone(), window, cx)
                     }),
             )
-            .child(
+            .children((!self.pending).then(|| {
                 Button::new("accept-all")
                     .small()
                     .label(tr("全部接受", "Accept all"))
@@ -476,8 +487,8 @@ impl ChangesView {
                         "Keep these changes and list only newer ones from now on",
                     ))
                     .disabled(locked)
-                    .on_click(cx.listener(|this, _, _, cx| this.accept(cx))),
-            )
+                    .on_click(cx.listener(|this, _, _, cx| this.accept(cx)))
+            }))
             .child(
                 Button::new("close-changes")
                     .ghost()
