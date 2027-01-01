@@ -805,6 +805,27 @@ mod tests {
             assert_eq!(view.active, fresh, "空会话不重复新建")
         });
     }
+
+    /// 设置收在左下角的菜单里，侧边栏收起后也能打开，键盘也能用。
+    #[gpui_kit::test]
+    fn opens_settings_from_the_account_menu(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (window, view) = open(Store::in_memory().unwrap(), cx);
+        wait(cx, |cx| view.read_with(cx, |view, _| view.show_settings));
+        for collapsed in [false, true] {
+            view.update(cx, |view, cx| {
+                view.sidebar.collapsed = collapsed;
+                view.show_settings = false;
+                cx.notify();
+            });
+            click(window.into(), "account", cx);
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| assert!(!view.show_settings));
+            cx.simulate_keystrokes(window.into(), "down enter");
+            view.read_with(cx, |view, _| assert!(view.show_settings));
+        }
+    }
+
     /// 有回复在生成时不重启，结束后才真的去更新。
     #[gpui_kit::test]
     fn does_not_restart_to_update_while_replying(cx: &mut TestAppContext) {

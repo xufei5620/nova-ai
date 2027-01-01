@@ -21,7 +21,7 @@ use nova_core::tr;
 use nova_store::{Place, Project, SessionSummary};
 
 use super::{Workspace, search_label};
-use crate::{agent::brand_icon, update};
+use crate::{agent::brand_icon, theme::quiet, update};
 
 /// 每个项目先显示这么多条，其余点“显示全部”。
 const SHOWN_IN_PROJECT: usize = 5;
@@ -528,15 +528,49 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// 左下角的头像和名字，点开才有设置。账号还没做，先显示“未登录”。
+    fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        let name = tr("未登录", "Not signed in");
+        let button = Button::new("account")
+            .custom(quiet(cx.theme().sidebar_foreground, cx))
+            .accessibility_label(name);
+        let button = if self.sidebar.collapsed {
+            button.px_0().w_8().tooltip(name).child(avatar(cx))
+        } else {
+            button.w_full().px_2().child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(avatar(cx))
+                    .child(div().flex_1().min_w_0().truncate().child(name)),
+            )
+        };
+        button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+            let this = this.clone();
+            menu.min_w(px(240.))
+                .item(
+                    PopupMenuItem::new(name)
+                        .icon(Icon::new(IconName::User))
+                        .disabled(true),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(tr("设置", "Settings"))
+                        .icon(Icon::new(IconName::Settings))
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.show_settings = true;
+                                cx.notify();
+                            });
+                        }),
+                )
+        })
+    }
+
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let settings = Button::new("settings")
-            .ghost()
-            .tooltip(tr("设置", "Settings"))
-            .selected(self.show_settings)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.show_settings = true;
-                cx.notify();
-            }));
         let fresh = self.sessions.iter().all(|s| s.id != self.active);
         let create = Button::new("new-chat")
             .ghost()
@@ -577,7 +611,7 @@ impl Workspace {
                 }))
                 .child(div().flex_1())
                 .children(update::sidebar_button(cx))
-                .child(settings.icon(IconName::Settings))
+                .child(self.render_account(cx))
                 .into_any_element();
         }
         let muted = cx.theme().muted_foreground;
@@ -722,15 +756,26 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
-                        settings
-                            .flex_1()
-                            .child(entry(Icon::new(IconName::Settings), tr("设置", "Settings"))),
-                    )
+                    .child(div().flex_1().min_w_0().child(self.render_account(cx)))
+                    // 有了账号以后，余额放在这里。
                     .children(update::sidebar_button(cx)),
             )
             .into_any_element()
     }
+}
+
+/// 没有登录时的默认头像。
+fn avatar(cx: &App) -> Div {
+    div()
+        .flex_none()
+        .size_6()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(cx.theme().muted_foreground.opacity(0.2))
+        .text_color(cx.theme().muted_foreground)
+        .child(Icon::new(IconName::User).xsmall())
 }
 
 /// 靠左的图标和文字。按钮自带的图标和文字只能居中。
