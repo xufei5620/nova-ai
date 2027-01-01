@@ -1089,7 +1089,7 @@ impl AgentView {
                 vec![Spinner::new().small().into_any_element()],
             ),
             SetupState::Failed(error) => (error.clone(), vec![recheck(cx).into_any_element()]),
-            SetupState::Done(Setup::NodeMissing | Setup::NodeTooOld(_)) => {
+            SetupState::Done(Setup::NodeMissing | Setup::NodeTooOld(_) | Setup::NpmMissing) => {
                 let text = match &self.setup {
                     SetupState::Done(Setup::NodeTooOld(version)) => format!(
                         "{} {version}",
@@ -1098,6 +1098,11 @@ impl AgentView {
                             "Node.js 22 or newer is required. Found"
                         )
                     ),
+                    SetupState::Done(Setup::NpmMissing) => tr(
+                        "电脑上的 Node.js 不带 npm，没法下载连接组件。请从官网安装 Node.js 22 或更新的版本，再点“重新检查”。",
+                        "The Node.js on this computer comes without npm, which is needed for the download. Install Node.js 22 or newer from the official site, then check again.",
+                    )
+                    .into(),
                     _ => tr(
                         "需要先安装 Node.js 22 或更新的版本。",
                         "Node.js 22 or newer must be installed first.",
