@@ -4903,6 +4903,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-research"
+version = "0.3.0"
+dependencies = [
+ "nova-core",
+ "nova-harness",
+ "regex",
+]
+
+[[package]]
 name = "nova-store"
 version = "0.3.0"
 dependencies = [
