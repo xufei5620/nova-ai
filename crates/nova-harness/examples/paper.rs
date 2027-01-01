@@ -7,9 +7,9 @@
 //! ```json
 //! {
 //!   "currency": "USD",
-//!   "writer": { "vendor": "A", "protocol": "openai", "url": "https://…/v1", "model": "…",
+//!   "writer": { "protocol": "openai", "url": "https://…/v1", "model": "…",
 //!               "key_env": "WRITER_KEY", "price_in": 1.0, "price_out": 4.0 },
-//!   "checker": { "vendor": "B", "protocol": "anthropic", … }
+//!   "checker": { "protocol": "anthropic", … }
 //! }
 //! ```
 
@@ -21,7 +21,7 @@ use std::{
 
 use nova_harness::{
     Checker, Document, HttpWorker, Paper, Price, QuoteChecker, SecondOpinion, Skill, Step, Task,
-    show_amount, show_money,
+    show_amount, show_money, vendor_of,
 };
 use nova_providers::{Protocol, ProviderConfig};
 use serde::Deserialize;
@@ -35,7 +35,6 @@ struct Config {
 
 #[derive(Deserialize)]
 struct Model {
-    vendor: String,
     protocol: String,
     url: String,
     model: String,
@@ -54,7 +53,6 @@ impl Model {
         let key = env::var(&self.key_env).map_err(|_| format!("没有设置 {}", self.key_env))?;
         Ok(HttpWorker {
             config: ProviderConfig::new(protocol, &self.url, &self.model, &key)?,
-            vendor: self.vendor,
             price: Price {
                 input: self.price_in,
                 output: self.price_out,
@@ -87,10 +85,14 @@ fn main() -> Result<(), Box<dyn error::Error>> {
 
     let original = fs::read(pdf)?;
     let document = Document::read(original.clone())?;
-    let unreadable = document.unreadable_pages();
     println!("已读出 {} 页，还没有花钱。", document.pages.len());
-    if !unreadable.is_empty() {
-        println!("这些页没有读出文字：{unreadable:?}");
+    for (problem, pages) in [
+        ("是乱码", document.garbled_pages()),
+        ("几乎没有文字", document.sparse_pages()),
+    ] {
+        if !pages.is_empty() {
+            println!("这些页{problem}：{pages:?}");
+        }
     }
 
     let checkers: [&dyn Checker; 2] = [&QuoteChecker, &SecondOpinion];
@@ -124,6 +126,10 @@ fn main() -> Result<(), Box<dyn error::Error>> {
         writer.config.model(),
         checker.config.model(),
     );
+    let vendors = [&writer, &checker].map(|worker| vendor_of(worker.config.model()));
+    if vendors[0].is_none() || vendors[0] == vendors[1] || vendors[1].is_none() {
+        println!("注意：看模型名不能确定这是两家不同的 AI，验收单不会亮绿灯。");
+    }
     if choose("开始吗？", &["开始", "不开始"])? != 0 {
         return Ok(());
     }

@@ -12,6 +12,7 @@ mod paper;
 mod plugin;
 mod receipt;
 mod run;
+mod vendor;
 mod worker;
 
 pub use budget::{Money, Price, count_tokens};
@@ -25,7 +26,8 @@ pub use plugin::{
 };
 pub use receipt::{show_amount, show_money};
 pub use run::{
-    Change, Claim, ClaimState, Dispute, Estimate, Explanation, Outcome, Section, Step, Stop,
-    StopReason, Task,
+    Change, Claim, ClaimState, Dispute, Estimate, Explanation, Outcome, Section, Status, Step,
+    Stop, StopReason, Task,
 };
+pub use vendor::{Independence, vendor_of};
 pub use worker::{HttpWorker, Reply, Worker};

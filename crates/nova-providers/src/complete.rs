@@ -15,6 +15,8 @@ pub struct Completion {
     pub text: String,
     /// 接口没有报告用量时为空。
     pub usage: Option<Usage>,
+    /// 接口说是哪个模型回答的。
+    pub model: Option<String>,
     pub error: Option<String>,
 }
 
@@ -24,10 +26,8 @@ pub struct Completion {
 pub fn complete(config: &ProviderConfig, prompt: &str, max_output: u32) -> Completion {
     let body = request_body(config, prompt, max_output);
     let mut completion = Completion::default();
-    let mut usage = Usage::default();
-    let result = runtime().block_on(receive(config, &body, &mut completion.text, &mut usage));
+    let result = runtime().block_on(receive(config, &body, &mut completion));
     completion.error = result.err().map(|error| error.reason);
-    completion.usage = (usage != Usage::default()).then_some(usage);
     completion
 }
 
@@ -59,8 +59,7 @@ fn request_body(config: &ProviderConfig, prompt: &str, max_output: u32) -> Value
 async fn receive(
     config: &ProviderConfig,
     body: &Value,
-    text: &mut String,
-    usage: &mut Usage,
+    completion: &mut Completion,
 ) -> Result<(), RequestError> {
     let (route, mut response, parse) = open(config, body).await?;
     let mut decoder = SseDecoder::default();
@@ -76,10 +75,17 @@ async fn receive(
             let progress: Progress = parse(&data)?;
             for event in progress.events {
                 if let SessionEvent::TextDelta(delta) = event {
-                    text.push_str(&delta);
+                    completion.text.push_str(&delta);
                 }
             }
-            usage.merge(progress.usage);
+            if progress.usage != Usage::default() {
+                let usage = completion.usage.get_or_insert_default();
+                usage.merge(progress.usage);
+            }
+            completion.model = progress
+                .model
+                .filter(|model| !model.is_empty())
+                .or(completion.model.take());
             finished |= progress.finished;
             // 用量可能在结束原因之后才到，所以先记下，不马上返回。
             failure = failure.or(progress.error);
@@ -118,11 +124,12 @@ mod tests {
     fn keeps_the_usage_of_a_reply_that_was_cut_off() {
         let (completion, sent) = ask(
             Protocol::OpenAi,
-            "data: {\"choices\":[{\"delta\":{\"content\":\"半\"},\"finish_reason\":\"length\"}]}\n\n\
+            "data: {\"model\":\"m-1\",\"choices\":[{\"delta\":{\"content\":\"半\"},\"finish_reason\":\"length\"}]}\n\n\
              data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":50}}\n\n\
              data: [DONE]\n\n",
         );
         assert_eq!(completion.text, "半");
+        assert_eq!(completion.model.as_deref(), Some("m-1"));
         assert!(completion.error.is_some());
         assert_eq!(
             completion.usage,
@@ -139,7 +146,7 @@ mod tests {
     fn adds_up_cached_input_from_anthropic() {
         let (completion, sent) = ask(
             Protocol::Anthropic,
-            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":4,\"output_tokens\":1}}}\n\n\
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"m-1\",\"usage\":{\"input_tokens\":3,\"cache_read_input_tokens\":4,\"output_tokens\":1}}}\n\n\
              data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"好\"}}\n\n\
              data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n\
              data: {\"type\":\"message_stop\"}\n\n",
@@ -152,6 +159,7 @@ mod tests {
                     input: 7,
                     output: 9
                 }),
+                model: Some("m-1".into()),
                 error: None
             }
         );

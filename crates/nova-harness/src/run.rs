@@ -8,7 +8,8 @@ use std::{
 use nova_core::tr;
 
 use crate::{
-    Checker, Document, Doubt, Finding, Money, Need, Place, Point, Skill, Tokens, Worker,
+    Checker, Document, Doubt, Finding, Independence, Money, Need, Place, Point, Skill, Tokens,
+    Worker,
     budget::Meter,
     locate::Index,
     plugin::{Host, Role},
@@ -44,6 +45,8 @@ impl<'a> Task<'a> {
             writer: self.writer,
             checker: self.checker,
             meter: Meter::new(limit),
+            writers: Vec::new(),
+            checkers: Vec::new(),
         }
     }
 
@@ -126,6 +129,8 @@ pub struct Change {
     /// 为空表示去掉了。
     pub after: Option<String>,
     pub reason: String,
+    /// 因为出处找不到，而不是因为核对方的意见。
+    pub unfounded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,12 +149,14 @@ pub struct Outcome {
     pub unchecked: usize,
     /// 核对没有做完的原因。
     pub check_problem: Option<String>,
-    /// 写和查是不是两家。
-    pub independent: bool,
+    /// 写和查是不是两家，按实际回答的模型判断。
+    pub independence: Independence,
     pub writer: String,
     pub checker: String,
     pub pages: usize,
-    pub unreadable_pages: Vec<usize>,
+    pub garbled_pages: Vec<usize>,
+    /// 没有字或很少的页。不影响亮灯，但会写在“没查什么”里。
+    pub sparse_pages: Vec<usize>,
     pub money: Money,
 }
 
@@ -167,17 +174,33 @@ impl Outcome {
             .count()
     }
 
-    /// 真的做完才亮绿灯。由代码判断，AI 自己说完成不算。
-    pub fn is_done(&self) -> bool {
-        self.independent
+    /// 由代码判断，AI 自己说没问题不算。
+    pub fn status(&self) -> Status {
+        let located = |state: &ClaimState| state.claim.background || !state.claim.places.is_empty();
+        let complete = self.independence == Independence::Different
             && self.checked > 0
             && self.unchecked == 0
-            && self.disputes() == 0
-            && self.unreadable_pages.is_empty()
-            && self
-                .claims()
-                .all(|state| state.claim.background || !state.claim.places.is_empty())
+            && self.garbled_pages.is_empty()
+            && self.claims().all(located);
+        if !complete {
+            Status::Incomplete
+        } else if self.disputes() > 0 {
+            Status::Disputed
+        } else {
+            Status::Clear
+        }
     }
+}
+
+/// 验收单上的灯。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// 该查的都查了，没发现问题。不等于一定没有问题。
+    Clear,
+    /// 都查了，但有的地方两家说法不同。
+    Disputed,
+    /// 有该查的没查成，不能当作查过。
+    Incomplete,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +328,7 @@ impl Job<'_, '_> {
                     before: before[&id].point.text.clone(),
                     after: (!item.removed).then(|| item.point.text.clone()),
                     reason: before[&id].problem.clone(),
+                    unfounded: true,
                 });
             }
         }
@@ -347,6 +371,7 @@ impl Job<'_, '_> {
                         before: before.point.text.clone(),
                         after: (!item.removed).then(|| item.point.text.clone()),
                         reason: before.problem.clone(),
+                        unfounded: false,
                     });
                 }
             }
@@ -507,11 +532,12 @@ impl Job<'_, '_> {
             checked,
             unchecked,
             check_problem,
-            independent: writer.vendor() != checker.vendor(),
+            independence: Independence::of(&self.host.writers, &self.host.checkers),
             writer: writer.name().into(),
             checker: checker.name().into(),
             pages: document.pages.len(),
-            unreadable_pages: document.unreadable_pages(),
+            garbled_pages: document.garbled_pages(),
+            sparse_pages: document.sparse_pages(),
             money: self.host.meter.money(),
         }
     }
