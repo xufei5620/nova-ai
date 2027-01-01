@@ -42,6 +42,8 @@ jobs:
         shell: pwsh
         run: |
           $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'nova-app' }).version
+          # target 来自缓存，里面可能有以前的安装包。
+          Remove-Item -Recurse -Force target\installer -ErrorAction Ignore
           installer\pack.ps1 -Version "$version-alpha.$env:GITHUB_RUN_NUMBER" -Channel beta
       - uses: actions/upload-artifact@v4
         with:
