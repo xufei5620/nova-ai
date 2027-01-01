@@ -407,6 +407,10 @@ impl AgentView {
         self.options.clear();
         self.permissions.clear();
         self.preview = None;
+        // 还没发过消息的会话不用接着用；换了智能体或文件夹后，旧编号也不适用。
+        if !self.started() {
+            self.remote = None;
+        }
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {

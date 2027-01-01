@@ -28,6 +28,7 @@ const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// 关闭输入后，等适配器自己退出的时间。
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_LINES: usize = 8;
+const TITLE_CHARS: usize = 60;
 
 /// 界面发给智能体的操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +122,7 @@ enum Pending {
     Prompt,
     SetOption,
     Login,
+    Title,
 }
 
 struct Client<'a> {
@@ -136,6 +138,8 @@ struct Client<'a> {
     initialized: Value,
     session: Option<String>,
     ready: bool,
+    /// 新会话还没有标题。
+    untitled: bool,
     queued: VecDeque<String>,
     prompting: bool,
     permissions: HashMap<u64, Value>,
@@ -170,6 +174,7 @@ async fn run(
         initialized: Value::Null,
         session: None,
         ready: false,
+        untitled: false,
         queued: VecDeque::new(),
         prompting: false,
         permissions: HashMap::new(),
@@ -343,6 +348,14 @@ impl Client<'_> {
         }
         if let Some(text) = self.queued.pop_front() {
             self.prompting = true;
+            // 没有标题时 Codex 会另开一个会话来起名：要多花一次额度，而且那个会话
+            // 不听 `gateway_env` 里的设置，会把密钥临时写进用户文件夹。
+            let untitled = std::mem::take(&mut self.untitled);
+            if untitled && self.kind == AgentKind::Codex && self.gateway.is_some() {
+                let title: String = text.chars().take(TITLE_CHARS).collect();
+                let params = json!({"sessionId": self.session, "title": title});
+                self.request("session/set_title", params, Pending::Title);
+            }
             let params = json!({
                 "sessionId": self.session,
                 "prompt": [{"type": "text", "text": text}],
@@ -473,6 +486,7 @@ impl Client<'_> {
                         tr("智能体没有返回会话编号", "The agent returned no session").into(),
                     );
                 }
+                self.untitled = true;
                 self.ask_first(result, context_lost);
             }
             (Pending::Resume, None) => {
@@ -517,6 +531,7 @@ impl Client<'_> {
             (Pending::SetOption, None) => {
                 self.emit(AgentEvent::Options(config_options(&result)));
             }
+            (Pending::Title, _) => {}
             (Pending::Login, None) => self.emit(AgentEvent::LoggedIn),
             (Pending::SetOption | Pending::Login, Some(error)) => {
                 self.emit(AgentEvent::Error(error_text(&error)));
