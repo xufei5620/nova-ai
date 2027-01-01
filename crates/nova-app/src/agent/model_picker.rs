@@ -40,6 +40,11 @@ fn bolt() -> Icon {
     Icon::default().data(SVG)
 }
 
+/// 说明里只写了模型名，不是一句话。
+fn is_name(text: &str) -> bool {
+    (1..=24).contains(&text.len()) && !text.contains('·') && !text.ends_with('.')
+}
+
 fn position(option: &ConfigOption) -> usize {
     let at = option
         .choices
@@ -321,8 +326,14 @@ impl ModelPicker {
 impl Render for ModelPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let speed = self.render_speed(cx);
-        let model = self.model.as_ref().map(|option| self.label(option));
-        let effort = self.effort.as_ref().map(|option| {
+        let model = self.model.as_ref().map(|option| {
+            let chosen = option.choices.iter().find(|c| c.value == option.current);
+            // 选的是“默认”时，直接说现在是哪个模型。
+            let actual = chosen.filter(|c| c.value == "default" && is_name(&c.description));
+            actual.map_or_else(|| self.label(option), |c| c.description.clone())
+        });
+        let effort = self.effort.as_ref().filter(|o| o.current != "default");
+        let effort = effort.map(|option| {
             div()
                 .text_color(effort_color(&option.current, cx))
                 .child(SharedString::from(self.label(option)))
@@ -348,5 +359,62 @@ impl Render for ModelPicker {
                 .content(move |_, _, cx| this.update(cx, |this, cx| this.render_panel(cx)))
         });
         div().flex().items_center().children(speed).children(picker)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use gpui_kit::{AppContext as _, TestAppContext, base::Root};
+    use nova_agents::{AgentKind, ConfigChoice, ConfigOption};
+
+    use super::{Chosen, ModelPicker, is_name};
+
+    #[gpui_kit::test]
+    fn the_bolt_turns_fast_mode_on_and_off(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let option = |current: &str| ConfigOption {
+            id: "fast-mode".into(),
+            category: "speed".into(),
+            name: "Speed".into(),
+            current: current.into(),
+            choices: ["off", "fast"]
+                .map(|value| ConfigChoice {
+                    value: value.into(),
+                    name: value.into(),
+                    description: String::new(),
+                })
+                .into(),
+        };
+        let picker = cx.new(|cx| ModelPicker::new(AgentKind::Codex, cx));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        cx.update(|cx| {
+            cx.subscribe(&picker, move |_, event: &Chosen, _| {
+                sink.borrow_mut()
+                    .push((event.category, event.value.clone()))
+            })
+            .detach()
+        });
+        let view = picker.clone();
+        let window = cx.add_window(|window, cx| Root::new(view, window, cx));
+        for now in ["off", "fast"] {
+            cx.update_window(window.into(), |_, window, cx| {
+                picker.update(cx, |picker, cx| {
+                    picker.sync(AgentKind::Codex, &[option(now)], window, cx);
+                    picker.toggle_speed(cx);
+                })
+            })
+            .unwrap();
+        }
+        let expected = ["fast", "off"].map(|value| ("speed", value.to_string()));
+        assert_eq!(*seen.borrow(), expected);
+    }
+
+    #[test]
+    fn tells_a_model_name_from_a_sentence() {
+        assert!(is_name("Opus 5.6"));
+        assert!(!is_name("") && !is_name("Our best model.") && !is_name("Opus 5.6 · $4"));
     }
 }

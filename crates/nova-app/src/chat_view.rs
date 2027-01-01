@@ -286,6 +286,8 @@ impl ChatView {
             let _ = this.update(cx, |this, cx| {
                 for result in results {
                     match result {
+                        // 同一个文件拖两次只留一份。
+                        Ok(attachment) if this.attachments.contains(&attachment) => {}
                         Ok(attachment) => this.attachments.push(attachment),
                         Err(error) => this.attachment_error = Some(error.into()),
                     }

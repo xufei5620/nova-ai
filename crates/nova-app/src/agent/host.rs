@@ -32,6 +32,10 @@ pub trait AgentHost: Send + Sync + 'static {
         cwd: PathBuf,
         start: SessionStart,
     ) -> (AgentHandle, UnboundedReceiver<AgentEvent>);
+    /// 演示用的模型名不能和真实的记在一起。
+    fn is_demo(&self) -> bool {
+        false
+    }
     /// 存放各会话改动记录的文件夹。
     fn snapshots(&self) -> &Path;
 
@@ -115,6 +119,10 @@ impl DemoHost {
 }
 
 impl AgentHost for DemoHost {
+    fn is_demo(&self) -> bool {
+        true
+    }
+
     fn check(&self, _: AgentKind) -> Setup {
         Setup::Ready(AgentCommand {
             program: PathBuf::new(),

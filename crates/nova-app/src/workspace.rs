@@ -1,3 +1,4 @@
+mod selection;
 mod sidebar;
 
 use std::{
@@ -126,6 +127,18 @@ impl Workspace {
         this.load_sessions(cx);
         Downloads::shared(&this.agent_host, &this.store, cx)
             .update(cx, |downloads, cx| downloads.prepare_ahead(cx));
+        // 侧边栏里“几分钟前”要跟着时间变。
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(60))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
         this
     }
 
@@ -236,11 +249,17 @@ impl Workspace {
         let sessions = self.store.sessions();
         let (places, projects) = (self.store.places(), self.store.projects());
         let collapsed = self.store.setting(sidebar::COLLAPSED);
+        let (closed, sort) = (
+            self.store.setting(sidebar::CLOSED),
+            self.store.setting(sidebar::SORT),
+        );
         cx.spawn(async move |this, cx| {
             let records = records.await;
             let places = places.await.ok().and_then(Result::ok);
             let projects = projects.await.ok().and_then(Result::ok);
             let collapsed = collapsed.await.ok().and_then(Result::ok).flatten();
+            let closed = closed.await.ok().and_then(Result::ok).flatten();
+            let sort = sort.await.ok().and_then(Result::ok).flatten();
             let Ok(result) = sessions.await else { return };
             let _ = this.update(cx, |this, cx| {
                 for (id, place) in places.unwrap_or_default() {
@@ -248,6 +267,12 @@ impl Workspace {
                 }
                 this.sidebar.projects = projects.unwrap_or_default();
                 this.sidebar.collapsed = collapsed.as_deref() == Some("true");
+                this.sidebar.closed = closed
+                    .iter()
+                    .flat_map(|keys| keys.lines())
+                    .map(Into::into)
+                    .collect();
+                this.sidebar.by_name = sort.as_deref() == Some(sidebar::BY_NAME);
                 // 先认出智能体会话，否则点开时会被当成普通聊天。
                 let result = match records {
                     Ok(Ok(records)) => {
@@ -402,12 +427,6 @@ impl Workspace {
         self.show_chat(uuid::Uuid::new_v4().to_string(), Vec::new(), window, cx);
     }
 
-    /// 能选来放新对话的项目，包括用过的文件夹。
-    fn project_choices(&self, cx: &App) -> Vec<Project> {
-        let projects = self.sections(cx).projects.into_iter();
-        projects.map(|(project, _)| project).collect()
-    }
-
     /// 还没发消息的当前对话要放进哪个项目，发出第一条消息时归进去。
     fn plan_project(&mut self, key: Option<String>, cx: &mut Context<Self>) {
         let project = key.as_ref().map(|key| {
@@ -453,19 +472,18 @@ impl Workspace {
 
     /// 项目是文件夹时，用上次在那里的 Claude Code 或 Codex；否则新建聊天。
     fn new_in_project(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        match Path::new(key).is_absolute() {
-            true => {
-                let kind = self.last_kind(key);
-                // 文件夹在创建时确定，所以不用之前开着的空任务。
-                let empty = self.unused(self.agents.keys());
-                if let Some(id) = empty.filter(|id| !self.agents[id].read(cx).has_draft(cx)) {
-                    self.agents.remove(&id);
-                }
-                let id = uuid::Uuid::new_v4().to_string();
-                self.show_agent(id, None, Some(key.into()), window, cx);
-                self.agents[&self.active].update(cx, |agent, cx| agent.set_kind(kind, cx));
+        if Path::new(key).is_absolute() {
+            let kind = self.last_kind(key);
+            // 文件夹在创建时确定，所以不用之前开着的空任务。
+            let empty = self.unused(self.agents.keys());
+            if let Some(id) = empty.filter(|id| !self.agents[id].read(cx).has_draft(cx)) {
+                self.agents.remove(&id);
             }
-            false => self.new_chat(window, cx),
+            let id = uuid::Uuid::new_v4().to_string();
+            self.show_agent(id, None, Some(key.into()), window, cx);
+            self.agents[&self.active].update(cx, |agent, cx| agent.set_kind(kind, cx));
+        } else {
+            self.new_chat(window, cx);
         }
         self.plan_project(Some(key.into()), cx);
     }
@@ -724,6 +742,8 @@ impl Workspace {
         let entry = known.map(|index| self.sessions.remove(index));
         self.sessions
             .insert(0, entry.unwrap_or_else(|| session.clone()));
+        let place = self.sidebar.places.entry(session.id.clone()).or_default();
+        place.used = Some(sidebar::now());
         if let Some(key) = self.planned.remove(&session.id) {
             self.change_place(&session.id, |place| place.project = Some(key), cx);
         }
@@ -834,9 +854,9 @@ mod tests {
     use gpui_kit::{AnyWindowHandle, AppContext as _, SharedString, component::WindowExt as _};
     use gpui_kit::{Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _};
     use nova_core::{DemoBackend, Message};
-    use nova_store::{AgentRecord, SessionSummary, Store};
+    use nova_store::{AgentRecord, Project, SessionSummary, Store};
 
-    use super::Workspace;
+    use super::{ChatEvent, Workspace, folder_project};
     use crate::agent::{AgentView, DemoHost};
 
     fn open(store: Store, cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Workspace>) {
@@ -874,6 +894,48 @@ mod tests {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
             window.click(id, cx);
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn chooses_where_a_new_chat_goes(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let store = Store::in_memory().unwrap();
+        let (window, workspace) = open(store, cx);
+        let choose = |project: Option<Project>, cx: &mut TestAppContext| {
+            workspace.update(cx, |this, cx| {
+                this.chats[&this.active].update(cx, |_, cx| {
+                    cx.emit(ChatEvent::ChoosePlace(project));
+                })
+            });
+            cx.run_until_parked();
+        };
+        let group = Project {
+            key: "编号".into(),
+            name: "论文".into(),
+        };
+        // 自己建的项目只是分组，仍然是聊天。
+        choose(Some(group), cx);
+        workspace.read_with(cx, |this, _| {
+            assert_eq!(this.planned[&this.active], "编号");
+            assert!(this.agents.is_empty());
+        });
+        choose(None, cx);
+        workspace.read_with(cx, |this, _| assert!(this.planned.is_empty()));
+        // 聊天看不到文件，选了文件夹就换成能干活的。
+        let folder = std::env::temp_dir();
+        choose(Some(folder_project(&folder)), cx);
+        workspace.read_with(cx, |this, _| {
+            assert!(this.agents.contains_key(&this.active));
+            assert_eq!(this.planned[&this.active], folder.to_string_lossy());
+        });
+        // 再点“新建”是一个哪里都不属于的新对话。
+        cx.update_window(window.into(), |_, window, cx| {
+            workspace.update(cx, |this, cx| {
+                this.new_chat(window, cx);
+                assert!(!this.planned.contains_key(&this.active));
+            })
         })
         .unwrap();
     }
@@ -1165,7 +1227,7 @@ mod tests {
         assert_eq!(layout(&view, cx), expected);
         click(window.into(), "collapse-sidebar", cx);
         // 重新打开后还在原来的位置，侧边栏也还是收起的。
-        let (window, view) = open(store, cx);
+        let (window, view) = open(store.clone(), cx);
         wait(cx, |cx| {
             view.read_with(cx, |view, _| view.sessions.len() == 3)
         });
@@ -1177,5 +1239,30 @@ mod tests {
             layout(&view, cx),
             (vec![], ids(&["chat"]), ids(&["task"]), ids(&["other"]))
         );
+
+        // 收起的分区和排序方式重新打开后还在；选中的会话一起移动。
+        click(window.into(), "@recent", cx);
+        view.update(cx, |view, cx| {
+            view.sidebar.selected = Some(Vec::new());
+            cx.notify();
+        });
+        click(window.into(), "session-task", cx);
+        view.update(cx, |view, cx| {
+            assert_eq!(view.sidebar.selected, Some(vec!["task".into()]));
+            view.change_selected(|place| place.archived = true, cx);
+            assert!(view.sidebar.selected.is_none());
+            assert_eq!(view.sections(cx).archived, ids(&["task", "other"]));
+            view.set_by_name(true, cx);
+            view.change_place("other", |place| place.archived = false, cx);
+            assert_eq!(view.sections(cx).recent, ids(&["chat", "other"]));
+        });
+        let (_, view) = open(store.clone(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 3)
+        });
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.sidebar.closed, ["@recent"]);
+            assert_eq!(view.sections(cx).recent, ids(&["chat", "other"]));
+        });
     }
 }

@@ -27,8 +27,8 @@ use gpui_kit::{
     *,
 };
 use nova_agents::{
-    AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, ConfigOption, Entry, FieldAnswer,
-    LoginMethod, PermissionRequest, PlanStep, PlanStepStatus, Prompt, QuestionRequest,
+    AgentCommand, AgentEvent, AgentHandle, AgentKind, Approval, ChoiceKind, ConfigOption, Entry,
+    FieldAnswer, LoginMethod, PermissionRequest, PlanStep, PlanStepStatus, Prompt, QuestionRequest,
     SessionStart, Setup, SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus,
     Transcript, TurnEnd, file_patch, open_login, preview_change, relative_path,
 };
@@ -140,6 +140,7 @@ enum SetupState {
 }
 
 /// 输入框里等着发送的附件。
+#[derive(PartialEq)]
 enum Attached {
     /// 图片，直接交给它看。
     Content(Attachment),
@@ -184,8 +185,9 @@ fn short_count(count: u64) -> String {
     }
 }
 
-fn options_key(kind: AgentKind) -> String {
-    format!("agent-options-{}", kind.key())
+fn options_key(kind: AgentKind, demo: bool) -> String {
+    let demo = if demo { "demo-" } else { "" };
+    format!("agent-options-{demo}{}", kind.key())
 }
 
 struct Preview {
@@ -497,7 +499,7 @@ impl AgentView {
     fn check(&mut self, connect: bool, cx: &mut Context<Self>) {
         self.setup = SetupState::Checking;
         let (host, kind) = (self.host.clone(), self.kind);
-        let saved = self.store.setting(&options_key(kind));
+        let saved = self.store.setting(&options_key(kind, self.host.is_demo()));
         cx.spawn(async move |this, cx| {
             let setup = cx.background_spawn(async move { host.check(kind) }).await;
             let saved = saved.await.ok().and_then(Result::ok).flatten();
@@ -558,9 +560,17 @@ impl AgentView {
         if saved != self.saved
             && let Ok(text) = serde_json::to_string(&saved)
         {
-            drop(self.store.set_setting(&options_key(self.kind), text));
+            drop(
+                self.store
+                    .set_setting(&options_key(self.kind, self.host.is_demo()), text),
+            );
             self.saved = saved;
         }
+    }
+
+    #[cfg(test)]
+    fn is_checking(&self) -> bool {
+        matches!(self.setup, SetupState::Checking)
     }
 
     /// 下载组件期间点的发送，现在可以发了。
@@ -840,6 +850,8 @@ impl AgentView {
             let _ = this.update(cx, |this, cx| {
                 for result in results {
                     match result {
+                        // 同一个文件拖两次只留一份。
+                        Ok(item) if this.attached.contains(&item) => {}
                         Ok(item) => this.attached.push(item),
                         Err(error) => this.attach_error = Some(error.into()),
                     }
@@ -1604,8 +1616,8 @@ impl AgentView {
             alert
                 .title(tr("开启完全访问？", "Turn on full access?"))
                 .description(tr(
-                    "开启后它不再问你，就能修改和删除电脑上的任何文件（不只是这个项目）、运行任何命令、访问网络。万一出错，可能丢失文件或泄露内容。只对当前这个对话有效，新对话仍然从“请求批准”开始。",
-                    "It will change or delete any file on this computer (not only this project), run any command and use the network without asking. A mistake could lose files or leak data. This applies only to this chat; new chats start with “Ask for approval”.",
+                    "开启后它不再问你，就能修改和删除电脑上的任何文件（不只是这个项目）、运行任何命令、访问网络。万一出错，可能丢失文件或泄露内容。只在这个对话里有效，断开重连后要重新开启。",
+                    "It will change or delete any file on this computer (not only this project), run any command and use the network without asking. A mistake could lose files or leak data. This applies only to this chat and ends when it reconnects.",
                 ))
                 .show_cancel(true)
                 .cancel_text(tr("取消", "Cancel"))
@@ -2081,11 +2093,20 @@ impl AgentView {
 
     /// 发第一条消息之前显示的。在哪个文件夹里做，就在输入框上面选。
     fn render_start(&self, cx: &App) -> AnyElement {
+        let mode = self.options.iter().find(|o| o.category == "mode");
+        let asks = mode.is_none_or(|mode| self.kind.approval(&mode.current) == Some(Approval::Ask));
         let note = if self.cwd.is_some() {
-            tr(
-                "它在下面选的文件夹里工作。修改文件、运行命令前都会先问你，改动可以撤销。",
-                "It works in the folder below. It asks before changing files or running commands, and edits can be undone.",
-            )
+            if asks {
+                tr(
+                    "它在下面选的文件夹里工作。修改文件、运行命令前都会先问你，改动可以撤销。",
+                    "It works in the folder below. It asks before changing files or running commands, and edits can be undone.",
+                )
+            } else {
+                tr(
+                    "它在下面选的文件夹里工作，有些操作不会先问你。改动可以撤销。",
+                    "It works in the folder below and will do some things without asking. Edits can be undone.",
+                )
+            }
         } else {
             tr(
                 "先在下面选一个文件夹，它会在里面工作。请只选你信任的文件夹。",
@@ -3065,7 +3086,10 @@ mod tests {
     use std::{
         fs,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
         time::Duration,
     };
 
@@ -3096,10 +3120,18 @@ mod tests {
     struct FakeHost {
         snapshots: PathBuf,
         connections: Mutex<Vec<Connection>>,
+        /// 组件还没下载。
+        missing: AtomicBool,
     }
 
     impl AgentHost for FakeHost {
         fn check(&self, _: AgentKind) -> Setup {
+            if self.missing.load(Ordering::Relaxed) {
+                return Setup::NeedsInstall {
+                    reuse: false,
+                    node: false,
+                };
+            }
             Setup::Ready(AgentCommand {
                 program: PathBuf::new(),
                 args: Vec::new(),
@@ -3113,6 +3145,7 @@ mod tests {
             _: bool,
             _: &dyn Fn(InstallStep) -> bool,
         ) -> Result<(), String> {
+            self.missing.store(false, Ordering::Relaxed);
             Ok(())
         }
 
@@ -3156,6 +3189,7 @@ mod tests {
             let host = Arc::new(FakeHost {
                 snapshots: root.join("snapshots"),
                 connections: Mutex::default(),
+                missing: AtomicBool::new(false),
             });
             let mut view = None;
             let (agent_host, recent) = (host.clone(), vec![dir.clone()]);
@@ -3422,6 +3456,27 @@ mod tests {
             f.request(cx),
             AgentRequest::Prompt(p) if p.text == "开始\n\n早\n\n晚"
         ));
+    }
+
+    #[gpui_kit::test]
+    fn sends_by_itself_once_downloaded(cx: &mut TestAppContext) {
+        let f = Fixture::new("download", cx);
+        f.host.missing.store(true, Ordering::Relaxed);
+        f.view.update(cx, |view, cx| view.check(true, cx));
+        f.wait(cx, |f, cx| {
+            let command = |view: &AgentView, _: &_| view.command().is_none();
+            f.view.read_with(cx, command) && f.view.read_with(cx, |view, _| !view.is_checking())
+        });
+        cx.update_window(f.window.into(), |_, window, cx| {
+            f.view.update(cx, |view, cx| {
+                view.set_draft("你好".into(), Vec::new(), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        f.click("send-agent", cx);
+        assert!(matches!(f.request(cx), AgentRequest::Prompt(p) if p.text == "你好"));
+        assert!(!f.host.missing.load(Ordering::Relaxed));
     }
 
     #[gpui_kit::test]

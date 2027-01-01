@@ -104,7 +104,7 @@ pub fn mode_hint(kind: AgentKind, choice: &ConfigChoice) -> String {
             "Acts on its own and asks when something looks risky",
         ),
         Some(Approval::Everything) => tr(
-            "不再问你，能改动电脑上的任何文件（有风险）",
+            "不再问你，电脑上的文件都能改，有风险",
             "Never asks and can change any file on this computer (risky)",
         ),
         None if choice.value == "workspace-write" => tr(

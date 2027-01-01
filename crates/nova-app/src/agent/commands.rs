@@ -18,7 +18,7 @@ pub fn menu_item(label: String, hint: String) -> PopupMenuItem {
     }
     let (label, hint) = (SharedString::from(label), SharedString::from(hint));
     PopupMenuItem::element(move |_, cx| {
-        div().max_w(px(320.)).child(label.clone()).child(
+        div().max_w(px(380.)).child(label.clone()).child(
             div()
                 .truncate()
                 .text_xs()
