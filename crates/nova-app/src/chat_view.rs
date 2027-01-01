@@ -29,6 +29,7 @@ use crate::{
     model_menu::ModelMenu,
     reply_text::shown,
     settings_view::direct_warning,
+    side_panel::{self, SidePanel},
 };
 
 /// 两次界面刷新的最小间隔。期间到达的文字片段合并成一次更新。
@@ -89,6 +90,7 @@ pub struct ChatView {
     images: ImageCache,
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
+    panel: Entity<SidePanel>,
     /// 丢弃即取消：流随任务一起释放，后端随之停止。
     reply: Option<Task<()>>,
     _subscription: Subscription,
@@ -115,6 +117,10 @@ impl ChatView {
                 this.send(window, cx);
             }
         });
+        let panel = cx.new(|cx| {
+            let (id, store, source) = (id.clone(), store.clone(), Default::default());
+            SidePanel::new(id, store, source, None, true, count > 0, window, cx)
+        });
         Self {
             id,
             store,
@@ -136,6 +142,7 @@ impl ChatView {
                 state.scroll_to_end(cx);
                 state
             }),
+            panel,
             reply: None,
             _subscription: subscription,
         }
@@ -188,6 +195,8 @@ impl ChatView {
         self.input.update(cx, |input, cx| {
             input.set_placeholder(placeholder(), window, cx)
         });
+        self.panel
+            .update(cx, |panel, cx| panel.language_changed(window, cx));
         // 按钮文字的长度变了，消息高度可能也变了。
         let count = self.session.messages().len();
         self.scroller
@@ -303,6 +312,7 @@ impl ChatView {
         let count = self.session.messages().len();
         if count == 2 {
             drop(self.store.create_session(summary.clone()));
+            self.panel.update(cx, |panel, cx| panel.keep(cx));
         }
         self.save(count - 2, cx);
         self.save(count - 1, cx);
@@ -725,7 +735,7 @@ fn clean_title(text: &str) -> Option<String> {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let streaming = self.session.is_streaming();
         let (view, paste_view) = (cx.entity(), cx.entity());
         let pending: Vec<_> = self
@@ -794,8 +804,14 @@ impl Render for ChatView {
             .aria_label(tr("消息", "Message"))
             .on_paste(move |item, _, cx| paste_view.update(cx, |this, cx| this.paste(item, cx)));
         let input = composer(attached, input, left, right.collect(), cx);
-        div()
+        let toggle = side_panel::toggle_button(&self.panel, cx).map(|button| {
+            let row = div().px_3().pt_2().flex().justify_end().child(button);
+            // 新会话的内容居中，按钮不占位置。
+            row.when(fresh, |row| row.absolute().top_0().right_0())
+        });
+        let conversation = div()
             .size_full()
+            .relative()
             .flex()
             .flex_col()
             .bg(cx.theme().background)
@@ -804,6 +820,7 @@ impl Render for ChatView {
             .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
                 this.add_files(files.paths().to_vec(), cx)
             }))
+            .children(toggle)
             .when(fresh, |this| {
                 this.justify_center().child(
                     div()
@@ -846,7 +863,8 @@ impl Render for ChatView {
                             ),
                     )
             }))
-            .child(div().w_full().max_w(px(760.)).mx_auto().p_4().child(input))
+            .child(div().w_full().max_w(px(760.)).mx_auto().p_4().child(input));
+        side_panel::layout(conversation, &self.panel, window, cx)
     }
 }
 

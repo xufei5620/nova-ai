@@ -12,6 +12,7 @@ mod model;
 mod model_menu;
 mod reply_text;
 mod settings_view;
+mod side_panel;
 mod theme;
 mod update;
 mod workspace;

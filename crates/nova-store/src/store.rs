@@ -182,6 +182,11 @@ impl Store {
                     params![session],
                 )?;
             }
+            // 右侧栏的样子存在设置里。
+            tx.execute(
+                "DELETE FROM settings WHERE key = 'panel-' || ?1",
+                params![session],
+            )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", params![session])?;
             tx.commit()
         })

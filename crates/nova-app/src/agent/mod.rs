@@ -8,6 +8,7 @@ mod question;
 mod steps;
 mod view;
 
+pub use changes::ChangesView;
 pub use host::{AgentHost, DemoHost, LocalHost};
 pub use labels::brand_icon;
 pub use view::{AgentEventKind, AgentView, Restored};

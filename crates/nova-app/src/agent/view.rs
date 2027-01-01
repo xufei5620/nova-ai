@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,15 +11,13 @@ use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::{FutureExt as _, StreamExt as _};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-        WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
         clipboard::Clipboard,
         diff::{Diff, DiffFile, DiffState},
         input::{InputEvent, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
-        resizable::{h_resizable, resizable_panel},
         spinner::Spinner,
         text::{TextView, TextViewState},
     },
@@ -27,9 +26,9 @@ use gpui_kit::{
 };
 use nova_agents::{
     AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, ConfigOption, Entry, FieldAnswer,
-    InstallStep, LoginMethod, PermissionRequest, PlanStep, PlanStepStatus, Prompt, QuestionRequest,
-    SessionStart, Setup, SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus,
-    Transcript, TurnEnd, file_patch, open_login, preview_change, relative_path,
+    InstallStep, LoginMethod, PermissionRequest, Prompt, QuestionRequest, SessionStart, Setup,
+    SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus, Transcript, TurnEnd,
+    file_patch, open_login, preview_change, relative_path,
 };
 use nova_core::{Attachment, AttachmentContent, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
@@ -50,6 +49,7 @@ use crate::{
     attachments::{ImageCache, Source, from_clipboard},
     composer::{Worker, composer, send_button, stop_button, worker_picker},
     reply_text::shown,
+    side_panel::{self, Progress, SidePanel, Source as PanelSource, Step, StepState},
 };
 
 /// 两次界面刷新的最小间隔。期间到达的事件合并成一次更新。
@@ -61,8 +61,6 @@ const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 const TITLE_CHARS: usize = 30;
 /// 工具输出在界面里最多显示的行数。
 const OUTPUT_LINES: usize = 200;
-/// 窗口比这窄时，改动和对话不并排，只显示其中一个。
-const SIDE_BY_SIDE: Pixels = px(1000.);
 const NODE_URL: &str = "https://nodejs.org/";
 /// 失败后点“继续”时发出的话。
 fn resume_text() -> &'static str {
@@ -242,7 +240,7 @@ pub struct AgentView {
     plan_open: bool,
     changes: Entity<ChangesView>,
     changes_error: Option<SnapshotError>,
-    show_changes: bool,
+    panel: Entity<SidePanel>,
     input: Entity<TextareaState>,
     /// 输入框里的提示是不是工作期间的那一句。
     hinted: bool,
@@ -309,6 +307,19 @@ impl AgentView {
             ),
         };
         let count = entries.len();
+        let this = cx.weak_entity();
+        let source = PanelSource {
+            progress: Some(Rc::new(move |cx| {
+                let this = this.upgrade();
+                this.map(|this| this.read(cx).progress())
+                    .unwrap_or_default()
+            })),
+            changes: Some(changes.clone()),
+        };
+        let panel = cx.new(|cx| {
+            let (id, store) = (id.clone(), store.clone());
+            SidePanel::new(id, store, source, cwd.clone(), false, !fresh, window, cx)
+        });
         let mut this = Self {
             id,
             store,
@@ -352,7 +363,7 @@ impl AgentView {
             plan_open: false,
             changes,
             changes_error: None,
-            show_changes: false,
+            panel,
             input,
             hinted: false,
             attached: Vec::new(),
@@ -381,6 +392,8 @@ impl AgentView {
             input.set_placeholder(placeholder(self.running), window, cx)
         });
         self.changes.update(cx, |_, cx| cx.notify());
+        self.panel
+            .update(cx, |panel, cx| panel.language_changed(window, cx));
         let count = self.log.entries().len();
         self.scroller
             .update(cx, |scroller, cx| scroller.remeasure_items(0..count, cx));
@@ -667,7 +680,9 @@ impl AgentView {
             return;
         }
         self.disconnect();
-        self.cwd = Some(path);
+        self.cwd = Some(path.clone());
+        self.panel
+            .update(cx, |panel, cx| panel.set_folder(Some(path), cx));
         self.connect(cx);
         cx.notify();
     }
@@ -847,6 +862,7 @@ impl AgentView {
         if first {
             drop(self.store.create_session(summary.clone()));
             self.save_record(cx);
+            self.panel.update(cx, |panel, cx| panel.keep(cx));
         }
         self.failed = false;
         let images: Vec<_> = prompt
@@ -1251,6 +1267,7 @@ impl AgentView {
     }
 
     fn refresh_changes(&mut self, cx: &mut Context<Self>) {
+        self.panel.update(cx, |panel, cx| panel.refresh(cx));
         let Some(error) = &self.changes_error else {
             self.changes.update(cx, |changes, cx| changes.refresh(cx));
             return;
@@ -1293,7 +1310,6 @@ impl AgentView {
                     });
                 }
             }
-            ChangesEvent::Close => self.show_changes = false,
         }
         cx.notify();
     }
@@ -1541,7 +1557,6 @@ impl AgentView {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.changes.read(cx).file_count(cx);
         let folder = self.cwd.clone().map(|cwd| {
             Button::new("open-folder")
                 .ghost()
@@ -1571,20 +1586,7 @@ impl AgentView {
             )
             .children(folder)
             .child(div().flex_1())
-            .child(
-                Button::new("toggle-changes")
-                    .ghost()
-                    .small()
-                    .label(format!("{} ({count})", tr("改动", "Changes")))
-                    .selected(self.show_changes)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_changes = !this.show_changes;
-                        if this.show_changes {
-                            this.refresh_changes(cx);
-                        }
-                        cx.notify();
-                    })),
-            )
+            .children(side_panel::toggle_button(&self.panel, cx))
     }
 
     /// 权限、模型或思考强度的选择按钮。
@@ -2511,9 +2513,7 @@ impl AgentView {
         for index in group.filter(|_| open) {
             rows.extend(match &self.log.entries()[index] {
                 Entry::Tool(tool) => Some(self.render_tool(index, tool, cx).into_any_element()),
-                Entry::Plan { steps } => {
-                    Some(Self::render_plan_steps(steps, cx).into_any_element())
-                }
+                Entry::Plan { steps } => Some(side_panel::plan_steps(steps, cx).into_any_element()),
                 _ => self.render_thought(index, only_thoughts, cx),
             });
         }
@@ -2551,7 +2551,7 @@ impl AgentView {
             .small()
             .label(path)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.show_changes = true;
+                this.panel.update(cx, |panel, cx| panel.open_changes(cx));
                 this.changes
                     .update(cx, |changes, cx| changes.show_file(&target, cx));
                 cx.notify();
@@ -2595,39 +2595,10 @@ impl AgentView {
         )
     }
 
-    fn render_plan_steps(plan: &[PlanStep], cx: &App) -> Div {
-        let muted = cx.theme().muted_foreground;
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .text_sm()
-            .children(plan.iter().map(|step| {
-                let icon = match step.status {
-                    PlanStepStatus::Completed => IconName::CircleCheck,
-                    PlanStepStatus::InProgress => IconName::LoaderCircle,
-                    PlanStepStatus::Pending => IconName::Minus,
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(step.status == PlanStepStatus::Completed, |this| {
-                        this.text_color(muted)
-                    })
-                    .child(Icon::new(icon).small())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(SharedString::from(step.content.clone())),
-                    )
-            }))
-    }
-
     /// 工作期间一直显示的计划进度。
     fn render_plan(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.running {
+        // 右侧栏里已经有完整的进度，不用写两遍。
+        if !self.running || self.panel.read(cx).shows_progress() {
             return None;
         }
         let turn = &self.log.entries()[self.log.turn_start()..];
@@ -2683,7 +2654,7 @@ impl AgentView {
                             .id("plan-steps")
                             .max_h(px(200.))
                             .overflow_y_scroll()
-                            .child(Self::render_plan_steps(plan, cx)),
+                            .child(side_panel::plan_steps(plan, cx)),
                     )
                 })
                 .into_any_element(),
@@ -2784,6 +2755,54 @@ impl AgentView {
             })
     }
 
+    /// 给右侧栏的进度。只用通用的对话记录，所以各家都有。
+    fn progress(&self) -> Progress {
+        let turn = &self.log.entries()[self.log.turn_start()..];
+        let cwd = self.cwd.as_deref().unwrap_or(Path::new(""));
+        let waiting = self.needs_approval();
+        let took = self.took.map(|took| steps::duration(took.as_secs()));
+        let status = if waiting {
+            tr("等你决定后继续", "Waiting for your decision").into()
+        } else if self.running {
+            steps::activity(turn, cwd)
+        } else if self.failed {
+            tr("出错停下了", "Stopped by an error").into()
+        } else {
+            took.map(|took| format!("{} {took}", tr("这一轮结束了，用时", "Finished in")))
+                .unwrap_or_default()
+        };
+        let plan = turn.iter().rev().find_map(|entry| match entry {
+            Entry::Plan { steps } => Some(steps.clone()),
+            _ => None,
+        });
+        let step = |tool: &ToolCall| {
+            let waiting = self.permissions.iter().any(|r| r.tool.id == tool.id);
+            let state = match tool.status {
+                _ if waiting => StepState::Waiting,
+                ToolStatus::Completed => StepState::Done,
+                ToolStatus::Failed => StepState::Failed,
+                _ => StepState::Running,
+            };
+            Step {
+                icon: tool_icon(tool.kind),
+                title: steps::describe(tool, cwd, state == StepState::Running),
+                state,
+            }
+        };
+        let tools = turn.iter().filter_map(|entry| match entry {
+            Entry::Tool(tool) => Some(step(tool)),
+            _ => None,
+        });
+        Progress {
+            status,
+            running: self.running,
+            waiting,
+            failed: self.failed,
+            plan: plan.unwrap_or_default(),
+            steps: tools.collect(),
+        }
+    }
+
     /// 正在做什么、用了多久；做完后是这一轮的结果。
     fn render_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let muted = cx.theme().muted_foreground;
@@ -2828,7 +2847,7 @@ impl AgentView {
                 .disabled(!self.can_submit())
                 .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
         });
-        let review = (count > 0 && !self.show_changes).then(|| {
+        let review = (count > 0 && !self.panel.read(cx).shows_changes()).then(|| {
             let (added, removed) = self.changes.read(cx).line_count(cx);
             Button::new("review-changes")
                 .small()
@@ -2838,8 +2857,7 @@ impl AgentView {
                     tr("个文件", "files")
                 ))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_changes = true;
-                    this.refresh_changes(cx);
+                    this.panel.update(cx, |panel, cx| panel.open_changes(cx));
                     cx.notify();
                 }))
         });
@@ -2909,15 +2927,14 @@ impl Render for AgentView {
                 input.set_placeholder(placeholder(self.running), window, cx)
             });
         }
-        let wide = window.viewport_size().width >= SIDE_BY_SIDE;
-        let content = match (self.show_changes, wide) {
-            (false, _) => self.render_conversation(cx),
-            (true, false) => self.changes.clone().into_any_element(),
-            (true, true) => h_resizable("agent-panels")
-                .child(resizable_panel().child(self.render_conversation(cx)))
-                .child(resizable_panel().size(px(480.)).child(self.changes.clone()))
-                .into_any_element(),
-        };
+        let conversation = div()
+            .size_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(self.render_toolbar(cx))
+            .child(div().flex_1().min_h_0().child(self.render_conversation(cx)));
+        let content = side_panel::layout(conversation, &self.panel, window, cx);
         div()
             .size_full()
             .flex()
@@ -2929,8 +2946,7 @@ impl Render for AgentView {
                 let paths = files.paths().iter().cloned();
                 this.attach(paths.map(Source::File).collect(), cx)
             }))
-            .child(self.render_toolbar(cx))
-            .child(div().flex_1().min_h_0().child(content))
+            .child(content)
     }
 }
 
@@ -3176,7 +3192,7 @@ mod tests {
         });
 
         // 接受之后从新的起点对比，再发消息时不重新记录起点。
-        f.click("toggle-changes", cx);
+        f.click("toggle-panel", cx);
         f.click("accept-all", cx);
         f.wait(cx, |f, cx| {
             f.view
@@ -3386,8 +3402,11 @@ mod tests {
         f.emit(AgentEvent::Tool(edit), cx);
         f.emit(AgentEvent::TurnEnded(TurnEnd::Done), cx);
         f.click("group-1-0", cx);
-        f.view.read_with(cx, |view, _| {
-            assert!(view.show_changes);
+        f.view.read_with(cx, |view, cx| {
+            assert!(view.panel.read(cx).shows_changes());
+            let progress = view.progress();
+            assert!(progress.plan.is_empty() && !progress.running);
+            assert_eq!(progress.steps.len(), 2, "没有计划的也有步骤");
             assert!(view.took.is_some());
         });
     }

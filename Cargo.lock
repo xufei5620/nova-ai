@@ -4804,6 +4804,7 @@ dependencies = [
  "futures-util",
  "global-hotkey",
  "gpui-kit",
+ "ignore",
  "image",
  "nova-agents",
  "nova-core",
