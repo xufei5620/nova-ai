@@ -11,7 +11,7 @@ $links = "$([Environment]::GetFolderPath('Desktop'))\Nova AI.lnk", "$([Environme
 $work = Join-Path ([IO.Path]::GetTempPath()) "nova-update-test-$PID"
 $log = "$work\probe.log"
 $probe = "$PSScriptRoot\..\target\release\examples\probe.exe"
-New-Item -ItemType Directory "$work\packages", "$work\site\feed" | Out-Null
+New-Item -ItemType Directory "$work\site" | Out-Null
 Set-Content "$work\notes.md" 'notes'
 
 function Assert($ok, $what) {
@@ -32,12 +32,7 @@ function WaitLog($line) {
 }
 function Installed { ([xml](Get-Content "$root\current\sq.version")).package.metadata.version }
 function Publish($version, $minVersion = '0.1.0') {
-    & "$PSScriptRoot\pack.ps1" -Version $version -Channel beta -Exe $probe -Notes "$work\notes.md" -OutputDir "$work\packages"
-    New-Item -ItemType Directory "$work\site\v$version" | Out-Null
-    Copy-Item "$work\packages\*-$version-*.nupkg" "$work\site\v$version"
-    $feed = Get-Content "$work\packages\releases.beta.json" -Raw | ConvertFrom-Json
-    $feed | Add-Member MinVersion $minVersion
-    $feed | ConvertTo-Json -Depth 5 | Set-Content "$work\site\feed\releases.beta.json"
+    & "$PSScriptRoot\publish-local.ps1" -Version $version -Exe $probe -Site "$work\site" -Notes "$work\notes.md" -MinVersion $minVersion
 }
 
 # 旧版：装好，并放一份假的聊天记录。
@@ -48,7 +43,7 @@ Assert ((Test-Path "$oldApp\nova-app.exe") -and (Test-Path $links[0]) -and (Test
 
 $env:NOVA_PROBE_LOG = $log
 Publish '9.0.0-beta.1'
-$setup = (Get-ChildItem "$work\packages\*Setup.exe").FullName
+$setup = (Get-ChildItem "$work\site\packages\*Setup.exe").FullName
 
 # 旧版开着时删不掉，要完整留着；下次启动再删。
 $held = [IO.File]::Open("$oldApp\nova-app.exe", 'Open', 'Read', 'Read')
