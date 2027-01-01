@@ -12,10 +12,8 @@ use serde::Deserialize;
 
 use crate::{
     anthropic,
-    http::{
-        ConfigError, Protocol, client, describe_network, describe_status, endpoint, runtime,
-        unreadable,
-    },
+    http::{ConfigError, Protocol, describe_status, endpoint, runtime, unreadable},
+    route::{RequestError, Route},
 };
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -43,7 +41,8 @@ pub async fn list_models(
     protocol: Protocol,
     base_url: &str,
     api_key: &str,
-) -> Result<Vec<String>, String> {
+    direct: bool,
+) -> Result<Vec<String>, RequestError> {
     let path = match protocol {
         Protocol::OpenAi => "/models",
         Protocol::Anthropic => "/models?limit=1000",
@@ -51,28 +50,35 @@ pub async fn list_models(
     let url = endpoint(protocol, base_url, path).map_err(|e| e.to_string())?;
     let api_key = api_key.trim().to_string();
     if api_key.is_empty() {
-        return Err(ConfigError::EmptyKey.to_string());
+        return Err(ConfigError::EmptyKey.to_string().into());
     }
     let official_openai = url.host_str() == Some("api.openai.com");
     let official_anthropic = url.host_str() == Some("api.anthropic.com");
     let request = async move {
-        let request = client()?.get(url).timeout(TIMEOUT);
+        let route = Route::to(&url, direct)?;
+        let request = route.client.get(url).timeout(TIMEOUT);
         let request = match protocol {
             Protocol::OpenAi => request.bearer_auth(api_key),
             Protocol::Anthropic => request
                 .header("x-api-key", api_key)
                 .header("anthropic-version", anthropic::VERSION),
         };
-        let response = request.send().await.map_err(describe_network)?;
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => return Err(route.explain(error).await),
+        };
         match response.status() {
             StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => Err(tr(
                 "这个接口不提供模型列表",
                 "This service does not list its models",
             )
             .into()),
-            status if !status.is_success() => Err(describe_status(response).await),
+            status if !status.is_success() => Err(describe_status(response).await.into()),
             _ => {
-                let body = response.bytes().await.map_err(describe_network)?;
+                let body = match response.bytes().await {
+                    Ok(body) => body,
+                    Err(error) => return Err(route.explain(error).await),
+                };
                 let list: ModelList = serde_json::from_slice(&body).map_err(|_| unreadable())?;
                 Ok(chat_models(list.data, official_openai, official_anthropic))
             }
@@ -81,7 +87,7 @@ pub async fn list_models(
     runtime()
         .spawn(request)
         .await
-        .unwrap_or_else(|_| Err(unreadable()))
+        .unwrap_or_else(|_| Err(unreadable().into()))
 }
 
 /// `sorted` 表示接口给的顺序已经是从新到旧。
@@ -371,7 +377,7 @@ mod tests {
         let body = r#"{"data":[{"type":"model","id":"claude-opus-5-6","created_at":"2026-12-01T00:00:00Z"},{"type":"model","id":"claude-haiku-4-5-20251001"}],"has_more":false}"#;
         let (url, requests) = serve_once("200 OK", body);
         assert_eq!(
-            block_on(list_models(Protocol::Anthropic, &url, "test-key")),
+            block_on(list_models(Protocol::Anthropic, &url, "test-key", false)),
             Ok(vec![
                 "claude-opus-5-6".into(),
                 "claude-haiku-4-5-20251001".into()
@@ -386,7 +392,7 @@ mod tests {
 
         let (url, requests) = serve_once("401 Unauthorized", "{}");
         assert_eq!(
-            block_on(list_models(Protocol::OpenAi, &url, "test-key")),
+            block_on(list_models(Protocol::OpenAi, &url, "test-key", false)),
             Err("API 密钥无效".into())
         );
         let request = requests.recv().unwrap().to_lowercase();
@@ -395,7 +401,7 @@ mod tests {
 
         let (url, _requests) = serve_once("404 Not Found", "");
         assert_eq!(
-            block_on(list_models(Protocol::OpenAi, &url, "test-key")),
+            block_on(list_models(Protocol::OpenAi, &url, "test-key", false)),
             Err("这个接口不提供模型列表".into())
         );
     }

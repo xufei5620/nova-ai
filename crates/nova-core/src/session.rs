@@ -134,7 +134,9 @@ impl ChatSession {
             SessionEvent::TextDelta(delta) => message.text.push_str(&delta),
             SessionEvent::ReasoningDelta(delta) => message.reasoning.push_str(&delta),
             SessionEvent::Completed => message.status = MessageStatus::Done,
-            SessionEvent::Failed(reason) => message.status = MessageStatus::Failed(reason),
+            SessionEvent::Failed(reason) | SessionEvent::ProxyFailed(reason) => {
+                message.status = MessageStatus::Failed(reason);
+            }
         }
     }
 

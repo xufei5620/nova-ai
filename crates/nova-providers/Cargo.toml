@@ -7,11 +7,13 @@ publish.workspace = true
 [dependencies]
 nova-core.workspace = true
 # native-tls 在 Windows 上使用系统自带的 SChannel；system-proxy 读取系统代理设置。
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "json", "system-proxy"] }
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "json", "socks", "system-proxy"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros"] }
+# reqwest 用它读系统代理。直接用它才能知道请求实际走了哪个代理。
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy-system"] }
 
 [dev-dependencies]
 futures-executor = "0.3"

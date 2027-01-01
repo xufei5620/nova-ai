@@ -28,6 +28,7 @@ use crate::{
     composer::{Worker, composer, send_button, stop_button, worker_picker},
     model_menu::ModelMenu,
     reply_text::shown,
+    settings_view::direct_warning,
 };
 
 /// 两次界面刷新的最小间隔。期间到达的文字片段合并成一次更新。
@@ -47,6 +48,8 @@ pub enum ChatEvent {
     /// 用户发出了一条消息。第一条消息决定标题。
     Sent(SessionSummary),
     SaveFailed(String),
+    /// 用户同意当前提供商改为直连。
+    UseDirect,
     /// 第一次问答后起好了标题。`from` 是之前自动取的标题。
     Titled {
         id: String,
@@ -75,6 +78,8 @@ pub struct ChatView {
     /// 这条回复开始生成的时间。
     started: Instant,
     models: Option<ModelMenu>,
+    /// 最后一条回复是因为系统代理用不了才失败的。
+    proxy_failed: bool,
     last_saved: Instant,
     /// 正在编辑的用户消息。发送后替换它和后面的全部内容。
     editing: Option<usize>,
@@ -119,6 +124,7 @@ impl ChatView {
             reasoning_shown: HashMap::new(),
             started: Instant::now(),
             models: None,
+            proxy_failed: false,
             last_saved: Instant::now(),
             editing: None,
             attachments: Vec::new(),
@@ -317,7 +323,7 @@ impl ChatView {
         drop(self.store.truncate_messages(&self.id, len));
     }
 
-    fn regenerate(&mut self, cx: &mut Context<Self>) {
+    pub fn regenerate(&mut self, cx: &mut Context<Self>) {
         if self.editing.is_some() || crate::update::blocked(cx) || !self.session.regenerate() {
             return;
         }
@@ -362,6 +368,7 @@ impl ChatView {
         let history = self.session.messages();
         let mut events = self.backend.start(&history[..history.len() - 1]);
         self.started = Instant::now();
+        self.proxy_failed = false;
         // 没有新内容时也要让用时继续走，看得出没有卡住。
         let ticking = cx.spawn(async move |this, cx| {
             loop {
@@ -402,6 +409,7 @@ impl ChatView {
             return;
         }
         for event in batch {
+            self.proxy_failed |= matches!(event, SessionEvent::ProxyFailed(_));
             self.session.apply(event);
         }
         let Some(index) = self.session.messages().len().checked_sub(1) else {
@@ -434,7 +442,7 @@ impl ChatView {
                     SessionEvent::TextDelta(delta) => text.push_str(&delta),
                     SessionEvent::ReasoningDelta(_) => {}
                     SessionEvent::Completed => break,
-                    SessionEvent::Failed(_) => return,
+                    SessionEvent::Failed(_) | SessionEvent::ProxyFailed(_) => return,
                 }
             }
             if let Some(to) = clean_title(&text) {
@@ -601,6 +609,42 @@ impl ChatView {
         });
         let finished = message.status != MessageStatus::Streaming;
         let last = index + 1 == self.session.messages().len();
+        // 失败后换了模型，就不是那个提供商的问题了。
+        let offer = last && finished && self.proxy_failed && message.model == self.backend.model();
+        let direct = offer.then(|| {
+            div()
+                .p_3()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().warning)
+                .child(tr(
+                    "要改为直连吗？也可以打开 VPN 或代理软件后重新生成。",
+                    "Connect directly instead? You can also turn on your VPN or proxy and regenerate.",
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "{}{}",
+                            direct_warning(),
+                            tr(
+                                "之后可以在设置里改回来。",
+                                " You can change this back in Settings."
+                            )
+                        )),
+                )
+                .child(
+                    Button::new("use-direct")
+                        .small()
+                        .label(tr("改为直连并重试", "Connect directly and retry"))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::UseDirect))),
+                )
+        });
         let actions = finished.then(|| {
             div()
                 .flex()
@@ -654,6 +698,7 @@ impl ChatView {
                     .children(working.then(|| Spinner::new().small()))
                     .child(note)
             }))
+            .children(direct)
             .children(actions)
             .into_any_element()
     }
@@ -989,6 +1034,38 @@ mod tests {
         let reply = &saved(&store)[1];
         assert_eq!(reply.model.as_deref(), Some("测试模型"));
         assert!(reply.text.starts_with("<!DOCTYPE"), "保存的是原文");
+    }
+
+    #[gpui_kit::test]
+    fn offers_a_direct_connection_when_the_proxy_fails(cx: &mut TestAppContext) {
+        let Fixture {
+            window,
+            view,
+            backend,
+            ..
+        } = open(Vec::new(), cx);
+        type_and_enter(window, "你好", cx);
+        backend.emit(SessionEvent::ProxyFailed("代理没开".into()));
+        settle(cx);
+        let asked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = asked.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, event, _| {
+                seen.set(matches!(event, super::ChatEvent::UseDirect));
+            })
+            .detach()
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("use-direct", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(asked.get());
+        view.update(cx, |view, cx| {
+            view.regenerate(cx);
+            assert!(!view.proxy_failed, "重试时不再提示");
+        });
     }
 
     #[test]

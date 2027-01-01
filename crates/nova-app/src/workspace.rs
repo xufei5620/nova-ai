@@ -647,13 +647,20 @@ impl Workspace {
 
     fn on_chat_event(
         &mut self,
-        _: &Entity<ChatView>,
+        chat: &Entity<ChatView>,
         event: &ChatEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
             ChatEvent::Sent(session) => self.move_to_top(session, cx),
+            ChatEvent::UseDirect => {
+                let provider = self.models.borrow().active;
+                self.settings.update(cx, |settings, cx| {
+                    settings.set_direct(provider, true, window, cx)
+                });
+                chat.update(cx, |chat, cx| chat.regenerate(cx));
+            }
             ChatEvent::Titled { id, from, to } => {
                 // 等标题时用户可能已经自己改过名字。
                 if self

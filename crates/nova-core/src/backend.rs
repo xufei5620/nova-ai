@@ -10,6 +10,8 @@ pub enum SessionEvent {
     ReasoningDelta(String),
     Completed,
     Failed(String),
+    /// 系统代理用不了。用户同意后可以改为直连再试。
+    ProxyFailed(String),
 }
 
 pub type EventStream = mpsc::UnboundedReceiver<SessionEvent>;

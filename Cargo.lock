@@ -4827,6 +4827,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-executor",
  "futures-util",
+ "hyper-util",
  "nova-core",
  "reqwest 0.13.6",
  "serde",

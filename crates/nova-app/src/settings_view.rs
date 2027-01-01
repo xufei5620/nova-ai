@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use gpui_kit::{
     component::{
@@ -11,7 +14,7 @@ use gpui_kit::{
     *,
 };
 use nova_core::tr;
-use nova_providers::{ConfigError, ProviderConfig, list_models};
+use nova_providers::{ConfigError, ProviderConfig, RequestError, list_models};
 use nova_store::{Store, load_api_key, save_api_key};
 
 use crate::{
@@ -44,7 +47,7 @@ enum Listing {
     Idle,
     Loading,
     Ready(Vec<String>),
-    Failed(String),
+    Failed(RequestError),
 }
 
 /// 密钥输入停顿这么久后开始查询。
@@ -64,6 +67,8 @@ pub struct SettingsView {
     /// 表单正在编辑的提供商，不一定是正在使用的。
     provider: Provider,
     saved: BTreeMap<Provider, Saved>,
+    /// 用户选择了直连、不走系统代理的提供商。
+    direct: BTreeSet<Provider>,
     base_url: Entity<InputState>,
     model: Entity<InputState>,
     api_key: Entity<InputState>,
@@ -84,6 +89,18 @@ pub struct SettingsView {
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
+
+fn direct_key(provider: Provider) -> String {
+    format!("{}.direct", provider.key())
+}
+
+/// 直连之前要让用户知道的事。
+pub fn direct_warning() -> &'static str {
+    tr(
+        "直连不经过 VPN 或代理，模型服务会看到你的真实网络地址。",
+        "A direct connection skips your VPN or proxy, so the service sees your real network address.",
+    )
+}
 
 fn key_placeholder() -> &'static str {
     tr("已保存过的可以留空", "Leave blank to keep the saved key")
@@ -113,6 +130,7 @@ impl SettingsView {
             models,
             provider,
             saved: BTreeMap::new(),
+            direct: BTreeSet::new(),
             base_url: cx
                 .new(|cx| InputState::new(window, cx).default_value(provider.default_url())),
             model: cx.new(|cx| InputState::new(window, cx).default_value(provider.default_model())),
@@ -218,7 +236,10 @@ impl SettingsView {
                 this.listing = Listing::Loading;
                 cx.notify();
             });
-            let result = list_models(provider.protocol(), &url, &key).await;
+            let Ok(direct) = this.read_with(cx, |this, _| this.direct.contains(&provider)) else {
+                return;
+            };
+            let result = list_models(provider.protocol(), &url, &key, direct).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(models) => {
@@ -282,8 +303,11 @@ impl SettingsView {
                 this.hotkey_taken = !this.hotkeys.set(hotkey);
             });
 
-            let mut saved = BTreeMap::new();
+            let (mut saved, mut direct) = (BTreeMap::new(), BTreeSet::new());
             for provider in Provider::ALL {
+                if read(&store, &direct_key(provider)).await.as_deref() == Some("true") {
+                    direct.insert(provider);
+                }
                 if let (Some(url), Some(model)) = (
                     read(&store, &format!("{}.url", provider.key())).await,
                     read(&store, &format!("{}.model", provider.key())).await,
@@ -329,6 +353,7 @@ impl SettingsView {
                                 if let Ok(config) =
                                     ProviderConfig::new(provider.protocol(), url, model, &key)
                                 {
+                                    let config = config.with_direct(direct.contains(&provider));
                                     models.ready.insert(provider, config);
                                 }
                             }
@@ -338,6 +363,7 @@ impl SettingsView {
                     }
                 }
                 this.saved = saved;
+                this.direct = direct;
                 this.show_provider(active, window, cx);
                 this.list_others(active, cx);
                 let ready = this.models.borrow().ready.contains_key(&active);
@@ -352,11 +378,12 @@ impl SettingsView {
         let ready: Vec<_> = self.models.borrow().ready.keys().copied().collect();
         for provider in ready.into_iter().filter(|p| *p != active) {
             let url = self.saved[&provider].url.clone();
+            let direct = self.direct.contains(&provider);
             cx.spawn(async move |this, cx| {
                 let key_url = url.clone();
                 let key = cx.background_spawn(async move { load_api_key(&key_url).ok().flatten() });
                 let Some(key) = key.await else { return };
-                let Ok(models) = list_models(provider.protocol(), &url, &key).await else {
+                let Ok(models) = list_models(provider.protocol(), &url, &key, direct).await else {
                     return;
                 };
                 let _ = this.update(cx, |this, cx| {
@@ -433,6 +460,32 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// 某个提供商改为直连，或改回跟随系统代理。立即生效。
+    pub fn set_direct(
+        &mut self,
+        provider: Provider,
+        direct: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if direct {
+            self.direct.insert(provider);
+        } else {
+            self.direct.remove(&provider);
+        }
+        if let Some(config) = self.models.borrow_mut().ready.get_mut(&provider) {
+            *config = config.clone().with_direct(direct);
+        }
+        drop(
+            self.store
+                .set_setting(&direct_key(provider), direct.to_string()),
+        );
+        if provider == self.provider {
+            self.look_up(Duration::ZERO, window, cx);
+        }
+        cx.notify();
+    }
+
     /// 换成另一个已经配置好的模型。
     pub fn activate(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
         self.models.borrow_mut().active = provider;
@@ -466,6 +519,7 @@ impl SettingsView {
         let typed = self.api_key.read(cx).value().trim().to_string();
         (self.saving, self.error) = (true, None);
         cx.notify();
+        let direct = self.direct.contains(&provider);
         cx.spawn_in(window, async move |this, cx| {
             let (key_url, key_model) = (url.clone(), model.clone());
             let result = cx
@@ -484,7 +538,7 @@ impl SettingsView {
                             format!("{}: {e}", tr("密钥没有存上", "The key was not saved"))
                         })?;
                     }
-                    Ok::<_, String>(config)
+                    Ok::<_, String>(config.with_direct(direct))
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -520,6 +574,48 @@ impl SettingsView {
 }
 
 impl SettingsView {
+    /// 走系统代理还是直连。代理用不了时给出一键切换。
+    fn network_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let provider = self.provider;
+        let current = self.direct.contains(&provider);
+        let options = [
+            (false, tr("跟随系统代理", "Use the system proxy")),
+            (true, tr("直连", "Connect directly")),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(tr("网络", "Network"))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .children(options.map(|(direct, label)| {
+                        Button::new(("direct", direct as usize))
+                            .label(label)
+                            .selected(direct == current)
+                            .disabled(self.saving)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_direct(provider, direct, window, cx)
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if current {
+                        direct_warning()
+                    } else {
+                        tr(
+                            "开着 VPN 或代理软件时通过它连接，没开就直接连接。",
+                            "Goes through your VPN or proxy when one is on, and connects directly otherwise.",
+                        )
+                    }),
+            )
+    }
+
     fn model_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let label = tr("模型", "Model");
         let model = self.model.read(cx).value();
@@ -539,8 +635,21 @@ impl SettingsView {
                 "Looking up the models this key can use…",
             )
             .into(),
+            Listing::Failed(error) if error.proxy => {
+                warn = true;
+                format!(
+                    "{}。{}",
+                    error.reason,
+                    tr(
+                        "可以打开它再试，或者在上面改为直连",
+                        "Turn it on and retry, or switch to a direct connection above"
+                    )
+                )
+                .into()
+            }
             Listing::Failed(error) => {
                 warn = true;
+                let error = &error.reason;
                 format!(
                     "{}: {error}",
                     tr(
@@ -687,6 +796,7 @@ impl Render for SettingsView {
                         )
                     }),
             )
+            .child(self.network_field(cx))
             .child(self.model_field(cx))
             .children(
                 self.error
