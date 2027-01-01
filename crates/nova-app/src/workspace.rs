@@ -6,7 +6,7 @@ use gpui_kit::{
         button::{Button, ButtonVariant, ButtonVariants as _},
         dialog::{DialogAction, DialogFooter},
         input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     },
     prelude::*,
     *,
@@ -18,7 +18,7 @@ use nova_store::{AgentRecord, SessionSummary, Store};
 use crate::{
     agent::{AgentEventKind, AgentHost, AgentView, Restored},
     chat_view::{ChatEvent, ChatView},
-    model::{Provider, SharedModels},
+    model::SharedModels,
     settings_view::{SettingsEvent, SettingsView},
 };
 
@@ -59,9 +59,10 @@ impl Workspace {
     ) -> Self {
         let settings = cx.new(|cx| SettingsView::new(store.clone(), models.clone(), window, cx));
         cx.subscribe_in(&settings, window, |this, _, event, window, cx| {
-            if matches!(event, SettingsEvent::LanguageChanged) {
-                this.language_changed(window, cx);
-                return;
+            match event {
+                SettingsEvent::LanguageChanged => return this.language_changed(window, cx),
+                SettingsEvent::ModelsListed => return cx.notify(),
+                SettingsEvent::Loaded(_) | SettingsEvent::Saved => {}
             }
             this.show_settings = matches!(event, SettingsEvent::Loaded(false));
             if !this.show_settings {
@@ -111,41 +112,64 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 当前模型，点开可以换成其他已配置的模型。
+    /// 当前模型，点开可以换成其他已配置的提供商和它们的模型。
     fn model_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let models = self.models.borrow();
-        let name = |provider: Provider| {
-            let config = models.ready.get(&provider)?;
-            Some(format!("{} · {}", provider.label(), config.model()))
-        };
         let active = models.active;
-        let label =
-            name(active).unwrap_or_else(|| tr("还没有配置模型", "No model set up").to_string());
-        let choices: Vec<_> = Provider::ALL
-            .into_iter()
-            .filter_map(|provider| Some((provider, name(provider)?)))
+        let current = models.ready.get(&active);
+        let label = match current {
+            Some(config) => format!("{} · {}", active.label(), config.model()),
+            None => tr("还没有配置模型", "No model set up").to_string(),
+        };
+        let choices: Vec<_> = models
+            .ready
+            .iter()
+            .map(|(provider, config)| {
+                let mut names = models.available.get(provider).cloned().unwrap_or_default();
+                let chosen = config.model().to_string();
+                if !names.contains(&chosen) {
+                    names.insert(0, chosen.clone());
+                }
+                (*provider, chosen, Rc::new(names))
+            })
             .collect();
         let this = cx.weak_entity();
         Button::new("model")
             .ghost()
+            .when(current.is_some(), |button| button.icon(active.icon()))
             .label(label)
             .dropdown_caret(true)
-            .dropdown_menu(move |menu, _, _| {
-                let menu = choices.iter().fold(menu, |menu, (provider, name)| {
-                    let (this, provider) = (this.clone(), *provider);
-                    menu.item(
-                        PopupMenuItem::new(name.clone())
-                            .checked(provider == active)
-                            .on_click(move |_, window, cx| {
-                                let _ = this.update(cx, |this, cx| {
-                                    this.settings.update(cx, |settings, cx| {
-                                        settings.activate(provider, window, cx)
-                                    });
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                });
+            .dropdown_menu(move |menu, window, cx| {
+                let mut menu = menu;
+                for (provider, chosen, names) in &choices {
+                    let (provider, names) = (*provider, names.clone());
+                    let checked = (provider == active).then(|| chosen.clone());
+                    let choose = this.clone();
+                    let list = move |menu: PopupMenu| {
+                        names.iter().fold(menu, |menu, name| {
+                            let (this, model) = (choose.clone(), name.clone());
+                            menu.item(
+                                PopupMenuItem::new(name.clone())
+                                    .checked(checked.as_ref() == Some(name))
+                                    .on_click(move |_, window, cx| {
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.settings.update(cx, |settings, cx| {
+                                                settings.choose(provider, &model, window, cx)
+                                            });
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                        })
+                    };
+                    menu = menu.submenu_with_icon(
+                        Some(provider.icon()),
+                        provider.label(),
+                        window,
+                        cx,
+                        move |menu, _, _| list(menu.scrollable(true).max_h(px(360.))),
+                    );
+                }
                 let this = this.clone();
                 menu.item(
                     PopupMenuItem::new(tr("设置模型…", "Model settings…")).on_click(

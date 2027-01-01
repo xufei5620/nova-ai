@@ -2,6 +2,7 @@
 
 mod agent;
 mod attachments;
+mod brand;
 mod chat_view;
 mod hotkey;
 mod language;

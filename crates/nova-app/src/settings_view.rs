@@ -1,16 +1,17 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _,
+        ActiveTheme as _, Disableable as _, IconName, Selectable as _,
         button::{Button, ButtonVariants as _},
-        input::{Input, InputState},
+        input::{Input, InputEvent, InputState},
+        select::{SearchableVec, Select, SelectEvent, SelectState},
     },
     prelude::*,
     *,
 };
 use nova_core::tr;
-use nova_providers::{ConfigError, ProviderConfig};
+use nova_providers::{ConfigError, ProviderConfig, list_models};
 use nova_store::{Store, load_api_key, save_api_key};
 
 use crate::{
@@ -33,7 +34,23 @@ pub enum SettingsEvent {
     Loaded(bool),
     Saved,
     LanguageChanged,
+    /// 查到了某个提供商可用的模型。
+    ModelsListed,
 }
+
+/// 表单里的接口和密钥可以使用哪些模型。
+enum Listing {
+    /// 还没有密钥可以用来查询。
+    Idle,
+    Loading,
+    Ready(Vec<String>),
+    Failed(String),
+}
+
+/// 密钥输入停顿这么久后开始查询。
+const TYPING_PAUSE: Duration = Duration::from_millis(800);
+
+type ModelSelect = SelectState<SearchableVec<SharedString>>;
 
 #[derive(Clone)]
 struct Saved {
@@ -50,6 +67,13 @@ pub struct SettingsView {
     base_url: Entity<InputState>,
     model: Entity<InputState>,
     api_key: Entity<InputState>,
+    /// 可用模型的下拉框。选中后写入 `model`，保存时只看 `model`。
+    model_select: Entity<ModelSelect>,
+    listing: Listing,
+    /// 有列表时也手动填写模型名称。
+    manual: bool,
+    /// 正在进行的查询，换成新的会取消旧的。
+    lookup: Option<Task<()>>,
     theme: ThemeChoice,
     language: LanguageChoice,
     hotkey: HotkeyChoice,
@@ -84,7 +108,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let provider = Provider::default();
-        let this = Self {
+        let mut this = Self {
             store,
             models,
             provider,
@@ -97,6 +121,12 @@ impl SettingsView {
                     .masked(true)
                     .placeholder(key_placeholder())
             }),
+            model_select: cx.new(|cx| {
+                SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
+            }),
+            listing: Listing::Idle,
+            manual: false,
+            lookup: None,
             theme: ThemeChoice::default(),
             language: LanguageChoice::default(),
             hotkey: HotkeyChoice::default(),
@@ -105,10 +135,135 @@ impl SettingsView {
             saving: false,
             error: None,
         };
+        this.watch_form(window, cx);
         this.load(window, cx);
         cx.observe_window_appearance(window, |this, window, cx| this.theme.apply(window, cx))
             .detach();
         this
+    }
+
+    fn watch_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(
+            &self.api_key,
+            window,
+            |this, input, event, window, cx| match event {
+                InputEvent::Change if !input.read(cx).value().trim().is_empty() => {
+                    this.look_up(TYPING_PAUSE, window, cx)
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        // 地址要填完才查询，否则密钥会发到没写完的地址。
+        cx.subscribe_in(
+            &self.base_url,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::Change => {
+                    this.lookup = None;
+                    this.listing = Listing::Idle;
+                    cx.notify();
+                }
+                InputEvent::Blur | InputEvent::PressEnter { .. }
+                    if matches!(this.listing, Listing::Idle) =>
+                {
+                    this.look_up(Duration::ZERO, window, cx)
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &self.model_select,
+            window,
+            |this, _, SelectEvent::Confirm(model), window, cx| {
+                if let Some(model) = model.clone() {
+                    this.model
+                        .update(cx, |input, cx| input.set_value(model, window, cx));
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+    }
+
+    fn form_url(&self, cx: &App) -> String {
+        let url = self.base_url.read(cx).value();
+        url.trim().trim_end_matches('/').to_string()
+    }
+
+    /// 用表单里的接口和密钥查询可用的模型。没有新填密钥时用已存的。
+    fn look_up(&mut self, delay: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        let provider = self.provider;
+        let url = self.form_url(cx);
+        let typed = self.api_key.read(cx).value().trim().to_string();
+        self.lookup = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let is_saved = typed.is_empty();
+            let key = if is_saved {
+                let url = url.clone();
+                cx.background_spawn(async move { load_api_key(&url).ok().flatten() })
+                    .await
+            } else {
+                Some(typed)
+            };
+            let Some(key) = key.filter(|_| !url.is_empty()) else {
+                let _ = this.update(cx, |this, cx| {
+                    this.listing = Listing::Idle;
+                    cx.notify();
+                });
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.listing = Listing::Loading;
+                cx.notify();
+            });
+            let result = list_models(provider.protocol(), &url, &key).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(models) => {
+                        if is_saved && this.saved.get(&provider).is_some_and(|s| s.url == url) {
+                            this.set_available(provider, models.clone(), cx);
+                        }
+                        this.show_models(models, window, cx);
+                    }
+                    Err(error) => this.listing = Listing::Failed(error),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn set_available(&self, provider: Provider, models: Vec<String>, cx: &mut Context<Self>) {
+        self.models.borrow_mut().available.insert(provider, models);
+        cx.emit(SettingsEvent::ModelsListed);
+    }
+
+    fn show_models(&mut self, models: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx).value();
+        // 还没保存过时，表单里是预填的模型。这个密钥不能用它就让用户自己选。
+        if !models.is_empty()
+            && !self.saved.contains_key(&self.provider)
+            && !self.manual
+            && !models.iter().any(|m| *m == *model)
+        {
+            self.model
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        let items: Vec<SharedString> = models.iter().map(Into::into).collect();
+        self.model_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(items), window, cx)
+        });
+        self.listing = Listing::Ready(models);
+        self.select_model(window, cx);
+    }
+
+    /// 让下拉框跟上表单里的模型。
+    fn select_model(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.read(cx).value();
+        self.model_select.update(cx, |select, cx| {
+            select.set_selected_value(&model, window, cx)
+        });
     }
 
     fn load(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -184,11 +339,34 @@ impl SettingsView {
                 }
                 this.saved = saved;
                 this.show_provider(active, window, cx);
+                this.list_others(active, cx);
                 let ready = this.models.borrow().ready.contains_key(&active);
                 cx.emit(SettingsEvent::Loaded(ready));
             });
         })
         .detach();
+    }
+
+    /// 启动时查询其他已配置的提供商，供聊天页的菜单使用。查不到就只显示已选的模型。
+    fn list_others(&self, active: Provider, cx: &mut Context<Self>) {
+        let ready: Vec<_> = self.models.borrow().ready.keys().copied().collect();
+        for provider in ready.into_iter().filter(|p| *p != active) {
+            let url = self.saved[&provider].url.clone();
+            cx.spawn(async move |this, cx| {
+                let key_url = url.clone();
+                let key = cx.background_spawn(async move { load_api_key(&key_url).ok().flatten() });
+                let Some(key) = key.await else { return };
+                let Ok(models) = list_models(provider.protocol(), &url, &key).await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.saved.get(&provider).is_some_and(|s| s.url == url) {
+                        this.set_available(provider, models, cx);
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     /// 在表单里显示一个提供商，不影响正在使用的模型。
@@ -207,6 +385,16 @@ impl SettingsView {
             (&self.api_key, String::new()),
         ] {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        self.manual = false;
+        self.lookup = None;
+        let known = self.models.borrow().available.get(&provider).cloned();
+        match known {
+            Some(models) => self.show_models(models, window, cx),
+            None => {
+                self.listing = Listing::Idle;
+                self.look_up(Duration::ZERO, window, cx);
+            }
         }
         cx.notify();
     }
@@ -252,15 +440,28 @@ impl SettingsView {
         self.show_provider(provider, window, cx);
     }
 
+    /// 换成一个已配置好的提供商的另一个模型。
+    pub fn choose(
+        &mut self,
+        provider: Provider,
+        model: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(config) = self.models.borrow_mut().ready.get_mut(&provider) {
+            *config = config.with_model(model);
+        }
+        if let Some(saved) = self.saved.get_mut(&provider) {
+            saved.model = model.into();
+        }
+        let key = format!("{}.model", provider.key());
+        drop(self.store.set_setting(&key, model.into()));
+        self.activate(provider, window, cx);
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let provider = self.provider;
-        let url = self
-            .base_url
-            .read(cx)
-            .value()
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
+        let url = self.form_url(cx);
         let model = self.model.read(cx).value().trim().to_string();
         let typed = self.api_key.read(cx).value().trim().to_string();
         (self.saving, self.error) = (true, None);
@@ -296,6 +497,15 @@ impl SettingsView {
                             drop(this.store.set_setting(&key, value.clone()));
                         }
                         this.saved.insert(provider, Saved { url, model });
+                        // 换了密钥或地址后，旧的列表不再可信。
+                        match &this.listing {
+                            Listing::Ready(models) => {
+                                this.set_available(provider, models.clone(), cx)
+                            }
+                            _ => {
+                                this.models.borrow_mut().available.remove(&provider);
+                            }
+                        }
                         // 重新填表，输入框里不留密钥。
                         this.activate(provider, window, cx);
                         cx.emit(SettingsEvent::Saved);
@@ -306,6 +516,121 @@ impl SettingsView {
             });
         })
         .detach();
+    }
+}
+
+impl SettingsView {
+    fn model_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = tr("模型", "Model");
+        let model = self.model.read(cx).value();
+        let models = match &self.listing {
+            Listing::Ready(models) if !models.is_empty() => Some(models),
+            _ => None,
+        };
+        let mut warn = false;
+        let hint: SharedString = match &self.listing {
+            Listing::Idle => tr(
+                "填好密钥后，会自动列出它可以使用的模型。",
+                "Once a key is filled in, the models it can use are listed here.",
+            )
+            .into(),
+            Listing::Loading => tr(
+                "正在查询这个密钥可以使用的模型…",
+                "Looking up the models this key can use…",
+            )
+            .into(),
+            Listing::Failed(error) => {
+                warn = true;
+                format!(
+                    "{}: {error}",
+                    tr(
+                        "没有查到模型，可以手动填写",
+                        "Could not list the models; type a name instead"
+                    )
+                )
+                .into()
+            }
+            Listing::Ready(models) if models.is_empty() => tr(
+                "没有找到可以聊天的模型，可以手动填写。",
+                "No chat models found. Type a name instead.",
+            )
+            .into(),
+            Listing::Ready(models) if !model.is_empty() && !models.iter().any(|m| *m == *model) => {
+                warn = true;
+                format!(
+                    "{model} {}",
+                    tr(
+                        "不在这个密钥可以使用的模型里。",
+                        "is not among the models this key can use."
+                    )
+                )
+                .into()
+            }
+            Listing::Ready(models) => format!(
+                "{}: {}",
+                tr("这个密钥可以使用的聊天模型", "Chat models this key can use"),
+                models.len()
+            )
+            .into(),
+        };
+        let input = match models {
+            Some(_) if !self.manual => Select::new(&self.model_select)
+                .placeholder(if model.is_empty() {
+                    tr("请选择模型", "Choose a model").into()
+                } else {
+                    model
+                })
+                .search_placeholder(tr("搜索模型", "Search models"))
+                .accessibility_label(label)
+                .disabled(self.saving)
+                .into_any_element(),
+            _ => Input::new(&self.model).aria_label(label).into_any_element(),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(label)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(input))
+                    .children(models.map(|_| {
+                        Button::new("manual-model")
+                            .label(if self.manual {
+                                tr("从列表选择", "Use the list")
+                            } else {
+                                tr("手动填写", "Type a name")
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.manual = !this.manual;
+                                this.select_model(window, cx);
+                                cx.notify();
+                            }))
+                    }))
+                    .child(
+                        Button::new("refresh-models")
+                            .icon(IconName::RefreshCw)
+                            .accessibility_label(tr("重新查询模型", "Look up models again"))
+                            .tooltip(tr("重新查询模型", "Look up models again"))
+                            .loading(matches!(self.listing, Listing::Loading))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.look_up(Duration::ZERO, window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(if warn {
+                        cx.theme().danger
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(hint),
+            )
     }
 }
 
@@ -331,6 +656,7 @@ impl Render for SettingsView {
             .child(
                 choices().children(Provider::ALL.into_iter().map(|provider| {
                     Button::new(provider.key())
+                        .icon(provider.icon())
                         .label(provider.label())
                         .selected(provider == self.provider)
                         .disabled(self.saving)
@@ -344,7 +670,6 @@ impl Render for SettingsView {
                 tr("接口地址", "API address"),
                 Input::new(&self.base_url),
             ))
-            .child(field(tr("模型名称", "Model name"), Input::new(&self.model)))
             .child(field(tr("API 密钥", "API key"), Input::new(&self.api_key)))
             .child(
                 div()
@@ -362,6 +687,7 @@ impl Render for SettingsView {
                         )
                     }),
             )
+            .child(self.model_field(cx))
             .children(
                 self.error
                     .clone()
@@ -441,12 +767,16 @@ impl Render for SettingsView {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{
+        io::{Read as _, Write as _},
+        net::TcpListener,
+        time::Duration,
+    };
 
     use gpui_kit::{AppContext as _, TestAppContext, base::Root};
     use nova_store::Store;
 
-    use super::{Provider, SettingsView};
+    use super::{Listing, Provider, SettingsView, TYPING_PAUSE};
 
     /// 上一版只有一个接口，升级后要还在，并且仍是当前模型。
     #[gpui_kit::test]
@@ -474,6 +804,59 @@ mod tests {
             assert_eq!(view.provider, Provider::Custom);
             assert_eq!(view.models.borrow().active, Provider::Custom);
             assert_eq!(view.model.read(cx).value(), "旧模型");
+        });
+    }
+
+    /// 填好密钥后自动列出模型；预填的模型用不了时让用户自己选。
+    #[gpui_kit::test]
+    fn lists_models_for_a_typed_key(cx: &mut TestAppContext) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let body = r#"{"data":[{"id":"model-a"},{"id":"model-b"}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{body}").unwrap();
+        });
+        cx.executor().allow_parking();
+        cx.update(gpui_kit::init);
+        let store = Store::in_memory().unwrap();
+        let mut view = None;
+        let window = cx.add_window(|window, cx| {
+            let settings = cx.new(|cx| SettingsView::new(store, Default::default(), window, cx));
+            view = Some(settings.clone());
+            Root::new(settings, window, cx)
+        });
+        let view = view.unwrap();
+        // 等启动时的读取结束，以免它重填表单。
+        for _ in 0..20 {
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.base_url
+                        .update(cx, |input, cx| input.set_value(url, window, cx));
+                    view.api_key
+                        .update(cx, |input, cx| input.set_value("test-key", window, cx));
+                    view.look_up(TYPING_PAUSE, window, cx);
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        cx.executor().advance_clock(TYPING_PAUSE);
+        for _ in 0..200 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| matches!(view.listing, Listing::Ready(_))) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        view.read_with(cx, |view, cx| {
+            assert!(matches!(&view.listing, Listing::Ready(m) if m == &["model-a", "model-b"]));
+            assert_eq!(view.model.read(cx).value(), "");
+            assert!(view.models.borrow().available.is_empty(), "还没有保存");
         });
     }
 }

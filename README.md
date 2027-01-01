@@ -5,6 +5,7 @@
 ## 功能
 
 - 连接 DeepSeek、OpenAI、Anthropic 和其他 OpenAI 兼容接口，随时切换。
+- 填好密钥后自动列出它可以使用的聊天模型，查不到时可以手动填写。
 - 流式回复、停止、重新生成、编辑后重发，可以展开思考过程。
 - 添加图片和文本文件：点“+”选择、拖进窗口，或直接粘贴截图。
 - 让 Claude Code 或 Codex 在选定的文件夹里干活：默认每次改文件、运行命令前都要你批准，改动可以按文件查看、撤销、逐行批注。
@@ -58,3 +59,7 @@ ISCC /DAppVersion=0.1.0 installer\nova-ai.iss
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-app`：界面。
 - `installer`：安装包脚本。
+
+## 商标
+
+界面里的公司标志属于各公司，来源和用途见 `crates/nova-app/assets/brands/README.md`。
