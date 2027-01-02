@@ -6,8 +6,8 @@ use gpui_kit::{prelude::*, *};
 use nova_agents::Gateway;
 use nova_core::tr;
 use nova_providers::{
-    AccountClient, AccountError, AccountInfo, AccountState, Balance, InboxItem, Link, NovaKey,
-    ProviderConfig, list_models,
+    AccountClient, AccountError, AccountInfo, AccountState, Balance, InboxItem, Link, ModelList,
+    NovaKey, ProviderConfig, list_models,
 };
 use nova_store::{Store, delete_api_key, load_api_key, save_api_key};
 use serde::{Deserialize, Serialize};
@@ -405,8 +405,7 @@ impl Account {
         &mut self,
         info: Result<AccountInfo, AccountError>,
         cx: &mut Context<Self>,
-    ) -> Option<impl Future<Output = Result<Vec<String>, nova_providers::RequestError>> + use<>>
-    {
+    ) -> Option<impl Future<Output = Result<ModelList, nova_providers::RequestError>> + use<>> {
         match info {
             Ok(info) => self.info = Some(info),
             Err(error) if error.signed_out() => {
@@ -428,7 +427,8 @@ impl Account {
     }
 
     /// 上次选的模型还能用就不变，否则换成最新的一个。
-    fn set_models(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+    fn set_models(&mut self, list: ModelList, cx: &mut Context<Self>) {
+        let names = &list.chat;
         let current = {
             let models = self.models.borrow();
             let config = models.ready.get(&Provider::Nova);
@@ -445,7 +445,7 @@ impl Account {
         self.models
             .borrow_mut()
             .available
-            .insert(Provider::Nova, names);
+            .insert(Provider::Nova, list);
         cx.emit(AccountEvent::Models);
         cx.notify();
     }
@@ -628,7 +628,10 @@ pub mod tests {
             assert_eq!(a.balance().as_deref(), Some("$12.50"));
         });
         assert_eq!(models.borrow().ready[&Provider::Nova].model(), "gpt-5");
-        let gateway = models.borrow().agent_gateway().unwrap();
+        let gateway = models
+            .borrow()
+            .agent_gateway(nova_agents::AgentKind::Claude)
+            .unwrap();
         assert_eq!(
             (gateway.url, gateway.key),
             (service.root.clone(), "nova_sk_test".into())
@@ -638,7 +641,13 @@ pub mod tests {
         account.read_with(cx, |a, _| assert_eq!(a.unread(), 0));
 
         account.update(cx, |a, cx| a.sign_out(cx));
-        assert!(models.borrow().ready.is_empty() && models.borrow().agent_gateway().is_none());
+        assert!(
+            models.borrow().ready.is_empty()
+                && models
+                    .borrow()
+                    .agent_gateway(nova_agents::AgentKind::Claude)
+                    .is_none()
+        );
         wait(cx, |_| service.received("POST /api/auth/logout"));
         assert!(
             service.received("DELETE /api/keys/k"),

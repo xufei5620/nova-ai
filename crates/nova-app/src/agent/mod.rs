@@ -2,12 +2,17 @@
 
 mod changes;
 mod commands;
+mod downloads;
 mod host;
 mod labels;
+mod model_picker;
 mod question;
 mod steps;
 mod view;
 
+pub use changes::ChangesView;
+pub use commands::menu_item;
+pub use downloads::Downloads;
 pub use host::{AgentHost, DemoHost, LocalHost};
 pub use labels::brand_icon;
 pub use view::{AgentEventKind, AgentView, Restored, Services};

@@ -10,6 +10,9 @@ pub struct Place {
     pub archived: bool,
     /// 用户指定的项目，空字符串表示不放进任何项目。没指定时按工作文件夹归类。
     pub project: Option<String>,
+    /// 最近一次使用的时间，从 1970 年起的秒数。旧版本留下的会话没有。
+    /// 保存消息时自动更新，[`Store::set_place`] 不改它。
+    pub used: Option<i64>,
 }
 
 /// 项目。`key` 是工作文件夹的路径，用户自己建的项目则是一个编号。
@@ -23,12 +26,13 @@ impl Store {
     /// 全部会话的位置，键是会话编号。
     pub fn places(&self) -> oneshot::Receiver<Result<Vec<(String, Place)>, Error>> {
         self.run(|db| {
-            db.prepare("SELECT id, pinned, archived, project FROM sessions")?
+            db.prepare("SELECT id, pinned, archived, project, used FROM sessions")?
                 .query_map([], |row| {
                     let place = Place {
                         pinned: row.get(1)?,
                         archived: row.get(2)?,
                         project: row.get(3)?,
+                        used: row.get(4)?,
                     };
                     Ok((row.get(0)?, place))
                 })?
@@ -99,10 +103,12 @@ mod tests {
             pinned: true,
             archived: true,
             project: Some("p".into()),
+            used: None,
         };
         drop(store.set_place("a", place.clone()));
-        let places = block_on(store.places()).unwrap().unwrap();
-        assert_eq!(places, [("a".to_string(), place)]);
+        let (_, mut saved) = block_on(store.places()).unwrap().unwrap().remove(0);
+        assert!(saved.used.take().is_some_and(|used| used > 1_700_000_000));
+        assert_eq!(saved, place);
 
         let project = |name: &str| Project {
             key: "p".into(),

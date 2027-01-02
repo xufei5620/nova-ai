@@ -32,10 +32,12 @@ jobs:
           }
           "VERSION=$version" >> $env:GITHUB_ENV
       - run: cargo test --workspace --locked
-      # Nova 账号服务的地址在仓库的 Actions 变量里设置，没设置时没有账号功能。
+      # 下面几个仓库变量可以不设：没有服务地址就没有账号功能，没有后两个就只从 GitHub 更新。
       - run: cargo build --release --locked -p nova-app
         env:
           NOVA_SERVICE_URL: ${{ vars.NOVA_SERVICE_URL }}
+          NOVA_UPDATE_PUBLIC_KEY: ${{ vars.NOVA_UPDATE_PUBLIC_KEY }}
+          NOVA_UPDATE_MIRRORS: ${{ vars.R2_PUBLIC_URL }} ${{ vars.COS_BUCKET && format('https://{0}.cos.{1}.myqcloud.com', vars.COS_BUCKET, vars.COS_REGION || 'ap-shanghai') }}
       - run: dotnet tool install -g vpk --version 1.2.161
       # 正式版也发到测试版通道，否则用测试版的人收不到它。
       - name: Pack
@@ -78,3 +80,28 @@ jobs:
           }
           gh release upload feed (Get-ChildItem feed).FullName --clobber
           exit $LASTEXITCODE
+
+  # 从 GitHub 上已经发布的文件复制，失败时可以单独重跑这一项，不影响已经发布的版本。
+  mirror:
+    needs: windows
+    if: vars.NOVA_UPDATE_PUBLIC_KEY != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: mirrors
+    strategy:
+      fail-fast: false
+      matrix:
+        site: [r2, cos]
+    steps:
+      - uses: actions/checkout@v4
+      - run: .github/mirror.sh "$GITHUB_REF_NAME"
+        env:
+          SITE: ${{ matrix.site }}
+          PUBLIC_KEY: ${{ vars.NOVA_UPDATE_PUBLIC_KEY }}
+          SIGNING_KEY: ${{ secrets.NOVA_UPDATE_SIGNING_KEY }}
+          BUCKET: ${{ matrix.site == 'r2' && vars.R2_BUCKET || vars.COS_BUCKET }}
+          ENDPOINT: ${{ matrix.site == 'r2' && format('https://{0}.r2.cloudflarestorage.com', vars.R2_ACCOUNT_ID) || format('https://cos.{0}.myqcloud.com', vars.COS_REGION || 'ap-shanghai') }}
+          PUBLIC_URL: ${{ matrix.site == 'r2' && vars.R2_PUBLIC_URL || format('https://{0}.cos.{1}.myqcloud.com', vars.COS_BUCKET, vars.COS_REGION || 'ap-shanghai') }}
+          AWS_ACCESS_KEY_ID: ${{ matrix.site == 'r2' && secrets.R2_ACCESS_KEY_ID || secrets.COS_SECRET_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ matrix.site == 'r2' && secrets.R2_SECRET_ACCESS_KEY || secrets.COS_SECRET_KEY }}
+          AWS_DEFAULT_REGION: ${{ matrix.site == 'r2' && 'auto' || vars.COS_REGION || 'ap-shanghai' }}

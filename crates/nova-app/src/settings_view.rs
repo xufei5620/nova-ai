@@ -15,7 +15,7 @@ use gpui_kit::{
     *,
 };
 use nova_core::tr;
-use nova_providers::{ConfigError, ProviderConfig, RequestError, list_models};
+use nova_providers::{ConfigError, ModelList, ProviderConfig, RequestError, list_models};
 use nova_store::{Store, load_api_key, save_api_key};
 
 use crate::{
@@ -27,6 +27,8 @@ use crate::{
 };
 
 const PROVIDER: &str = "provider";
+/// 画图用的提供商和模型，中间用 `/` 隔开。
+const DRAWING: &str = "drawing";
 const THEME: &str = "theme";
 const LANGUAGE: &str = "language";
 const HOTKEY: &str = "hotkey";
@@ -52,7 +54,7 @@ enum Listing {
     /// 还没有密钥可以用来查询。
     Idle,
     Loading,
-    Ready(Vec<String>),
+    Ready(ModelList),
     Failed(RequestError),
 }
 
@@ -268,23 +270,23 @@ impl SettingsView {
         }));
     }
 
-    fn set_available(&self, provider: Provider, models: Vec<String>, cx: &mut Context<Self>) {
+    fn set_available(&self, provider: Provider, models: ModelList, cx: &mut Context<Self>) {
         self.models.borrow_mut().available.insert(provider, models);
         cx.emit(SettingsEvent::ModelsListed);
     }
 
-    fn show_models(&mut self, models: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_models(&mut self, models: ModelList, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.read(cx).value();
         // 还没保存过时，表单里是预填的模型。这个密钥不能用它就让用户自己选。
-        if !models.is_empty()
+        if !models.chat.is_empty()
             && !self.saved.contains_key(&self.provider)
             && !self.manual
-            && !models.iter().any(|m| *m == *model)
+            && !models.chat.iter().any(|m| *m == *model)
         {
             self.model
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        let items: Vec<SharedString> = models.iter().map(Into::into).collect();
+        let items: Vec<SharedString> = models.chat.iter().map(Into::into).collect();
         self.model_select.update(cx, |select, cx| {
             select.set_items(SearchableVec::new(items), window, cx)
         });
@@ -346,6 +348,10 @@ impl SettingsView {
                 saved.insert(provider, Saved { url, model });
                 active = Some(provider);
             }
+            let drawing = read(&store, DRAWING).await;
+            let drawing = drawing.as_deref().and_then(|choice| choice.split_once('/'));
+            let drawing = drawing
+                .and_then(|(key, model)| Some((Provider::from_key(key)?, model.to_string())));
             let to_load = saved.clone();
             let keys = cx
                 .background_spawn(async move {
@@ -361,6 +367,7 @@ impl SettingsView {
                     let mut models = this.models.borrow_mut();
                     models.active = active;
                     models.own_agent_login = own_agent_login;
+                    models.drawing_choice = drawing;
                     for (provider, key) in keys {
                         let Saved { url, model } = &saved[&provider];
                         match key {
@@ -536,6 +543,15 @@ impl SettingsView {
         self.activate(provider, window, cx);
     }
 
+    /// 换一个画图用的模型。
+    pub fn choose_drawing(&self, provider: Provider, model: &str) {
+        drop(
+            self.store
+                .set_setting(DRAWING, format!("{}/{model}", provider.key())),
+        );
+        self.models.borrow_mut().drawing_choice = Some((provider, model.into()));
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let provider = self.provider;
         let url = self.form_url(cx);
@@ -696,7 +712,7 @@ impl SettingsView {
         let label = tr("模型", "Model");
         let model = self.model.read(cx).value();
         let models = match &self.listing {
-            Listing::Ready(models) if !models.is_empty() => Some(models),
+            Listing::Ready(models) if !models.chat.is_empty() => Some(&models.chat),
             _ => None,
         };
         let mut warn = false;
@@ -735,12 +751,14 @@ impl SettingsView {
                 )
                 .into()
             }
-            Listing::Ready(models) if models.is_empty() => tr(
+            Listing::Ready(models) if models.chat.is_empty() => tr(
                 "没有找到可以聊天的模型，可以手动填写。",
                 "No chat models found. Type a name instead.",
             )
             .into(),
-            Listing::Ready(models) if !model.is_empty() && !models.iter().any(|m| *m == *model) => {
+            Listing::Ready(models)
+                if !model.is_empty() && !models.chat.iter().any(|m| *m == *model) =>
+            {
                 warn = true;
                 format!(
                     "{model} {}",
@@ -754,7 +772,7 @@ impl SettingsView {
             Listing::Ready(models) => format!(
                 "{}: {}",
                 tr("这个密钥可以使用的聊天模型", "Chat models this key can use"),
-                models.len()
+                models.chat.len()
             )
             .into(),
         };
@@ -1059,7 +1077,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         view.read_with(cx, |view, cx| {
-            assert!(matches!(&view.listing, Listing::Ready(m) if m == &["model-a", "model-b"]));
+            assert!(matches!(&view.listing, Listing::Ready(m) if m.chat == ["model-a", "model-b"]));
             assert_eq!(view.model.read(cx).value(), "");
             assert!(view.models.borrow().available.is_empty(), "还没有保存");
         });
