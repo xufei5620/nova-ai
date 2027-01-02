@@ -9,6 +9,8 @@ pub enum Brand {
     Anthropic,
     /// Claude 产品的标志，用于 Claude Code。Codex 用 `OpenAi`。
     Claude,
+    /// 用于 Grok Build。
+    Grok,
 }
 
 impl Brand {
@@ -21,6 +23,7 @@ impl Brand {
             ),
             Self::OpenAi => (include_bytes!("../assets/brands/openai.svg"), None),
             Self::Anthropic => (include_bytes!("../assets/brands/anthropic.svg"), None),
+            Self::Grok => (include_bytes!("../assets/brands/grok.svg"), None),
             Self::Claude => (
                 include_bytes!("../assets/brands/claude.svg"),
                 Some(0xD97757),

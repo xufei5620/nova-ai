@@ -1,8 +1,8 @@
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use gpui_kit::component::{Icon, IconName};
-use nova_core::{Backend, EventStream, Message, SessionEvent, event_channel, tr};
-use nova_providers::{HttpBackend, Protocol, ProviderConfig};
+use nova_core::{Backend, EventStream, Message, SessionEvent, Shape, event_channel, tr};
+use nova_providers::{HttpBackend, ModelList, Protocol, ProviderConfig, draw};
 
 use crate::brand::Brand;
 
@@ -82,15 +82,48 @@ pub struct Models {
     pub active: Provider,
     pub ready: BTreeMap<Provider, ProviderConfig>,
     /// 各家已存的密钥可以使用的模型。没有查到的不在里面。
-    pub available: BTreeMap<Provider, Vec<String>>,
+    pub available: BTreeMap<Provider, ModelList>,
+    /// 用户选的画图模型。没选过或已经不能用时，由 [`drawing`](Self::drawing) 选一个。
+    pub drawing_choice: Option<(Provider, String)>,
 }
 
 impl Models {
     /// 当前选中的模型，例如“OpenAI · gpt-6.2-sol”。
     pub fn active_label(&self) -> Option<String> {
         let config = self.ready.get(&self.active)?;
-        Some(format!("{} · {}", self.active.label(), config.model()))
+        Some(label(self.active, config.model()))
     }
+
+    /// 可以画图的提供商和它们的模型，正在聊天用的那家在前。
+    pub fn drawing_models(&self) -> Vec<(Provider, Vec<String>)> {
+        let mut found: Vec<_> = self
+            .available
+            .iter()
+            .filter(|(provider, list)| self.ready.contains_key(provider) && !list.images.is_empty())
+            .map(|(provider, list)| (*provider, list.images.clone()))
+            .collect();
+        found.sort_by_key(|(provider, _)| *provider != self.active);
+        found
+    }
+
+    /// 画图用的模型。
+    pub fn drawing(&self) -> Option<(Provider, String)> {
+        let models = self.drawing_models();
+        let chosen = self.drawing_choice.as_ref().filter(|(provider, model)| {
+            models
+                .iter()
+                .any(|(known, names)| known == provider && names.contains(model))
+        });
+        chosen.cloned().or_else(|| {
+            let (provider, names) = models.into_iter().next()?;
+            Some((provider, names.into_iter().next()?))
+        })
+    }
+}
+
+/// 显示在回复旁边的模型名称。
+fn label(provider: Provider, model: &str) -> String {
+    format!("{} · {model}", provider.label())
 }
 
 pub type SharedModels = Rc<RefCell<Models>>;
@@ -111,6 +144,25 @@ impl ModelBackend {
 impl Backend for ModelBackend {
     fn model(&self) -> Option<String> {
         self.models.borrow().active_label()
+    }
+
+    fn drawing_model(&self) -> Option<String> {
+        let (provider, model) = self.models.borrow().drawing()?;
+        Some(label(provider, &model))
+    }
+
+    fn can_draw(&self, model: &str) -> bool {
+        let models = self.models.borrow().drawing_models();
+        models
+            .iter()
+            .any(|(provider, names)| names.iter().any(|name| label(*provider, name) == model))
+    }
+
+    fn draw(&self, prompt: &str, shape: Shape) -> Option<EventStream> {
+        let models = self.models.borrow();
+        let (provider, model) = models.drawing()?;
+        let config = models.ready.get(&provider)?.with_model(&model);
+        Some(draw(config, prompt, shape))
     }
 
     fn title(&self, history: &[Message]) -> Option<EventStream> {
