@@ -18,7 +18,7 @@ mod worker;
 pub use budget::{Money, Price, count_tokens};
 pub use checkers::{QuoteChecker, SecondOpinion};
 pub use document::{Document, Page, ReadError};
-pub use locate::{Place, QuoteError};
+pub use locate::{Index, Place, QuoteError};
 pub use paper::Paper;
 pub use plugin::{
     Access, Checker, Doubt, Draft, DraftPoint, DraftSection, Finding, Manifest, Need, Point,
