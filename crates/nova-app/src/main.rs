@@ -8,6 +8,8 @@ mod brand;
 mod chat_view;
 mod composer;
 mod draw_request;
+mod figure_view;
+mod figures;
 mod handoff;
 mod hotkey;
 mod language;

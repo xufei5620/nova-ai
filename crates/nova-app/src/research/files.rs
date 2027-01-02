@@ -43,7 +43,7 @@ fn page_mark(line: &str) -> bool {
     number.is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn split_pages(text: &str) -> Vec<String> {
+pub(super) fn split_pages(text: &str) -> Vec<String> {
     let mut pages: Vec<String> = Vec::new();
     for line in text.lines() {
         if page_mark(line) {

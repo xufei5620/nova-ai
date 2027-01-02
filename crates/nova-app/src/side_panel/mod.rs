@@ -35,6 +35,7 @@ use self::{
 use crate::{
     agent::ChangesView,
     chat_view::{ChatEvent, ChatView},
+    figure_view::FigureView,
     model_menu::ModelMenu,
 };
 
@@ -100,6 +101,8 @@ enum Page {
     Terminal(u32),
     Chat(u32),
     Web(u32),
+    /// 对话里的一张图，编号由对话定。
+    Figure(u32),
 }
 
 /// 存下来的样子，下次打开这个会话时恢复。
@@ -131,6 +134,7 @@ pub struct SidePanel {
     /// 显示到时才真正打开网页。
     webs: HashMap<u32, Entity<WebPage>>,
     addresses: BTreeMap<u32, String>,
+    figures: HashMap<u32, Entity<FigureView>>,
     window: AnyWindowHandle,
     tabs_scroll: ScrollHandle,
     /// 会话已经存下来了。没发过消息的会话不留记录。
@@ -182,6 +186,7 @@ impl SidePanel {
             chats: HashMap::new(),
             webs: HashMap::new(),
             addresses: BTreeMap::new(),
+            figures: HashMap::new(),
             window: window.window_handle(),
             tabs_scroll: ScrollHandle::new(),
             keep: restored,
@@ -255,8 +260,9 @@ impl SidePanel {
             return;
         }
         let folder = self.files.read(cx).folder().map(Into::into);
-        // 终端和侧边聊天关掉程序就没有了，不用记。
-        let lasting = |page: &&Page| !matches!(page, Page::Terminal(_) | Page::Chat(_));
+        // 终端和侧边聊天关掉程序就没有了，图从对话里再打开，不用记。
+        let lasting =
+            |page: &&Page| !matches!(page, Page::Terminal(_) | Page::Chat(_) | Page::Figure(_));
         let pages: Vec<_> = self.pages.iter().filter(lasting).cloned().collect();
         let before = self.pages.iter().take(self.active).filter(lasting).count();
         let saved = Saved {
@@ -281,13 +287,51 @@ impl SidePanel {
         for web in self.webs.values() {
             web.update(cx, |web, cx| web.language_changed(window, cx));
         }
+        for figure in self.figures.values() {
+            figure.update(cx, |figure, cx| figure.language_changed(window, cx));
+        }
         cx.notify();
+    }
+
+    /// 打开一张图。已经开着的直接切过去，返回 `false` 时要先用 [`add_figure`](Self::add_figure)。
+    pub fn show_figure(&mut self, id: u32, cx: &mut Context<Self>) -> bool {
+        let known = self.figures.contains_key(&id);
+        if known {
+            self.show(Page::Figure(id), cx);
+        }
+        known
+    }
+
+    #[cfg(test)]
+    pub fn figure(&self, id: u32) -> Option<Entity<FigureView>> {
+        self.figures.get(&id).cloned()
+    }
+
+    pub fn add_figure(&mut self, id: u32, figure: Entity<FigureView>, cx: &mut Context<Self>) {
+        self.figures.insert(id, figure);
+        self.show(Page::Figure(id), cx);
+    }
+
+    /// 编号从 `first` 起的图已经不在对话里了。
+    pub fn close_figures(&mut self, first: u32, cx: &mut Context<Self>) {
+        let gone: Vec<_> = self
+            .figures
+            .keys()
+            .copied()
+            .filter(|id| *id >= first)
+            .collect();
+        for id in gone {
+            self.close_page(&Page::Figure(id), cx);
+        }
     }
 
     /// 有终端或侧边聊天开着，关掉程序就没有了。
     pub fn has_unsaved(&self, cx: &App) -> bool {
         let used = |chat: &ChatView| !chat.is_empty() || chat.has_draft(cx);
-        !self.terminals.is_empty() || self.chats.values().any(|chat| used(chat.read(cx)))
+        !self.terminals.is_empty()
+            || self.chats.values().any(|chat| used(chat.read(cx)))
+            // AI 正在改的图，这时重启会白花钱。
+            || self.figures.values().any(|figure| figure.read(cx).is_asking())
     }
 
     fn shows(&self, page: &Page) -> bool {
@@ -497,6 +541,7 @@ impl SidePanel {
             Page::File(path) => drop(self.previews.remove(&path)),
             Page::Terminal(id) => drop(self.terminals.remove(&id)),
             Page::Chat(id) => drop(self.chats.remove(&id)),
+            Page::Figure(id) => drop(self.figures.remove(&id)),
             Page::Web(id) => {
                 self.webs.remove(&id);
                 self.addresses.remove(&id);
@@ -522,6 +567,12 @@ impl SidePanel {
                 let title = title.map(|title| title.to_string());
                 title.map_or_else(|| tr("网页", "Web page").into(), Into::into)
             }
+            Page::Figure(id) => {
+                let figure = self.figures.get(id);
+                let title = figure.map(|figure| figure.read(cx).figure().title());
+                let title = title.filter(|title| !title.is_empty());
+                title.map_or_else(|| tr("图", "Figure").into(), Into::into)
+            }
             Page::Start => tr("新标签页", "New tab").into(),
             Page::Progress => tr("进度", "Progress").into(),
             Page::Changes => tr("改动", "Changes").into(),
@@ -546,6 +597,7 @@ impl SidePanel {
             Page::Terminal(_) => Icon::new(IconName::Terminal),
             Page::Chat(_) => Icon::new(IconName::MessageCircle),
             Page::Web(_) => Icon::new(IconName::Globe),
+            Page::Figure(_) => Icon::new(IconName::Shapes),
         }
     }
 
@@ -785,6 +837,10 @@ impl Render for SidePanel {
             },
             Some(Page::Chat(id)) => match self.chats.get(id) {
                 Some(chat) => chat.clone().into_any_element(),
+                None => empty(),
+            },
+            Some(Page::Figure(id)) => match self.figures.get(id) {
+                Some(figure) => figure.clone().into_any_element(),
                 None => empty(),
             },
             Some(Page::Web(id)) => {

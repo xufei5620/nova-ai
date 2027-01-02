@@ -102,6 +102,18 @@ impl ChatSession {
         true
     }
 
+    /// 换掉一个附件，例如改过的图。位置上没有附件时返回 `false`。
+    pub fn replace_attachment(&mut self, message: usize, at: usize, new: Attachment) -> bool {
+        let message = self.messages.get_mut(message);
+        match message.and_then(|message| message.attachments.get_mut(at)) {
+            Some(old) => {
+                *old = new;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// 清空最后一条回复，准备重新生成。
     pub fn regenerate(&mut self) -> bool {
         match self.messages.last_mut() {
@@ -122,6 +134,13 @@ impl ChatSession {
     pub fn set_model(&mut self, model: Option<String>) {
         if let Some(message) = self.streaming_mut() {
             message.model = model;
+        }
+    }
+
+    /// 换掉正在生成的回复的正文，例如把图的代码变成图之后。
+    pub fn set_text(&mut self, text: String) {
+        if let Some(message) = self.streaming_mut() {
+            message.text = text;
         }
     }
 

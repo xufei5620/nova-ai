@@ -73,6 +73,8 @@ pub enum AttachmentContent {
     Text(Arc<str>),
     Image(ImageKind, Arc<[u8]>),
     Document(Arc<Document>),
+    /// 可以编辑的矢量图，标准的 SVG 文字。
+    Figure(Arc<str>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
