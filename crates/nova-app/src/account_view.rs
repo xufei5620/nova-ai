@@ -4,17 +4,21 @@ use std::future::Future;
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _,
+        ActiveTheme as _, Disableable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
+        notification::Notification,
     },
     prelude::*,
     *,
 };
 use nova_core::tr;
-use nova_providers::{AccountError, AccountState, Link};
+use nova_providers::{AccountError, AccountState, Balance, Invites, Link};
 
-use crate::{account::Account, settings_view::direct_warning};
+use crate::{
+    account::{Account, money},
+    settings_view::direct_warning,
+};
 
 pub enum AccountViewEvent {
     /// 回到聊天。
@@ -39,6 +43,11 @@ pub struct AccountView {
     code: Entity<InputState>,
     username: Entity<InputState>,
     password: Entity<InputState>,
+    invite: Entity<InputState>,
+    /// 点了“我有邀请码”。
+    inviting: bool,
+    /// 刚补填好邀请码。
+    invited: bool,
     /// 验证码发到了哪个邮箱。
     sent_to: Option<String>,
     linking: Linking,
@@ -63,14 +72,24 @@ impl AccountView {
             code: cx.new(|cx| InputState::new(window, cx)),
             username: cx.new(|cx| InputState::new(window, cx)),
             password: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            invite: cx.new(|cx| InputState::new(window, cx)),
             account,
+            inviting: false,
+            invited: false,
             sent_to: None,
             linking: Linking::Closed,
             welcome: false,
             error: None,
             busy: None,
         };
-        for input in [&this.email, &this.code, &this.username, &this.password] {
+        let inputs = [
+            &this.email,
+            &this.code,
+            &this.username,
+            &this.password,
+            &this.invite,
+        ];
+        for input in inputs {
             cx.subscribe_in(input, window, |this, _, event, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.submit(window, cx);
@@ -84,6 +103,8 @@ impl AccountView {
     /// 每次打开这一页时，从头开始。
     pub fn open(&mut self, link: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.reset(window, cx);
+        self.account
+            .update(cx, |account, cx| account.load_invites(cx));
         if link {
             self.linking = Linking::Password;
         }
@@ -95,10 +116,11 @@ impl AccountView {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for input in [&self.code, &self.username, &self.password] {
+        for input in [&self.code, &self.username, &self.password, &self.invite] {
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
         (self.sent_to, self.linking, self.welcome) = (None, Linking::Closed, false);
+        (self.inviting, self.invited) = (false, false);
         (self.error, self.busy) = (None, None);
         cx.notify();
     }
@@ -141,7 +163,10 @@ impl AccountView {
             return;
         }
         if self.account.read(cx).email().is_some() {
-            return self.submit_link(window, cx);
+            return match self.inviting {
+                true => self.enter_invite(window, cx),
+                false => self.submit_link(window, cx),
+            };
         }
         let Some(email) = self.sent_to.clone() else {
             return self.send_code(window, cx);
@@ -150,11 +175,15 @@ impl AccountView {
         if code.is_empty() {
             return;
         }
+        let invite = Self::text(&self.invite, cx);
+        let invite = Some(invite).filter(|code| self.inviting && !code.is_empty());
         let work = self
             .account
-            .update(cx, |account, cx| account.sign_in(email, code, cx));
+            .update(cx, |account, cx| account.sign_in(email, code, invite, cx));
         self.wait(work, window, cx, |this, created, window, cx| {
             this.reset(window, cx);
+            this.account
+                .update(cx, |account, cx| account.load_invites(cx));
             if created {
                 this.welcome = true;
             } else {
@@ -178,6 +207,28 @@ impl AccountView {
                 input.set_value("", window, cx);
                 input.focus(window, cx);
             });
+        });
+    }
+
+    fn show_invite_field(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inviting = true;
+        self.error = None;
+        self.invite.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// 注册时忘了填，在账号页补上。
+    fn enter_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let code = Self::text(&self.invite, cx);
+        if code.is_empty() {
+            return;
+        }
+        let work = self
+            .account
+            .update(cx, |account, cx| account.enter_invite(code, cx));
+        self.wait(work, window, cx, |this, (), window, cx| {
+            this.reset(window, cx);
+            this.invited = true;
         });
     }
 
@@ -293,7 +344,11 @@ impl AccountView {
             None => page
                 .child(Self::field(tr("邮箱", "Email"), &self.email))
                 .children(self.error(cx))
-                .child(div().child(self.submit_button(tr("发送验证码", "Send a code"), cx))),
+                .child(
+                    div()
+                        .flex()
+                        .child(self.submit_button(tr("发送验证码", "Send a code"), cx)),
+                ),
             Some(email) => page
                 .child(div().child(format!(
                     "{} {email}{}",
@@ -304,6 +359,23 @@ impl AccountView {
                     )
                 )))
                 .child(Self::field(tr("验证码", "Code"), &self.code))
+                .child(match self.inviting {
+                    true => {
+                        Self::field(tr("邀请码（选填）", "Invite code (optional)"), &self.invite)
+                    }
+                    false => div().flex().child(
+                        Button::new("have-invite")
+                            .ghost()
+                            .label(tr(
+                                "第一次注册，有朋友的邀请码？",
+                                "Signing up with a friend's invite code?",
+                            ))
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.show_invite_field(window, cx)
+                            })),
+                    ),
+                })
                 .children(self.error(cx))
                 .child(
                     div()
@@ -340,7 +412,7 @@ impl AccountView {
                 )),
         )
         .child(
-            div().child(
+            div().flex().child(
                 Button::new("use-own-key")
                     .ghost()
                     .label(tr("不登录，用自己的 API 密钥", "Use my own API key instead"))
@@ -414,7 +486,7 @@ impl AccountView {
                     _ => tr("关联已有账号", "Link an existing account"),
                 };
                 page.child(about.child(text)).child(
-                    div().child(Button::new("link-account").label(label).on_click(
+                    div().flex().child(Button::new("link-account").label(label).on_click(
                         cx.listener(|this, _, window, cx| this.open(true, window, cx)),
                     )),
                 )
@@ -436,7 +508,9 @@ impl AccountView {
                     &self.code,
                 )),
         };
-        let page = page.children(self.error(cx));
+        // 补填邀请码出的错，显示在那一栏下面。
+        let error = (!self.inviting).then(|| self.error(cx)).flatten();
+        let page = page.children(error);
         if !matches!(self.linking, Linking::Closed) {
             return page.child(
                 div()
@@ -451,6 +525,8 @@ impl AccountView {
                     ),
             );
         }
+        let invites = self.account.read(cx).invites().cloned();
+        let page = page.children(invites.map(|invites| self.render_invites(invites, cx)));
         page.child(
             div()
                 .pt_4()
@@ -474,6 +550,145 @@ impl AccountView {
     }
 }
 
+/// 说清楚什么时候算数、各得多少。
+fn offer_text(invites: &Invites) -> String {
+    let Some(offer) = &invites.offer else {
+        return tr(
+            "把链接发给朋友，上面有怎么下载、怎么填你的邀请码。",
+            "Send the link to a friend. It explains how to download Nova and use your code.",
+        )
+        .into();
+    };
+    let show = |amount| {
+        money(&Balance {
+            amount,
+            unit: offer.unit.clone(),
+        })
+    };
+    let (spend, mine, theirs) = (
+        show(offer.spend),
+        show(offer.inviter_reward),
+        show(offer.invitee_reward),
+    );
+    let rewards = match (offer.inviter_reward > 0., offer.invitee_reward > 0.) {
+        (true, true) => tr(
+            "你得 {mine}，朋友得 {theirs}",
+            "you get {mine} and they get {theirs}",
+        ),
+        (true, false) => tr("你得 {mine}", "you get {mine}"),
+        _ => tr("朋友得 {theirs}", "they get {theirs}"),
+    };
+    let rewards = rewards
+        .replace("{mine}", &mine)
+        .replace("{theirs}", &theirs);
+    tr(
+        "朋友用新账号累计用掉 {spend} 后，{rewards}，直接加到余额里。每人最多拿 {max} 次邀请奖励。",
+        "Once a friend's new account has used {spend}, {rewards}, added straight to the balance. You can be rewarded up to {max} times.",
+    )
+    .replace("{spend}", &spend)
+    .replace("{rewards}", &rewards)
+    .replace("{max}", &offer.max_rewards.to_string())
+}
+
+impl AccountView {
+    fn render_invites(&self, invites: Invites, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let copy = |id: &'static str, label: &'static str, text: String| {
+            Button::new(id).label(label).on_click(move |_, window, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                let copied = Notification::success(tr("复制好了", "Copied"));
+                window.push_notification(copied, cx);
+            })
+        };
+        let mut progress = match invites.invited {
+            0 => tr("还没有朋友用它注册。", "No one has signed up with it yet.").to_string(),
+            1 => tr("已有 1 位朋友注册", "1 friend has signed up").to_string(),
+            n => tr("已有 {n} 位朋友注册", "{n} friends have signed up")
+                .replace("{n}", &n.to_string()),
+        };
+        if invites.invited > 0 {
+            let earned: Vec<String> = invites.earned.iter().map(money).collect();
+            if earned.is_empty() {
+                progress += tr("。", ".");
+            } else {
+                progress += tr("，到账的奖励共 ", ". You have earned ");
+                progress += &(earned.join(" + ") + tr("。", "."));
+            }
+        }
+        let section = div()
+            .pt_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_lg().child(tr("邀请朋友", "Invite friends")))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(offer_text(&invites)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_lg().pr_2().child(invites.code.clone()))
+                    .children(invites.link.map(|link| {
+                        copy("copy-link", tr("复制邀请链接", "Copy invite link"), link)
+                    }))
+                    .child(copy(
+                        "copy-code",
+                        tr("复制邀请码", "Copy code"),
+                        invites.code,
+                    )),
+            )
+            .child(div().text_sm().child(progress));
+        if self.invited {
+            return section.child(div().text_sm().child(tr(
+                "已经记下是哪位朋友邀请你来的。",
+                "We have noted which friend invited you.",
+            )));
+        }
+        if !invites.can_enter || !matches!(self.linking, Linking::Closed) {
+            return section;
+        }
+        if !self.inviting {
+            return section.child(
+                div().flex().child(
+                    Button::new("enter-invite")
+                        .ghost()
+                        .label(tr(
+                            "是朋友邀请你来的？补填邀请码",
+                            "Did a friend invite you? Enter their code",
+                        ))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.show_invite_field(window, cx)),
+                        ),
+                ),
+            );
+        }
+        section
+            .child(Self::field(
+                tr("朋友的邀请码", "Your friend's code"),
+                &self.invite,
+            ))
+            .children(self.error(cx))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.submit_button(tr("确定", "Save"), cx))
+                    .child(
+                        Button::new("cancel-invite")
+                            .ghost()
+                            .label(tr("取消", "Cancel"))
+                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
+                    ),
+            )
+    }
+}
+
 impl Render for AccountView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let email = self.account.read(cx).email().map(str::to_string);
@@ -486,5 +701,19 @@ impl Render for AccountView {
             .size_full()
             .overflow_y_scroll()
             .child(content.p_8().max_w(px(560.)))
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use gpui_kit::{App, Entity, Window};
+
+    use super::AccountView;
+
+    pub fn fill_invite(view: &Entity<AccountView>, code: &str, window: &mut Window, cx: &mut App) {
+        let input = view.read(cx).invite.clone();
+        input.update(cx, |input, cx| {
+            input.set_value(code.to_string(), window, cx)
+        });
     }
 }

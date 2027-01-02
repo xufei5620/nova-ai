@@ -157,6 +157,7 @@ impl ChatSession {
             SessionEvent::TextDelta(delta) => message.text.push_str(&delta),
             SessionEvent::ReasoningDelta(delta) => message.reasoning.push_str(&delta),
             SessionEvent::Attachment(attachment) => message.attachments.push(attachment),
+            SessionEvent::Undelivered { .. } => {}
             SessionEvent::Note(note) => {
                 match message.notes.iter_mut().find(|old| old.id == note.id) {
                     Some(old) => *old = note,

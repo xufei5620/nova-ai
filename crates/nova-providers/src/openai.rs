@@ -206,7 +206,7 @@ pub fn parse(data: &str) -> Result<Progress, String> {
     }
     let chunk: Chunk = serde_json::from_str(data).map_err(|_| unreadable())?;
     if let Some(error) = chunk.error {
-        return Err(error.message);
+        return Err(error.reason());
     }
     let Some(choice) = chunk.choices.into_iter().next() else {
         return Ok(progress);

@@ -270,6 +270,7 @@ pub async fn ask(backend: &dyn Backend, history: &[Message]) -> Result<String, A
             SessionEvent::TextDelta(delta) => text.push_str(&delta),
             SessionEvent::ReasoningDelta(_)
             | SessionEvent::Attachment(_)
+            | SessionEvent::Undelivered { .. }
             | SessionEvent::Note(_) => {}
             SessionEvent::Completed => return Ok(text),
             SessionEvent::Failed(reason) | SessionEvent::ProxyFailed(reason) => {

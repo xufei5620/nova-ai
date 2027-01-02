@@ -402,6 +402,7 @@ impl Workspace {
                 AccountEvent::SignedOut(reason) => this.notice = reason.clone(),
                 AccountEvent::Models => {}
             }
+            this.resume_works(cx);
             this.refresh_agents(cx);
             cx.notify();
         })
@@ -1340,6 +1341,15 @@ impl Workspace {
                 self.bots_view
                     .update(cx, |view, cx| view.save_chat(history, window, cx));
             }
+            ChatEvent::ImproveBot(id, history) => {
+                let Some(bot) = self.bots.read(cx).get(id) else {
+                    return;
+                };
+                let history = history.clone();
+                self.page = Page::Bots;
+                self.bots_view
+                    .update(cx, |view, cx| view.improve(bot, history, window, cx));
+            }
             ChatEvent::ConnectMail => {
                 self.page = Page::Bots;
                 self.bots_view
@@ -1632,6 +1642,24 @@ mod tests {
         })
         .unwrap();
         wait(cx, |cx| !chat.read_with(cx, |chat, _| chat.is_running()));
+        // 又提了一次要求，就可以让 bot 记住。
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let mut chats = view.chats.iter();
+                let (session, _) = chats.find(|(_, known)| **known == chat).unwrap();
+                view.activate(session.clone(), window, cx);
+            });
+            chat.update(cx, |chat, cx| chat.send_text("以后只写两点", window, cx));
+        })
+        .unwrap();
+        wait(cx, |cx| !chat.read_with(cx, |chat, _| chat.is_running()));
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        click(window.into(), "improve-bot", cx);
+        view.read_with(cx, |view, _| assert_eq!(view.page, Page::Bots));
         let sessions = futures_executor::block_on(store.bot_sessions());
         let sessions = sessions.unwrap().unwrap();
         assert_eq!(sessions.len(), 1);
@@ -1719,6 +1747,27 @@ mod tests {
         wait(cx, |_| service.received("GET /api/inbox"));
         click(window.into(), "read-all", cx);
         account.read_with(cx, |account, _| assert_eq!(account.unread(), 0));
+
+        // 账号页上有自己的邀请链接，刚注册的人还能补填朋友的邀请码。
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.open_account(false, window, cx));
+        })
+        .unwrap();
+        wait(cx, |cx| account.read_with(cx, |a, _| a.invites().is_some()));
+        click(window.into(), "copy-link", cx);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("https://nova.invalid/i/ABCD2345"));
+        click(window.into(), "enter-invite", cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let page = view.read(cx).account.as_ref().unwrap().0.clone();
+            crate::account_view::tests::fill_invite(&page, "WXYZ2345", window, cx);
+        })
+        .unwrap();
+        click(window.into(), "submit-account", cx);
+        wait(cx, |cx| {
+            account.read_with(cx, |a, _| !a.invites().unwrap().can_enter)
+        });
+        assert!(service.received("POST /api/invite/enter"));
 
         account.update(cx, |account, cx| account.sign_out(cx));
         click(window.into(), "account", cx);

@@ -14,12 +14,16 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use nova_agents::{FileChange, Snapshot, SnapshotError, file_patch};
+use nova_agents::{FileChange, History, Snapshot, SnapshotError, Undone, file_patch};
 use nova_core::tr;
+
+use super::view::exceptions;
 
 pub enum ChangesEvent {
     /// 用户接受了现有改动，以后从这里开始对比。
     Accepted(String),
+    /// 撤回或恢复了一些文件。
+    Undone,
     /// 用户写完批注，要发给智能体。
     Comments(String),
 }
@@ -29,20 +33,36 @@ struct Comment {
     text: String,
 }
 
-/// 审阅智能体做的改动：按文件查看、撤销、逐行批注。
+/// 改动从哪里来。
+#[derive(Clone)]
+enum Source {
+    /// 用户的文件夹：只列智能体做的改动，撤回时留下用户自己改的。
+    Folder(Arc<History>),
+    /// 只有智能体会动的副本，和起点直接对比。
+    Copy(Arc<Snapshot>, String),
+}
+
+/// 刚撤回或恢复的结果，撤回的可以找回来。
+struct Recent {
+    /// 恢复之后剩下的说明没有按钮。
+    undo: Option<Undone>,
+    lines: Vec<String>,
+}
+
+/// 审阅智能体做的改动：按文件查看、撤回、逐行批注。
 pub struct ChangesView {
-    snapshot: Option<Arc<Snapshot>>,
-    baseline: Option<String>,
+    source: Option<Source>,
     current: Option<String>,
     diff: Entity<DiffState>,
     mode: DiffMode,
-    /// 智能体正在工作，此时不能撤销或接受，免得互相覆盖。
+    /// 智能体正在工作，此时不能撤回或接受，免得互相覆盖。
     busy: bool,
-    /// 只有智能体报告的改动，不能撤销。
+    /// 只有智能体报告的改动，不能撤回。
     partial: bool,
-    /// 放进用户文件夹之前的结果：撤销就是不要这个文件，没有“接受”。
+    /// 放进用户文件夹之前的结果：撤回就是不要这个文件，没有“接受”。
     pending: bool,
     message: Option<SharedString>,
+    recent: Option<Recent>,
     comments: Vec<Comment>,
     draft: Option<(DiffLineRange, Entity<TextareaState>)>,
     refresh: Option<Task<()>>,
@@ -53,8 +73,7 @@ impl EventEmitter<ChangesEvent> for ChangesView {}
 impl ChangesView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
-            snapshot: None,
-            baseline: None,
+            source: None,
             current: None,
             diff: cx.new(|cx| DiffState::new([], cx)),
             mode: DiffMode::Unified,
@@ -62,6 +81,7 @@ impl ChangesView {
             partial: false,
             pending: false,
             message: None,
+            recent: None,
             comments: Vec::new(),
             draft: None,
             refresh: None,
@@ -74,9 +94,15 @@ impl ChangesView {
         self
     }
 
+    /// 看用户文件夹里的改动。
+    pub fn track_history(&mut self, history: Arc<History>, cx: &mut Context<Self>) {
+        self.source = Some(Source::Folder(history));
+        self.current = None;
+        self.refresh(cx);
+    }
+
     pub fn track(&mut self, snapshot: Arc<Snapshot>, baseline: String, cx: &mut Context<Self>) {
-        self.snapshot = Some(snapshot);
-        self.baseline = Some(baseline);
+        self.source = Some(Source::Copy(snapshot, baseline));
         // 起点变了，内容没变也要重新对比。
         self.current = None;
         self.refresh(cx);
@@ -84,6 +110,9 @@ impl ChangesView {
 
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
+        if busy {
+            self.recent = None;
+        }
         cx.notify();
     }
 
@@ -129,7 +158,7 @@ impl ChangesView {
             format!(
                 "{reason}{}",
                 tr(
-                    "。下面只有它自己报告的文件修改，不含命令造成的改动，也不能撤销。",
+                    "。下面只有它自己报告的文件修改，不含命令造成的改动，也不能撤回。",
                     ". Only the edits it reported are listed. Changes made by commands are missing, and edits cannot be undone here."
                 )
             )
@@ -141,15 +170,20 @@ impl ChangesView {
 
     /// 重新对比文件夹和起点。
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let (Some(snapshot), Some(baseline)) = (self.snapshot.clone(), self.baseline.clone())
-        else {
+        let Some(source) = self.source.clone() else {
             return;
         };
         self.refresh = Some(cx.spawn(async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    let current = snapshot.take()?;
-                    let patch = snapshot.diff(&baseline, &current)?;
+                    let (current, patch) = match source {
+                        Source::Folder(history) => history.review()?,
+                        Source::Copy(snapshot, baseline) => {
+                            let current = snapshot.take()?;
+                            let patch = snapshot.diff(&baseline, &current)?;
+                            (current, patch)
+                        }
+                    };
                     let files = DiffFile::parse(&patch)
                         .map_err(|error| SnapshotError(error.to_string()))?;
                     Ok::<_, SnapshotError>((current, files))
@@ -160,7 +194,9 @@ impl ChangesView {
                     Ok((current, files)) => {
                         this.message = None;
                         this.partial = false;
-                        if this.current.as_ref() != Some(&current) {
+                        // 文件没变，哪些算智能体改的也可能变了。
+                        let folder = matches!(this.source, Some(Source::Folder(_)));
+                        if this.current.as_ref() != Some(&current) || folder {
                             this.current = Some(current);
                             this.set_files(files, cx);
                         }
@@ -193,44 +229,132 @@ impl ChangesView {
         let Some(current) = self.current.clone().filter(|_| !self.busy) else {
             return;
         };
-        self.baseline = Some(current.clone());
         self.comments.clear();
         self.draft = None;
+        self.recent = None;
         self.diff.update(cx, |diff, cx| diff.set_files([], cx));
         cx.emit(ChangesEvent::Accepted(current));
         // 看过之后又有新改动时，重新对比会把它们列出来。
         self.current = None;
-        self.refresh(cx);
+        if let Some(Source::Folder(history)) = self.source.clone() {
+            let accepted = cx.background_spawn(async move { history.accept() });
+            cx.spawn(async move |this, cx| {
+                let result = accepted.await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(()) => this.refresh(cx),
+                    Err(error) => this.failed(error, cx),
+                });
+            })
+            .detach();
+        }
         cx.notify();
     }
 
-    fn undo(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
-        let (Some(snapshot), Some(baseline)) = (self.snapshot.clone(), self.baseline.clone())
-        else {
+    fn failed(&mut self, error: SnapshotError, cx: &mut Context<Self>) {
+        self.message = Some(format!("{}: {error}", tr("没有成功", "That did not work")).into());
+        cx.notify();
+    }
+
+    /// `force` 表示用户后来改过的也恢复。
+    fn undo(&mut self, paths: Vec<String>, force: bool, cx: &mut Context<Self>) {
+        // 确认框打开期间智能体可能又开始工作。
+        let Some(source) = self.source.clone().filter(|_| !self.busy) else {
             return;
         };
-        // 确认框打开期间智能体可能又开始工作。
-        if self.busy {
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    paths
-                        .iter()
-                        .try_for_each(|path| snapshot.restore(&baseline, path))
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(()) => this.refresh(cx),
-                Err(error) => {
-                    this.message =
-                        Some(format!("{}: {error}", tr("撤销失败", "Could not undo")).into());
-                    cx.notify();
+        self.change(cx, move || match source {
+            Source::Folder(history) => {
+                let undone = history.undo_files(&paths, force)?;
+                let (kept, lost) = (&undone.result.kept, &undone.result.lost);
+                let done = format!(
+                    "{}{}{}",
+                    tr("已撤回 ", "Undid "),
+                    undone.result.files.len(),
+                    tr(" 个文件的改动。", " files.")
+                );
+                let mut lines = vec![done];
+                lines.extend(exceptions(kept, lost));
+                Ok(Some(Recent {
+                    undo: Some(undone),
+                    lines,
+                }))
+            }
+            Source::Copy(snapshot, baseline) => {
+                for path in &paths {
+                    snapshot.restore(&baseline, path)?;
                 }
+                Ok(None)
+            }
+        });
+    }
+
+    fn redo(&mut self, id: usize, cx: &mut Context<Self>) {
+        let Some(Source::Folder(history)) = self.source.clone().filter(|_| !self.busy) else {
+            return;
+        };
+        self.change(cx, move || {
+            let result = history.redo(id)?;
+            let lines = exceptions(&result.kept, &result.lost);
+            Ok((!lines.is_empty()).then_some(Recent { undo: None, lines }))
+        });
+    }
+
+    fn change(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> Result<Option<Recent>, SnapshotError> + Send + 'static,
+    ) {
+        self.recent = None;
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { work() }).await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(recent) => {
+                    this.recent = recent;
+                    this.refresh(cx);
+                    cx.emit(ChangesEvent::Undone);
+                }
+                Err(error) => this.failed(error, cx),
             });
         })
         .detach();
+    }
+
+    /// 刚撤回了什么，以及找回来的按钮。
+    fn render_recent(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let recent = self.recent.as_ref()?;
+        let redo = recent
+            .undo
+            .as_ref()
+            .filter(|undone| !undone.result.files.is_empty())
+            .map(|undone| {
+                let id = undone.id;
+                Button::new("redo-files")
+                    .small()
+                    .label(tr("恢复撤回的改动", "Bring the changes back"))
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |this, _, _, cx| this.redo(id, cx)))
+            });
+        let kept = recent.undo.as_ref().map(|undone| &undone.result.kept);
+        let force = kept.filter(|kept| !kept.is_empty()).cloned().map(|kept| {
+            Button::new("force-files")
+                .ghost()
+                .small()
+                .label(tr("这些也撤回", "Undo these too"))
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, _, cx| this.undo(kept.clone(), true, cx)))
+        });
+        Some(
+            div()
+                .px_3()
+                .py_2()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .children(recent.lines.clone())
+                .child(div().flex().gap_2().children(redo).children(force))
+                .into_any_element(),
+        )
     }
 
     fn confirm_undo(
@@ -239,7 +363,22 @@ impl ChangesView {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let this = this.clone();
+        let Some(this) = this.upgrade() else {
+            return;
+        };
+        let pending = this.read(cx).pending;
+        let explanation = if pending {
+            tr(
+                " 会恢复到开始时的内容。",
+                " will go back to the original content.",
+            )
+        } else {
+            tr(
+                " 会恢复到它动手之前的内容。你在它做完之后自己改的会留着，撤回之后也可以再恢复。",
+                " will go back to how they were before it started. Edits you made after it finished are kept, and you can bring the changes back afterwards.",
+            )
+        };
+        let this = this.downgrade();
         let subject = match paths.as_slice() {
             [path] => path.clone(),
             paths => format!("{} {}", paths.len(), tr("个文件", "files")),
@@ -247,20 +386,19 @@ impl ChangesView {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, paths) = (this.clone(), paths.clone());
             alert
-                .title(tr("撤销这些改动？", "Undo these changes?"))
-                .description(format!(
-                    "{subject}{}",
-                    tr(
-                        " 会恢复到审阅起点的内容。之后你自己在这些文件里做的修改也会丢失。",
-                        " will go back to the last reviewed content. Your own later edits to it are lost too."
-                    )
-                ))
+                .title(tr("撤回这些改动？", "Undo these changes?"))
+                .description(format!("{subject}{explanation}"))
                 .show_cancel(true)
                 .cancel_text(tr("取消", "Cancel"))
-                .ok_text(tr("撤销改动", "Undo"))
-                .ok_variant(ButtonVariant::Danger)
+                .ok_text(tr("撤回改动", "Undo"))
+                // 副本里的撤回找不回来。
+                .ok_variant(if pending {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Primary
+                })
                 .on_ok(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.undo(paths.clone(), cx));
+                    let _ = this.update(cx, |this, cx| this.undo(paths.clone(), false, cx));
                     true
                 })
         });
@@ -477,7 +615,7 @@ impl ChangesView {
                 Button::new("undo-all")
                     .ghost()
                     .small()
-                    .label(tr("全部撤销", "Undo all"))
+                    .label(tr("全部撤回", "Undo all"))
                     .disabled(locked)
                     .on_click(move |_, window, cx| {
                         Self::confirm_undo(&this, paths.clone(), window, cx)
@@ -525,6 +663,7 @@ impl Render for ChangesView {
                     .text_color(cx.theme().muted_foreground)
                     .child(message)
             }))
+            .children(self.render_recent(cx))
             .child(if empty {
                 div()
                     .flex_1()
@@ -550,7 +689,7 @@ impl Render for ChangesView {
                             .ghost()
                             .xsmall()
                             .icon(IconName::Undo)
-                            .tooltip(tr("撤销这个文件的改动", "Undo changes to this file"))
+                            .tooltip(tr("撤回这个文件的改动", "Undo changes to this file"))
                             .disabled(locked)
                             .on_click(move |_, window, cx| {
                                 Self::confirm_undo(&this, vec![path.clone()], window, cx)

@@ -12,7 +12,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use nova_bots::{Ability, Bot, Friends, ModelChoice};
+use nova_bots::{Ability, Bot, Friends, ModelChoice, new_lines};
 use nova_core::tr;
 
 use super::Bots;
@@ -40,6 +40,10 @@ pub struct BotForm {
     /// 正在让 AI 整理做法。丢弃即取消。
     drafting: Option<Task<()>>,
     note: Option<SharedString>,
+    /// AI 刚填好的，请用户看一眼。第二项是改动的几条，新建时是空的。
+    filled: Option<(&'static str, Vec<String>)>,
+    /// 展开了不常用的设置。
+    more: bool,
     edited: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -108,6 +112,7 @@ impl BotForm {
         } else {
             bot.name.clone().into()
         };
+        let more = has_more(&bot);
         let mut subscriptions = Vec::new();
         for input in [&name, &purpose] {
             subscriptions.push(cx.subscribe(input, |this, _, event, cx| {
@@ -137,6 +142,8 @@ impl BotForm {
             sources,
             drafting: None,
             note: None,
+            filled: None,
+            more,
             edited: false,
             _subscriptions: subscriptions,
         }
@@ -169,6 +176,9 @@ impl BotForm {
     }
 
     fn fill(&mut self, new: Bot, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.bot.instructions.is_empty() {
+            return self.improve(new, window, cx);
+        }
         for (input, text) in [(&self.name, &new.name), (&self.purpose, &new.purpose)] {
             input.update(cx, |input, cx| input.set_value(text.clone(), window, cx));
         }
@@ -180,6 +190,43 @@ impl BotForm {
             input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
         self.bot.abilities = new.abilities;
+        self.more |= has_more(&self.bot);
+        self.filled = Some((
+            tr(
+                "做法整理好了。看一眼，不对的地方直接改，保存后每次都照着做。",
+                "The steps are ready. Look them over and change anything that is off; they will be followed every time.",
+            ),
+            Vec::new(),
+        ));
+        self.edited = true;
+    }
+
+    /// 只改做法，名字和别的设置不动。
+    fn improve(&mut self, new: Bot, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = new_lines(&self.bot.instructions, &new.instructions);
+        // 有的改法只是删掉一条，没有新的行。
+        if new.instructions.trim() == self.bot.instructions.trim() {
+            let text = tr(
+                "这次没有发现以后也用得上的要求，做法没有变。",
+                "Nothing you asked for this time seems to apply next time, so the steps are unchanged.",
+            );
+            self.filled = Some((text, Vec::new()));
+            return;
+        }
+        self.instructions.update(cx, |input, cx| {
+            input.set_value(new.instructions, window, cx)
+        });
+        let text = match changed.is_empty() {
+            true => tr(
+                "已经按你这次的要求改了“怎么做”，看一眼再保存。",
+                "“How it works” now includes what you asked for. Look it over before saving.",
+            ),
+            false => tr(
+                "已经按你这次的要求改了“怎么做”，看一眼再保存。改动的是：",
+                "“How it works” now includes what you asked for. Look it over before saving. What changed:",
+            ),
+        };
+        self.filled = Some((text, changed));
         self.edited = true;
     }
 
@@ -368,6 +415,11 @@ impl BotForm {
     }
 }
 
+/// 有没有动过不常用的设置。
+fn has_more(bot: &Bot) -> bool {
+    !bot.abilities.is_empty() || bot.friends != Friends::Nobody || bot.model.is_some() || bot.check
+}
+
 impl Render for BotForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
@@ -386,7 +438,7 @@ impl Render for BotForm {
         let filled = !self.name.read(cx).value().trim().is_empty()
             && !self.instructions.read(cx).value().trim().is_empty();
         let ready = filled && !drafting;
-        let abilities = Ability::ALL
+        let abilities: Vec<_> = Ability::ALL
             .into_iter()
             .enumerate()
             .map(|(index, ability)| {
@@ -405,7 +457,8 @@ impl Render for BotForm {
                             cx,
                         )
                     }))
-            });
+            })
+            .collect();
         let status = if drafting {
             Some(
                 div()
@@ -419,60 +472,27 @@ impl Render for BotForm {
                     )),
             )
         } else {
-            self.note
-                .clone()
-                .map(|note| div().text_color(cx.theme().warning).child(note))
+            let filled = self.filled.as_ref().map(|(text, lines)| {
+                let lines = lines
+                    .iter()
+                    .map(|line| div().pl_3().child(SharedString::from(format!("• {line}"))));
+                div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(cx.theme().secondary)
+                    .text_sm()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(*text)
+                    .children(lines)
+            });
+            let note = self.note.clone();
+            note.map(|note| div().text_color(cx.theme().warning).child(note))
+                .or(filled)
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(
-                div().flex().child(
-                    Button::new("bot-back")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ArrowLeft)
-                        .label("Bot")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::Cancel))),
-                ),
-            )
-            .child(div().text_xl().child(self.title.clone()))
-            .children(status)
-            .child(field(
-                tr("名字", "Name"),
-                "",
-                Input::new(&self.name)
-                    .id("bot-name")
-                    .aria_label(tr("名字", "Name"))
-                    .disabled(drafting)
-                    .into_any_element(),
-            ))
-            .child(field(
-                tr("帮什么忙", "What it helps with"),
-                "",
-                Input::new(&self.purpose)
-                    .id("bot-purpose")
-                    .aria_label(tr("帮什么忙", "What it helps with"))
-                    .disabled(drafting)
-                    .into_any_element(),
-            ))
-            .child(field(
-                tr("怎么做", "How it works"),
-                "",
-                Textarea::new(&self.instructions)
-                    .aria_label(tr("怎么做", "How it works"))
-                    .disabled(drafting)
-                    .into_any_element(),
-            ))
-            .child(field(
-                tr("开始时的例子", "Examples to start with"),
-                "",
-                Textarea::new(&self.starters)
-                    .aria_label(tr("开始时的例子", "Examples to start with"))
-                    .disabled(drafting)
-                    .into_any_element(),
-            ))
+        let more = self.more.then(|| {
+            div().flex().flex_col().gap_4()
             .child(field(
                 tr("除了聊天，还能做什么", "What else it can do"),
                 "",
@@ -550,6 +570,77 @@ impl Render for BotForm {
                         )
                     }),
             )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div().flex().child(
+                    Button::new("bot-back")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ArrowLeft)
+                        .label("Bot")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(FormEvent::Cancel))),
+                ),
+            )
+            .child(div().text_xl().child(self.title.clone()))
+            .children(status)
+            .child(field(
+                tr("名字", "Name"),
+                "",
+                Input::new(&self.name)
+                    .id("bot-name")
+                    .aria_label(tr("名字", "Name"))
+                    .disabled(drafting)
+                    .into_any_element(),
+            ))
+            .child(field(
+                tr("帮什么忙", "What it helps with"),
+                "",
+                Input::new(&self.purpose)
+                    .id("bot-purpose")
+                    .aria_label(tr("帮什么忙", "What it helps with"))
+                    .disabled(drafting)
+                    .into_any_element(),
+            ))
+            .child(field(
+                tr("怎么做", "How it works"),
+                "",
+                Textarea::new(&self.instructions)
+                    .aria_label(tr("怎么做", "How it works"))
+                    .disabled(drafting)
+                    .into_any_element(),
+            ))
+            .child(field(
+                tr("开始时的例子", "Examples to start with"),
+                "",
+                Textarea::new(&self.starters)
+                    .aria_label(tr("开始时的例子", "Examples to start with"))
+                    .disabled(drafting)
+                    .into_any_element(),
+            ))
+            .child(
+                div().flex().child(
+                    Button::new("bot-more")
+                        .ghost()
+                        .small()
+                        .icon(match self.more {
+                            true => IconName::ChevronDown,
+                            false => IconName::ChevronRight,
+                        })
+                        .label(tr(
+                            "更多设置：上网、邮箱、找别的 bot、模型、检查",
+                            "More: web, mail, other bots, model, checking",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.more = !this.more;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .children(more)
             .child(
                 div()
                     .flex()

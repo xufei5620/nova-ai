@@ -12,6 +12,10 @@ enum Failure {
     /// 没有填服务的密钥。
     Key,
     Quota,
+    /// 按量计费的账号没钱了，等也不会恢复。
+    Balance,
+    /// 只知道被拒绝，不知道原因。
+    Refused,
     Busy,
     TooLong,
     Login,
@@ -45,6 +49,16 @@ pub(crate) fn explain(error: &Value) -> String {
                 )
             )
         }
+        Failure::Balance => tr(
+            "账号的余额不够了。请充值后再点“继续”，或者先换一个工具或账号。",
+            "The account balance is too low. Top up and continue, or switch to another tool or account.",
+        )
+        .into(),
+        Failure::Refused => tr(
+            "模型服务拒绝了这次请求，可能是余额不够，或者账号没有权限。请检查账号，再点“继续”。",
+            "The model service refused this request. The balance may be too low, or the account may lack access. Check the account, then continue.",
+        )
+        .into(),
         Failure::Busy => tr(
             "对方的服务现在太忙，请等一会儿再点“继续”。",
             "The service is busy. Wait a moment, then continue.",
@@ -95,6 +109,12 @@ fn classify(error: &Value) -> Failure {
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
     if has(&["no api key"]) {
         Failure::Key
+    } else if has(&["余额", "剩余额度", "额度不足", "insufficient_user_quota"]) {
+        Failure::Balance
+    } else if has(&["\"httpstatuscode\":402", "\"httpstatuscode\":403"]) {
+        Failure::Refused
+    } else if has(&["\"httpstatuscode\":401"]) {
+        Failure::Login
     } else if has(&[
         "billing",
         "limitexceeded",
@@ -198,6 +218,21 @@ mod tests {
             kind(json!({"code": -32603, "message": "no API key for provider route \"x\""})),
             Failure::Key
         );
+        // Claude Code 把余额不足归为登录失效，Codex 只给出状态码。
+        assert_eq!(
+            kind(
+                json!({"message": "API Error: 403 预扣费额度失败, 用户剩余额度: ＄0.01",
+                "data": {"errorKind": "authentication_failed"}})
+            ),
+            Failure::Balance
+        );
+        let status = |status: u32| {
+            kind(json!({"message": "Internal error",
+                "data": {"codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": status}}}}))
+        };
+        assert_eq!(status(403), Failure::Refused);
+        assert_eq!(status(401), Failure::Login);
+        assert_eq!(status(502), Failure::Network);
         assert_eq!(kind(json!({"message": "坏了"})), Failure::Other);
     }
 

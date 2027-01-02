@@ -10,6 +10,11 @@ pub enum SessionEvent {
     ReasoningDelta(String),
     /// 模型生成的图片。
     Attachment(Attachment),
+    /// 图片画好了，但没能从这个链接取下来，不用重画就能再取。后面一定还有失败的原因。
+    Undelivered {
+        link: String,
+        reason: String,
+    },
     /// 新的一件事，或者对同一编号的更新。
     Note(Note),
     Completed,

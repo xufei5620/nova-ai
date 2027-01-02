@@ -103,6 +103,8 @@ pub enum ChatEvent {
     ChoosePlace(Option<Project>),
     /// 把这个对话的做法存成 bot。
     SaveAsBot(Vec<Message>),
+    /// 把这次提的要求补进正在聊的 bot。
+    ImproveBot(String, Vec<Message>),
     /// 看一看再决定要不要存的 bot，由 bot 提议。
     ReviewBot(Box<Bot>),
     EditBot(String),
@@ -871,6 +873,7 @@ impl ChatView {
                     SessionEvent::TextDelta(delta) => text.push_str(&delta),
                     SessionEvent::ReasoningDelta(_)
                     | SessionEvent::Attachment(_)
+                    | SessionEvent::Undelivered { .. }
                     | SessionEvent::Note(_) => {}
                     SessionEvent::Completed => break,
                     SessionEvent::Failed(_) | SessionEvent::ProxyFailed(_) => return,
@@ -933,6 +936,18 @@ impl ChatView {
             && self.aside.is_none()
             && message.status == MessageStatus::Done
             && !message.text.trim().is_empty()
+    }
+
+    /// 和 bot 聊的时候又提了要求，可以让它记住。Nova Bot 只管分派，没有做法要改。
+    fn can_improve(&self, message: &Message, cx: &App) -> bool {
+        let Some((bots, id)) = &self.bot else {
+            return false;
+        };
+        let mine = self.session.messages().iter();
+        mine.filter(|message| message.role == Role::User).count() > 1
+            && message.status == MessageStatus::Done
+            && id != nova_bots::NOVA
+            && bots.read(cx).get(id).is_some()
     }
 
     fn toggle_relay(&mut self, index: usize, at: usize, cx: &mut Context<Self>) {
@@ -1466,6 +1481,25 @@ impl ChatView {
                             })),
                     )
                 })
+                .when(last && self.can_improve(message, cx), |this| {
+                    this.child(
+                        Button::new("improve-bot")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(gpui_kit::assets::IconName::BotMessageSquare))
+                            .label(tr("以后都这样做", "Always do it this way"))
+                            .tooltip(tr(
+                                "把你这次提的要求加进这个 bot 的做法，下次不用再说",
+                                "Add what you asked for to this bot, so you need not repeat it",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(id) = this.bot_id().map(str::to_string) {
+                                    let history = this.session.messages().to_vec();
+                                    cx.emit(ChatEvent::ImproveBot(id, history))
+                                }
+                            })),
+                    )
+                })
         });
         let author = message.model.clone().map(|model| {
             div()
@@ -1508,7 +1542,7 @@ impl ChatView {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .children(working.then(|| Spinner::new().small()))
-                    .child(note)
+                    .child(div().min_w_0().child(note))
             }))
             .children(direct)
             .children(actions)

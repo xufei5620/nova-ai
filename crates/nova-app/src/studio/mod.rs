@@ -29,7 +29,7 @@ pub use self::works::{Works, WorksEvent};
 use self::{
     settings::{Options, Settings, seconds_label},
     templates::Template,
-    works::{Order, Stage},
+    works::{Ask, Order, Remedy, Stage},
 };
 use crate::{
     attachments::{Source, from_clipboard, to_picture},
@@ -453,6 +453,7 @@ impl Studio {
             title,
             detail: self.settings().summary(options),
             prompt: prompt.clone(),
+            from: None,
             root: None,
             provider,
             model,
@@ -539,6 +540,7 @@ impl Studio {
             return;
         };
         order.root = Some(work.root.clone());
+        order.from = Some(id.clone());
         order.title = work.title.clone();
         order.detail = match area {
             Some(_) => tr("只改圈出的地方", "Only the marked area").into(),
@@ -907,6 +909,53 @@ impl Studio {
             .children(more)
     }
 
+    /// 没做成时最省事的补救办法。
+    fn render_remedy(&self, work: &Work, cx: &mut Context<Self>) -> Option<Button> {
+        let label = match self.works.read(cx).remedy(work)? {
+            Remedy::Fetch => tr("重新下载", "Download again"),
+            Remedy::Again => tr("再试一次", "Try again"),
+        };
+        let id = work.id.clone();
+        let button = Button::new(SharedString::from(format!("remedy-{id}")));
+        Some(
+            button
+                .xsmall()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.works.update(cx, |works, cx| works.retry(&id, cx));
+                })),
+        )
+    }
+
+    /// 改一改没做成的作品：当时的描述和图都放回来。
+    fn rework(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let works = self.works.read(cx);
+        let Some(work) = works.get(id) else { return };
+        let (prompt, root) = (work.prompt.clone(), work.root.clone());
+        let ask = works.ask(id).cloned();
+        if root != id && self.kind == WorkKind::Image {
+            // 改图没成功的，回到被改的那张。
+            let from = ask.and_then(|(order, _)| order.from).unwrap_or(root);
+            self.open(&from, window, cx);
+        } else if let Some((_, ask)) = ask {
+            self.slots.clear();
+            let pictures: Vec<_> = match ask {
+                Ask::Draw(drawing) => drawing.pictures.into_iter().map(|p| (p, None)).collect(),
+                Ask::Film(film) => {
+                    let first = film.first.map(|picture| (picture, Some(Role::First)));
+                    let last = film.last.map(|picture| (picture, Some(Role::Last)));
+                    let others = film.references.into_iter();
+                    let others = others.map(|picture| (picture, Some(Role::Reference)));
+                    first.into_iter().chain(last).chain(others).collect()
+                }
+            };
+            for (picture, role) in pictures {
+                self.add_picture(picture, role, cx);
+            }
+        }
+        self.set_text(prompt, window, cx);
+    }
+
     fn render_work(&self, work: &Work, cx: &mut Context<Self>) -> AnyElement {
         let works = self.works.read(cx);
         let (thumb, stage) = (works.thumb(work), works.stage(&work.id).cloned());
@@ -937,6 +986,11 @@ impl Studio {
         let (about, key) = (work.detail.clone(), work.id.clone());
         let tile = match &work.state {
             WorkState::Done => tile
+                // 只用文字做的视频没有封面，别留一块空白。
+                .when(picture.is_none(), |tile| {
+                    let icon = if video { Lucide::Video } else { Lucide::Image };
+                    tile.child(centre().child(Icon::new(icon).size_8().text_color(muted)))
+                })
                 .children(picture)
                 .when(video, |tile| tile.child(play_mark())),
             WorkState::Running => {
@@ -944,13 +998,14 @@ impl Studio {
                     Some(Stage::Interrupted(reason)) => Some(reason.clone()),
                     _ => None,
                 };
-                let progress = match stage {
-                    Some(Stage::Progress(done)) => Some(done),
+                let progress = match &stage {
+                    Some(Stage::Progress(done)) => Some(*done),
                     _ => None,
                 };
                 let label: SharedString = match (&interrupted, progress) {
                     (Some(_), _) => tr("暂时取不到", "Cannot reach it right now").into(),
                     (_, Some(done)) => format!("{} {done}%", tr("正在做", "Making it")).into(),
+                    _ if stage == Some(Stage::Fetching) => tr("正在下载", "Downloading").into(),
                     _ if video => tr("排队中", "In line").into(),
                     _ => tr("正在画", "Drawing").into(),
                 };
@@ -996,7 +1051,7 @@ impl Studio {
                 )
             }
             WorkState::Failed(reason) => {
-                let prompt = work.prompt.clone();
+                let change = key.clone();
                 tile.child(
                     centre()
                         .child(Icon::new(Lucide::CircleAlert).text_color(cx.theme().danger))
@@ -1008,12 +1063,13 @@ impl Studio {
                         .child(
                             div()
                                 .flex()
+                                .flex_wrap()
+                                .justify_center()
                                 .gap_1()
-                                .child(small("again", tr("改一改再试", "Edit and retry")).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.set_text(prompt.clone(), window, cx)
-                                    }),
-                                ))
+                                .children(self.render_remedy(work, cx))
+                                .child(small("change", tr("改一改", "Edit")).on_click(cx.listener(
+                                    move |this, _, window, cx| this.rework(&change, window, cx),
+                                )))
                                 .child(small("remove", tr("移除", "Remove")).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         this.works.update(cx, |works, cx| works.delete(&key, cx))
@@ -1249,7 +1305,7 @@ mod tests {
 
     /// 网络和存储在真实线程上执行，等到条件成立为止。
     fn wait(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
-        for _ in 0..500 {
+        for _ in 0..2000 {
             cx.run_until_parked();
             if done(cx) {
                 return;
@@ -1375,6 +1431,79 @@ mod tests {
         works.update(cx, |works, cx| works.delete(&done.id, cx));
         wait(cx, |_| !file.exists());
         std::fs::remove_dir_all(open.folder).unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn tries_a_failed_picture_again(cx: &mut TestAppContext) {
+        let (url, requests) = serve(vec![
+            br#"{"data":[]}"#.to_vec(),
+            br#"{"data":[{"url":"http://127.0.0.1:1/a.png"}]}"#.to_vec(),
+        ]);
+        let open = open(WorkKind::Image, &url, cx);
+        let (window, studio, works) = (open.window, open.studio.clone(), open.works.clone());
+        let picture = Picture {
+            kind: ImageKind::Png,
+            data: png().into(),
+        };
+        cx.update_window(window.into(), |_, window, cx| {
+            studio.update(cx, |studio, cx| {
+                studio.add_picture(picture.clone(), None, cx);
+                studio.set_text("换成晚上".into(), window, cx);
+            });
+            window.render_frame(cx);
+            window.click("studio-send", cx);
+        })
+        .unwrap();
+        let idle = |cx: &mut TestAppContext| works.read_with(cx, |works, _| works.jobs_done());
+        wait(cx, idle);
+        let only = |works: &Works| works.list(WorkKind::Image).next().unwrap().clone();
+        let work = works.read_with(cx, |works, _| only(works));
+        works.read_with(cx, |works, _| {
+            assert_eq!(works.remedy(&work), Some(super::Remedy::Again));
+        });
+        // 想改一改的话，描述和图都放回来。
+        cx.update_window(window.into(), |_, window, cx| {
+            studio.update(cx, |studio, cx| {
+                assert!(studio.slots.is_empty());
+                studio.rework(&work.id, window, cx);
+                assert_eq!(studio.prompt(cx), "换成晚上");
+                assert_eq!(studio.slots[0].picture, picture);
+            });
+            window.render_frame(cx);
+            let again = format!("remedy-{}", work.id);
+            window.click(gpui_kit::SharedString::from(again), cx);
+        })
+        .unwrap();
+        // 原样再来一次。这次画好了，但图取不下来，以后只重新下载。
+        wait(cx, idle);
+        for _ in 0..2 {
+            assert!(requests.recv().unwrap().contains("换成晚上"));
+        }
+        let work = works.read_with(cx, |works, _| only(works));
+        assert_eq!(work.task.as_deref(), Some("http://127.0.0.1:1/a.png"));
+        let again = cx.new(|cx| {
+            Works::new(
+                open.store.clone(),
+                open.folder.clone(),
+                open.models.clone(),
+                cx,
+            )
+        });
+        wait(cx, |cx| {
+            again.read_with(cx, |works, _| works.get(&work.id).is_some())
+        });
+        again.update(cx, |works, cx| {
+            assert_eq!(works.remedy(&work), Some(super::Remedy::Fetch));
+            works.retry(&work.id, cx);
+            assert_eq!(works.get(&work.id).unwrap().state, WorkState::Running);
+        });
+        wait(cx, |cx| again.read_with(cx, |works, _| works.jobs_done()));
+        again.read_with(cx, |works, _| {
+            assert_eq!(
+                works.remedy(works.get(&work.id).unwrap()),
+                Some(super::Remedy::Fetch)
+            );
+        });
     }
 
     #[gpui_kit::test]
