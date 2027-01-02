@@ -14,8 +14,8 @@ mod table;
 mod videos;
 
 pub use account::{
-    AccountClient, AccountError, AccountInfo, AccountState, Balance, Download, InboxItem, Level,
-    Link, NoDownload, NovaKey,
+    AccountClient, AccountError, AccountInfo, AccountState, Balance, Download, InboxItem,
+    InviteOffer, Invites, Level, Link, NoDownload, NovaKey,
 };
 pub use complete::{Completion, Usage, complete};
 pub use http::{ConfigError, HttpBackend, Protocol, ProviderConfig};

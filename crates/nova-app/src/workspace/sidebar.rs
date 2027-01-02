@@ -923,6 +923,11 @@ impl Workspace {
                         Icon::new(Lucide::Wallet),
                         |this, window, cx| this.open_account(false, window, cx),
                     ))
+                    .item(open(
+                        tr("邀请朋友", "Invite friends").into(),
+                        Icon::new(Lucide::Gift),
+                        |this, window, cx| this.open_account(false, window, cx),
+                    ))
                 }
                 None if can_sign_in => menu.item(open(
                     tr("登录或注册", "Sign in or sign up").into(),
