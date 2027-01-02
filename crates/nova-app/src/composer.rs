@@ -154,6 +154,8 @@ pub fn place_picker(
 pub enum Worker {
     Chat,
     Agent(AgentKind),
+    /// 几个 AI 分工。
+    Team,
 }
 
 impl Worker {
@@ -161,12 +163,14 @@ impl Worker {
         [Self::Chat]
             .into_iter()
             .chain(AgentKind::ALL.into_iter().map(Self::Agent))
+            .chain([Self::Team])
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Chat => tr("聊天", "Chat"),
             Self::Agent(kind) => kind.label(),
+            Self::Team => tr("几个 AI 分工", "A team of AIs"),
         }
     }
 
@@ -174,6 +178,7 @@ impl Worker {
         match self {
             Self::Chat => Icon::new(gpui_kit::assets::IconName::MessageCircle),
             Self::Agent(kind) => brand_icon(kind),
+            Self::Team => Icon::new(gpui_kit::assets::IconName::Users),
         }
     }
 }

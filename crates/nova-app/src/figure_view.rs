@@ -182,6 +182,10 @@ impl FigureView {
         &self.figure
     }
 
+    pub fn is_asking(&self) -> bool {
+        self.asking.is_some()
+    }
+
     pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.request.update(cx, |input, cx| {
             input.set_placeholder(placeholder(), window, cx)

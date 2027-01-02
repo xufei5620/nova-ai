@@ -328,7 +328,10 @@ impl SidePanel {
     /// 有终端或侧边聊天开着，关掉程序就没有了。
     pub fn has_unsaved(&self, cx: &App) -> bool {
         let used = |chat: &ChatView| !chat.is_empty() || chat.has_draft(cx);
-        !self.terminals.is_empty() || self.chats.values().any(|chat| used(chat.read(cx)))
+        !self.terminals.is_empty()
+            || self.chats.values().any(|chat| used(chat.read(cx)))
+            // AI 正在改的图，这时重启会白花钱。
+            || self.figures.values().any(|figure| figure.read(cx).is_asking())
     }
 
     fn shows(&self, page: &Page) -> bool {

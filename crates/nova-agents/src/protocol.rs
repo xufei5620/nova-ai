@@ -13,6 +13,9 @@ const MAX_OUTPUT: usize = 64 * 1024;
 /// 需要登录时适配器返回的错误码。
 pub(crate) const AUTH_REQUIRED: i64 = -32000;
 
+/// 模型服务里没有智能体能用的模型时，Claude 适配器返回的错误码。
+pub(crate) const NO_MODEL: i64 = -32012;
+
 /// 智能体发给界面的事件。
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {

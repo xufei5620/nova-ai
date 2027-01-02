@@ -181,13 +181,27 @@ impl ResearchView {
         }
     }
 
+    /// 正在读文件，或者 AI 正在写。这时重启会白花钱。
+    pub fn is_running(&self, cx: &App) -> bool {
+        match &self.screen {
+            Screen::Reading(_) | Screen::Running { .. } => true,
+            Screen::Figure(form) => form.read(cx).is_running(),
+            _ => false,
+        }
+    }
+
+    /// 写好了但还没保存，关掉就没有了。
+    pub fn has_unsaved(&self) -> bool {
+        matches!(&self.screen, Screen::Done(done) if done.saved.is_none())
+    }
+
     fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.turn += 1;
         self.screen = screen;
         cx.notify();
     }
 
-    /// 画图的页面。`paper` 是已经选好的论文。
+    /// 画图的页面。`file` 是已经选好的论文或表格。
     fn draw(&mut self, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let models = self.models.clone();
         let form = cx.new(|cx| FigureForm::new(models, file, window, cx));

@@ -66,9 +66,9 @@ pub fn file_patch(change: &FileChange, cwd: &Path) -> Option<String> {
 }
 
 /// 更大的文件不逐行对比，只说明有变化。
-const MAX_DIFF: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_DIFF: usize = 4 * 1024 * 1024;
 /// 对比一个文件最多花的时间，超过后给出较粗的结果。
-const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const DIFF_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 一个文件在两次记录之间的差异，Git 的格式。外层 `None` 表示文件不存在，
 /// 里层 `None` 表示没有保存内容。

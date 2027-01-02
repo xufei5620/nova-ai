@@ -100,6 +100,10 @@ impl FigureForm {
         this
     }
 
+    pub fn is_running(&self) -> bool {
+        self.drawing.is_some() || self.reading.is_some()
+    }
+
     fn pick(&mut self, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,

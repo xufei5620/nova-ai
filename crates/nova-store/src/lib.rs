@@ -7,5 +7,5 @@ mod store;
 
 pub use agents::AgentRecord;
 pub use places::{Place, Project};
-pub use secrets::{load_api_key, save_api_key};
+pub use secrets::{delete_api_key, load_api_key, save_api_key};
 pub use store::{Error, SessionSummary, Store};

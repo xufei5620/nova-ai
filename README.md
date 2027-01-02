@@ -4,7 +4,8 @@
 
 ## 功能
 
-- 连接 DeepSeek、OpenAI、Anthropic 和其他 OpenAI 兼容接口，随时切换。
+- Nova 账号：用邮箱登录后直接使用模型，左下角显示余额，铃铛里看公告和消息。
+- 也可以用自己的密钥连接 DeepSeek、OpenAI、Anthropic 和其他 OpenAI 兼容接口，随时切换。
 - 填好密钥后自动列出它可以使用的聊天模型，查不到时可以手动填写。
 - 流式回复、停止、重新生成、编辑后重发，可以展开思考过程。
 - 画图：在输入框点“画图”，按文字描述生成图片，可以选模型和形状，保存或复制图片。需要接口提供画图模型。
@@ -25,14 +26,21 @@
 cargo run --release -p nova-app
 ```
 
-首次启动会打开设置页，填写 API 密钥后即可使用。设置环境变量 `NOVA_DEMO=1` 可以改用本地的演示内容，不联网。
+首次启动会打开设置页，填写 API 密钥后即可使用。编译时设置了账号服务时，改为打开登录页，也可以跳过登录、用自己的密钥。设置环境变量 `NOVA_DEMO=1` 可以改用本地的演示内容，不联网。
+
+### Nova 账号
+
+编译时用环境变量 `NOVA_SERVICE_URL` 填写账号服务的根地址，例如 `http://127.0.0.1:8088`。没有设置时，应用里不会出现登录和消息。
+
+- 登录后，发给模型的内容会经过 Nova 的服务，再交给提供模型的第三方公司处理。
+- Claude Code 和 Codex 默认也用这个账号，可以在设置里改回它们各自的登录。两种方式都不会改动它们原有的设置。
 
 ### Claude Code、Codex 和其他工具
 
 在输入框左下角的“聊天”里改选 Claude Code、Codex、Grok Build、DeepSeek、WorkBuddy 或 Antigravity，再选工作文件夹。
 
 - 不需要自己准备 Node.js 和 Git。第一次使用时点一下下载，应用会从官方来源下载要用的程序或 [ACP](https://agentclientprotocol.com/) 适配器；电脑上没有合适的 Node.js 时，也会从官网下载一份放在自己的文件夹里。
-- 电脑上已有够新的 Claude Code 或 Codex 命令行程序时直接使用，否则一起下载。使用你自己的账号登录，应用不经手登录信息。
+- 电脑上已有够新的 Claude Code 或 Codex 命令行程序时直接使用，否则一起下载。没有使用 Nova 账号时，用你自己的账号登录，应用不经手登录信息。
 - Grok Build 用官方程序包 `@xai-official/grok-*`，单独放在 Nova 的文件夹里，不动你自己装的 Grok；登录状态两边共用。
 - DeepSeek 用官方的 DeepSeek Harness（`@deepseek-ai/dsh`，预发布版，约 390 MB）。它没有登录，用你在设置里为 DeepSeek 填的密钥；它在只读沙箱里工作，要改动时先申请。
 - WorkBuddy 用官方的 CodeBuddy Code（`@tencent-ai/codebuddy-code`，下载约 115 MB，装好约 430 MB），登录时选国内版或国际版。它带后台会话的命令（如 `/bg`）不受审批约束，在 Nova 里不能用；文件夹里自带的 WorkBuddy 设置也不读取。
@@ -42,6 +50,16 @@ cargo run --release -p nova-app
 - 工作期间可以继续补充要求。中途换另一家时会开一个新会话，把之前的要求和结果放进输入框，由你看过再发。
 - 改动可以逐个文件查看和撤销。文件夹不必是 Git 仓库，已有的仓库也不会被改动。
 - 它们以你的身份运行，应用不提供额外的隔离。请只选信任的文件夹，放宽审批前想清楚。
+
+### 几个 AI 分工
+
+在同一个位置改选“几个 AI 分工”，再选工作文件夹。
+
+- 可以自动分工：主 AI 先拆任务，几个 AI 同时做，最后由另一家的 AI 检查。也可以自己组队，写清谁负责什么、谁来检查。只有一家可用时也能做，但会说明检查的人和做的人是同一家。
+- 每个 AI 都在自己的一份副本里改，做完自动合到一起。两个 AI 改了同一处时，由后完成的那个处理。全程不需要 Git。
+- 你的文件夹在点“放进我的文件夹”之前不会变，放进去之后也可以撤回。
+- 在副本里改普通文件不再逐个询问，运行命令等其他操作仍然要你同意。
+- 被 `.gitignore` 忽略的文件和超过 32 MB 的文件不会放进副本，用到它们的检查可能做不了。
 
 Linux 上编译还需要 OpenSSL、xkbcommon、Wayland 和 XCB 的开发包。
 
@@ -72,7 +90,8 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 - 会话、附件和设置：`%LOCALAPPDATA%\nova-ai\nova.db`，未加密。
 - 各个工具的程序、Node.js 和 Antigravity 的会话记录：`%LOCALAPPDATA%\nova-ai\agents`。
 - 审阅用的文件快照：`%LOCALAPPDATA%\nova-ai\snapshots`，删除会话时一起删除。
-- API 密钥：Windows 凭据管理器，按接口地址分开保存。
+- 分工时各个 AI 用的副本：`%LOCALAPPDATA%\nova-ai\teams`，删除会话时一起删除。
+- API 密钥和 Nova 账号的登录：Windows 凭据管理器，按接口地址分开保存。
 
 ## 结构
 
@@ -82,6 +101,7 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 - `crates/nova-providers`：模型接口，以及模型查文件、算表格用的工具。
 - `crates/nova-agents`：连接 Claude Code、Codex、Grok Build、DeepSeek、WorkBuddy 和 Antigravity，记录文件快照。
 - `crates/nova-figure`：可编辑的矢量图，示意图和数据图，不依赖界面。
+- `crates/nova-team`：几个 AI 分工的流程、提示词和副本的合并，不依赖界面。
 - `crates/nova-harness`：试验中的 Nova 执行器，第一个功能是“看懂一篇论文”。
 - `crates/nova-research`：科研和论文的功能，例如不用 AI 的论文检查。
 - `crates/nova-store`：本地存储和密钥。

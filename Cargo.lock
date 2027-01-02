@@ -5726,6 +5726,7 @@ dependencies = [
  "gpui-webview",
  "ignore",
  "image",
+ "jiff 1.2.0",
  "nova-agents",
  "nova-core",
  "nova-documents",
@@ -5734,6 +5735,7 @@ dependencies = [
  "nova-providers",
  "nova-research",
  "nova-store",
+ "nova-team",
  "nova-tools",
  "nova-update",
  "raw-window-handle",
@@ -5853,6 +5855,16 @@ dependencies = [
  "keyring",
  "nova-core",
  "rusqlite",
+]
+
+[[package]]
+name = "nova-team"
+version = "0.3.0"
+dependencies = [
+ "nova-agents",
+ "nova-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

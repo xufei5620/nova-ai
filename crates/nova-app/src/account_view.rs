@@ -1,0 +1,490 @@
+//! 账号页：用邮箱验证码登录或注册，登录后查看余额和关联已有账号。
+
+use std::future::Future;
+
+use gpui_kit::{
+    component::{
+        ActiveTheme as _, Disableable as _,
+        button::{Button, ButtonVariants as _},
+        input::{Input, InputEvent, InputState},
+    },
+    prelude::*,
+    *,
+};
+use nova_core::tr;
+use nova_providers::{AccountError, AccountState, Link};
+
+use crate::{account::Account, settings_view::direct_warning};
+
+pub enum AccountViewEvent {
+    /// 回到聊天。
+    Done,
+    /// 不登录，用自己的 API 密钥。
+    UseOwnKey,
+}
+
+/// 关联已有账号进行到哪一步。
+enum Linking {
+    Closed,
+    Password,
+    /// 那个账号开了两步验证。
+    Code {
+        ticket: String,
+    },
+}
+
+pub struct AccountView {
+    account: Entity<Account>,
+    email: Entity<InputState>,
+    code: Entity<InputState>,
+    username: Entity<InputState>,
+    password: Entity<InputState>,
+    /// 验证码发到了哪个邮箱。
+    sent_to: Option<String>,
+    linking: Linking,
+    /// 刚注册，主动问一次有没有以前的账号。
+    welcome: bool,
+    error: Option<AccountError>,
+    /// 正在等服务回答。
+    busy: Option<Task<()>>,
+}
+
+impl EventEmitter<AccountViewEvent> for AccountView {}
+
+fn email_placeholder() -> &'static str {
+    tr("你的邮箱", "Your email")
+}
+
+impl AccountView {
+    pub fn new(account: Entity<Account>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.observe(&account, |_, _, cx| cx.notify()).detach();
+        let this = Self {
+            email: cx.new(|cx| InputState::new(window, cx).placeholder(email_placeholder())),
+            code: cx.new(|cx| InputState::new(window, cx)),
+            username: cx.new(|cx| InputState::new(window, cx)),
+            password: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            account,
+            sent_to: None,
+            linking: Linking::Closed,
+            welcome: false,
+            error: None,
+            busy: None,
+        };
+        for input in [&this.email, &this.code, &this.username, &this.password] {
+            cx.subscribe_in(input, window, |this, _, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit(window, cx);
+                }
+            })
+            .detach();
+        }
+        this
+    }
+
+    /// 每次打开这一页时，从头开始。
+    pub fn open(&mut self, link: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset(window, cx);
+        if link {
+            self.linking = Linking::Password;
+        }
+        let first = match link {
+            true => &self.username,
+            false => &self.email,
+        };
+        first.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [&self.code, &self.username, &self.password] {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        (self.sent_to, self.linking, self.welcome) = (None, Linking::Closed, false);
+        (self.error, self.busy) = (None, None);
+        cx.notify();
+    }
+
+    pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.email.update(cx, |input, cx| {
+            input.set_placeholder(email_placeholder(), window, cx)
+        });
+    }
+
+    fn text(input: &Entity<InputState>, cx: &App) -> String {
+        input.read(cx).value().trim().to_string()
+    }
+
+    /// 等服务回答，出错时显示原因。
+    fn wait<T: 'static>(
+        &mut self,
+        work: impl Future<Output = Result<T, AccountError>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        self.error = None;
+        self.busy = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.busy = None;
+                match result {
+                    Ok(value) => done(this, value, window, cx),
+                    Err(error) => this.error = Some(error),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        if self.account.read(cx).email().is_some() {
+            return self.submit_link(window, cx);
+        }
+        let Some(email) = self.sent_to.clone() else {
+            return self.send_code(window, cx);
+        };
+        let code = Self::text(&self.code, cx);
+        if code.is_empty() {
+            return;
+        }
+        let work = self
+            .account
+            .update(cx, |account, cx| account.sign_in(email, code, cx));
+        self.wait(work, window, cx, |this, created, window, cx| {
+            this.reset(window, cx);
+            if created {
+                this.welcome = true;
+            } else {
+                cx.emit(AccountViewEvent::Done);
+            }
+        });
+    }
+
+    fn send_code(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let email = match &self.sent_to {
+            Some(email) => email.clone(),
+            None => Self::text(&self.email, cx),
+        };
+        if email.is_empty() {
+            return;
+        }
+        let work = self.account.read(cx).send_code(email.clone());
+        self.wait(work, window, cx, move |this, (), window, cx| {
+            this.sent_to = Some(email);
+            this.code.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+                input.focus(window, cx);
+            });
+        });
+    }
+
+    fn submit_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.linking {
+            Linking::Closed => {}
+            Linking::Password => {
+                let username = Self::text(&self.username, cx);
+                let password = self.password.read(cx).value().to_string();
+                if username.is_empty() || password.is_empty() {
+                    return;
+                }
+                let work = self
+                    .account
+                    .update(cx, |account, cx| account.link(username, password, cx));
+                self.wait(work, window, cx, |this, link, window, cx| {
+                    let code = match link {
+                        Link::Done => None,
+                        Link::NeedsCode(ticket) => Some(ticket),
+                    };
+                    this.reset(window, cx);
+                    if let Some(ticket) = code {
+                        this.linking = Linking::Code { ticket };
+                        this.code.update(cx, |input, cx| input.focus(window, cx));
+                    }
+                });
+            }
+            Linking::Code { ticket } => {
+                let (ticket, code) = (ticket.clone(), Self::text(&self.code, cx));
+                if code.is_empty() {
+                    return;
+                }
+                let work = self
+                    .account
+                    .update(cx, |account, cx| account.link_verify(ticket, code, cx));
+                self.wait(work, window, cx, |this, (), window, cx| {
+                    this.reset(window, cx)
+                });
+            }
+        }
+    }
+
+    // ---- 界面 ----
+
+    fn field(label: &'static str, input: &Entity<InputState>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(label)
+            .child(Input::new(input).aria_label(label))
+    }
+
+    fn submit_button(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
+        Button::new("submit-account")
+            .primary()
+            .label(label)
+            .loading(self.busy.is_some())
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+    }
+
+    fn error(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let error = self.error.as_ref()?;
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .text_sm()
+                .child(
+                    div()
+                        .text_color(cx.theme().danger)
+                        .child(SharedString::from(error.message.clone())),
+                )
+                .children(error.proxy.then(|| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_2()
+                        .child(direct_warning())
+                        .child(
+                            Button::new("account-direct")
+                                .label(tr("改为直连再试", "Connect directly and retry"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.account
+                                        .update(cx, |account, cx| account.set_direct(true, cx));
+                                    this.submit(window, cx);
+                                })),
+                        )
+                })),
+        )
+    }
+
+    fn render_signed_out(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.busy.is_some();
+        let muted = cx.theme().muted_foreground;
+        let page = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_xl()
+                    .child(tr("登录或注册 Nova", "Sign in or sign up")),
+            )
+            .child(div().text_color(muted).child(tr(
+                "一个账号就能用各家的模型，不用自己准备 API 密钥。第一次用这个邮箱登录时会自动注册。",
+                "One account for models from many companies, with no API key to set up. Signing in with a new email creates your account.",
+            )));
+        let page = match &self.sent_to {
+            None => page
+                .child(Self::field(tr("邮箱", "Email"), &self.email))
+                .children(self.error(cx))
+                .child(div().child(self.submit_button(tr("发送验证码", "Send a code"), cx))),
+            Some(email) => page
+                .child(div().child(format!(
+                    "{} {email}{}",
+                    tr("验证码已发到", "We sent a code to"),
+                    tr(
+                        "，10 分钟内有效。没收到的话看看垃圾邮件。",
+                        ". It works for 10 minutes. Check your spam folder if it is missing."
+                    )
+                )))
+                .child(Self::field(tr("验证码", "Code"), &self.code))
+                .children(self.error(cx))
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(self.submit_button(tr("登录", "Sign in"), cx))
+                        .child(
+                            Button::new("resend-code")
+                                .ghost()
+                                .label(tr("重新发送", "Send again"))
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.send_code(window, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("change-email")
+                                .ghost()
+                                .label(tr("换一个邮箱", "Use another email"))
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open(false, window, cx)),
+                                ),
+                        ),
+                ),
+        };
+        page.child(
+            div()
+                .text_sm()
+                .text_color(muted)
+                .child(tr(
+                    "登录后，你发给模型的内容会经过 Nova 的服务，再交给提供模型的第三方公司处理。Nova 是独立的产品，不是这些公司的官方应用。",
+                    "Once you sign in, what you send to a model goes through Nova's service to the third-party company that provides it. Nova is an independent product, not an official app of those companies.",
+                )),
+        )
+        .child(
+            div().child(
+                Button::new("use-own-key")
+                    .ghost()
+                    .label(tr("不登录，用自己的 API 密钥", "Use my own API key instead"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(AccountViewEvent::UseOwnKey))),
+            ),
+        )
+    }
+
+    fn render_signed_in(&self, email: String, cx: &mut Context<Self>) -> Div {
+        let muted = cx.theme().muted_foreground;
+        let account = self.account.read(cx);
+        let info = account.info();
+        let state = info.map(|info| info.state);
+        let linked = info.and_then(|info| info.linked_username.clone());
+        let balance: SharedString = match (state, account.balance()) {
+            (_, Some(balance)) => balance.into(),
+            (Some(AccountState::Preparing), _) => {
+                tr("正在准备账号，通常几秒就好…", "Getting your account ready…").into()
+            }
+            (Some(AccountState::Relink), _) => {
+                tr("需要重新关联", "Needs to be linked again").into()
+            }
+            _ => tr("正在查询…", "Checking…").into(),
+        };
+        let row = |label: &'static str, value: SharedString| {
+            div()
+                .flex()
+                .gap_4()
+                .child(div().w(px(96.)).flex_none().text_color(muted).child(label))
+                .child(div().min_w_0().child(value))
+        };
+        let title = match self.welcome {
+            true => tr("注册好了", "You are all set"),
+            false => tr("Nova 账号", "Nova account"),
+        };
+        let page = div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(div().text_xl().child(title))
+            .child(row(tr("邮箱", "Email"), email.into()))
+            .child(row(tr("余额", "Balance"), balance))
+            .children(
+                linked
+                    .clone()
+                    .map(|name| row(tr("已关联", "Linked"), name.into())),
+            );
+        let relink = state == Some(AccountState::Relink);
+        let about = div().text_sm().text_color(muted);
+        let page = match &self.linking {
+            Linking::Closed => {
+                let text = if relink {
+                    tr(
+                        "和原来那个账号的连接断了，可能是它改过密码。重新关联后就能继续用。",
+                        "The connection to your existing account was lost, perhaps because its password changed. Link it again to continue.",
+                    )
+                } else if linked.is_some() {
+                    tr(
+                        "余额和能用的模型来自关联的账号。",
+                        "Your balance and models come from the linked account.",
+                    )
+                } else {
+                    tr(
+                        "以前就有我们平台的账号？关联过来，原来的余额可以接着用。",
+                        "Already have an account on our platform? Link it to keep using its balance.",
+                    )
+                };
+                let label = match (relink, linked.is_some()) {
+                    (true, _) => tr("重新关联", "Link again"),
+                    (_, true) => tr("换一个关联的账号", "Link a different account"),
+                    _ => tr("关联已有账号", "Link an existing account"),
+                };
+                page.child(about.child(text)).child(
+                    div().child(Button::new("link-account").label(label).on_click(
+                        cx.listener(|this, _, window, cx| this.open(true, window, cx)),
+                    )),
+                )
+            }
+            Linking::Password => page
+                .child(about.child(tr(
+                    "填原来那个账号的用户名和密码。密码只用来确认账号是你的，不会保存。",
+                    "Enter the username and password of that account. The password only proves it is yours and is not stored.",
+                )))
+                .child(Self::field(tr("用户名", "Username"), &self.username))
+                .child(Self::field(tr("密码", "Password"), &self.password)),
+            Linking::Code { .. } => page
+                .child(about.child(tr(
+                    "那个账号开了两步验证，请填验证器里的 6 位数字。",
+                    "That account uses two-step verification. Enter the 6 digits from your authenticator app.",
+                )))
+                .child(Self::field(
+                    tr("两步验证码", "Two-step code"),
+                    &self.code,
+                )),
+        };
+        let page = page.children(self.error(cx));
+        if !matches!(self.linking, Linking::Closed) {
+            return page.child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(self.submit_button(tr("关联", "Link"), cx))
+                    .child(
+                        Button::new("cancel-link")
+                            .ghost()
+                            .label(tr("取消", "Cancel"))
+                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
+                    ),
+            );
+        }
+        page.child(
+            div()
+                .pt_4()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new("account-done")
+                        .primary()
+                        .label(tr("开始使用", "Start using Nova"))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(AccountViewEvent::Done))),
+                )
+                .child(
+                    Button::new("sign-out")
+                        .ghost()
+                        .label(tr("退出登录", "Sign out"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.account.update(cx, |account, cx| account.sign_out(cx))
+                        })),
+                ),
+        )
+    }
+}
+
+impl Render for AccountView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let email = self.account.read(cx).email().map(str::to_string);
+        let content = match email {
+            Some(email) => self.render_signed_in(email, cx),
+            None => self.render_signed_out(cx),
+        };
+        div()
+            .id("account-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(content.p_8().max_w(px(560.)))
+    }
+}

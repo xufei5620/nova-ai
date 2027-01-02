@@ -39,7 +39,7 @@ struct Model {
     created: Option<f64>,
     #[serde(default)]
     output_modalities: Option<Vec<String>>,
-    /// new-api 一类的中转站会注明模型支持哪些接口，主要的在前。
+    /// 有的服务会注明模型支持哪些接口，主要的在前。
     #[serde(default)]
     supported_endpoint_types: Option<Vec<String>>,
 }
@@ -165,7 +165,7 @@ fn draws(model: &Model) -> bool {
     (openai || has(&WORDS)) && !has(&NOT)
 }
 
-/// 中转站标注的、不能聊天的接口类型。
+/// 服务标注的、不能聊天的接口类型。
 const OTHER_ENDPOINTS: [&str; 6] = [
     "image-generation",
     "embeddings",
@@ -175,7 +175,7 @@ const OTHER_ENDPOINTS: [&str; 6] = [
     "deepseek-tools-fetch",
 ];
 
-/// 官方接口的 `created` 是推出时间。中转站常给所有模型填同一个值，这时改按名称里的版本号排。
+/// 官方接口的 `created` 是推出时间。有的服务给所有模型填同一个值，这时改按名称里的版本号排。
 fn sort_newest_first(models: &mut [Model]) {
     let times: HashSet<i64> = models
         .iter()
@@ -200,7 +200,7 @@ fn sort_newest_first(models: &mut [Model]) {
 /// 从名称里认出系列和版本号，例如 `gpt-5.4-2026-03-05` 是 `gpt` 的 5.4。没有版本号的当作最旧。
 fn name_version(id: &str) -> (String, (u32, u32)) {
     let id = id.to_lowercase();
-    // 有的中转站带上游的名字，例如 `openai/gpt-5`。
+    // 有的服务带上游的名字，例如 `openai/gpt-5`。
     let name = id.rsplit('/').next().unwrap_or(&id);
     let name = without_date(name).unwrap_or(name);
     let words: Vec<&str> = name
@@ -397,7 +397,7 @@ mod tests {
         assert!(sort_out(vec![drawing], false, false) == images(&["draws"]));
     }
 
-    /// 中转站给所有模型填同一个时间，顺序也是乱的。
+    /// 有的服务给所有模型填同一个时间，顺序也是乱的。
     #[test]
     fn sorts_by_version_when_times_are_useless() {
         let sorted = |ids: &[&str]| {

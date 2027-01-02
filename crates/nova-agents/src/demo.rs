@@ -14,6 +14,7 @@ const FILE: &str = "nova-demo.txt";
 
 /// 演示用的假智能体：不联网，也不需要安装。同意后会真的在工作文件夹里改
 /// `nova-demo.txt`，命令只是假装运行。消息里有“提问”会先问一个问题，有“额度”会演示额度用完。
+/// 分工协作里，它会分成两件故意改同一处的活，这样能看到怎么处理冲突。
 pub fn connect_demo(cwd: PathBuf) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
     let (handle, mut inbox) = AgentHandle::channel();
     let (events, stream) = unbounded();
@@ -200,6 +201,37 @@ impl Demo {
         let text = prompt.text.as_str();
         let has = |words: [&str; 2]| words.iter().any(|word| text.contains(word));
         self.next += 1;
+        if text.contains("\"jobs\"") {
+            let job = |who: &str, title: &str, task: &str| json!({"who": who, "title": title, "task": task});
+            let jobs = [
+                job(
+                    "claude",
+                    tr("写开头", "Write the opening"),
+                    tr("写一句欢迎的话", "Write a welcome line"),
+                ),
+                job(
+                    "codex",
+                    tr("写结尾", "Write the ending"),
+                    tr("写一句告别的话", "Write a goodbye line"),
+                ),
+            ];
+            self.say(&json!({"jobs": jobs}).to_string());
+            return TurnEnd::Done;
+        }
+        if text.contains("\"problems\"") {
+            let summary = tr(
+                "演示检查：两句话都在，没有冲突标记。",
+                "Demo check: both lines are there and no conflict markers are left.",
+            );
+            self.say(&json!({"ok": true, "summary": summary, "problems": []}).to_string());
+            return TurnEnd::Done;
+        }
+        // 派来的活很长，第二行才是要做的事。
+        let merging = text.contains("<<<<<<< nova");
+        let text = match text.contains(".gitignore") {
+            true => text.lines().nth(1).unwrap_or(text),
+            false => text,
+        };
         if has(["额度", "quota"]) {
             self.emit(AgentEvent::Error(explain(
                 &json!({"code": -32003, "message": "Demo: usage limit reached"}),
@@ -217,8 +249,13 @@ impl Demo {
         self.step("search", ToolKind::Search, None, Some("nova-demo"));
         self.step("read", ToolKind::Read, Some(file), None);
         self.say(&format!(
-            "{} {text}\n\n{}",
+            "{} {}\n\n{}",
             tr("收到：", "Received:"),
+            if merging {
+                tr("处理冲突", "Resolve the conflict")
+            } else {
+                text
+            },
             tr(
                 "这是**演示**，没有连接 Claude Code 或 Codex。",
                 "This is a **demo**. Claude Code and Codex are not connected."
@@ -235,7 +272,18 @@ impl Demo {
             .chain(names)
             .map(|line| line + "\n")
             .collect();
-        let new = format!("{}{added}", old.as_deref().unwrap_or_default());
+        let old_text = old.as_deref().unwrap_or_default();
+        let new = if merging {
+            let marker = |line: &&str| {
+                line.contains("<<<<<<< nova")
+                    || line.contains(">>>>>>> nova")
+                    || line.contains("======= nova")
+            };
+            let kept = old_text.lines().filter(|line| !marker(line));
+            kept.map(|line| format!("{line}\n")).collect()
+        } else {
+            format!("{old_text}{added}")
+        };
         let edit = ToolUpdate {
             id: format!("edit-{}", self.next),
             title: Some(format!("Write {FILE}")),
