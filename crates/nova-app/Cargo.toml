@@ -33,6 +33,7 @@ nova-agents.workspace = true
 nova-core.workspace = true
 nova-providers.workspace = true
 nova-store.workspace = true
+nova-tools.workspace = true
 nova-update.workspace = true
 futures-channel = "0.3"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }

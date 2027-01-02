@@ -306,6 +306,11 @@ fn from_feed(feed: &str, base: &str) -> Result<Found, Error> {
             .lines()
             .map(|line| line.trim().trim_start_matches("- "));
         let value = lines.find_map(|line| line.strip_prefix(name)?.strip_prefix(':'))?;
+        // 长的值会另起一行写。
+        let value = match value.trim() {
+            ">-" | ">" | "|-" | "|" => lines.next()?,
+            value => value,
+        };
         Some(value.trim().trim_matches(['"', '\'']))
     };
     let url = value("url").ok_or_else(|| malformed("url"))?;
@@ -454,6 +459,10 @@ mod tests {
         assert_eq!(found.version.as_deref(), Some("0.4.0"));
         assert_eq!(found.size, Some(289));
         assert_eq!(found.digest, Some(Digest::Sha512("0".repeat(128))));
+        let long = feed
+            .replace(": ../", ": >-\n      ../")
+            .replace("sha512: A", "sha512: >-\n      A");
+        assert_eq!(from_feed(&long, &base).unwrap(), found);
         assert!(from_feed("<html>blocked</html>", &base).is_err());
     }
 

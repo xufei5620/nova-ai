@@ -5510,6 +5510,7 @@ dependencies = [
  "nova-core",
  "nova-providers",
  "nova-store",
+ "nova-tools",
  "nova-update",
  "raw-window-handle",
  "serde",

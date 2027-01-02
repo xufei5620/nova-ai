@@ -205,6 +205,7 @@ impl Workspace {
     /// 没人在用电脑时更新。只要有一点没做完的事就等下次。
     fn update_while_idle(&self, window: &mut Window, cx: &mut Context<Self>) {
         let unfinished = self.is_busy(cx)
+            || self.settings.read(cx).is_installing(cx)
             || self.has_draft(cx)
             || self.show_settings
             || window.has_active_dialog(cx);
