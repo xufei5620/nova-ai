@@ -1004,9 +1004,6 @@ fn edited_paths(call: &Value) -> Vec<PathBuf> {
 
 /// 是不是工作文件夹里的普通文件。以点开头的文件和文件夹常常是设置，改了会影响别的程序，不算在内。
 fn is_inside(path: &Path, cwd: &Path) -> bool {
-    let Ok(rest) = path.strip_prefix(cwd) else {
-        return false;
-    };
     let plain = |part: Component| match part {
         Component::Normal(name) => {
             let name = name.to_string_lossy();
@@ -1015,22 +1012,35 @@ fn is_inside(path: &Path, cwd: &Path) -> bool {
         }
         _ => false,
     };
-    if rest.as_os_str().is_empty() || !rest.components().all(plain) {
+    let Some(rest) = place_within(path, cwd) else {
         return false;
-    }
-    is_within(path, cwd)
+    };
+    // 写法和真实位置都要看：两边都可能藏着以点开头的名字。写法不同时以真实位置为准。
+    let written = path.strip_prefix(cwd).unwrap_or(&rest);
+    !rest.as_os_str().is_empty() && rest.components().all(plain) && written.components().all(plain)
 }
 
-/// 在不在这个文件夹里。中间可能有指向外面的链接，以真实位置为准。
+/// 在不在这个文件夹里。
 fn is_within(path: &Path, dir: &Path) -> bool {
+    place_within(path, dir).is_some()
+}
+
+/// 在这个文件夹里的真实位置，不在里面时为 `None`。中间可能有指向外面的链接；
+/// Windows 上同一个文件夹还可能写成短名字（`ADMINI~1`）或不同的大小写。
+fn place_within(path: &Path, dir: &Path) -> Option<PathBuf> {
     let climbs = path
         .components()
         .any(|part| matches!(part, Component::ParentDir));
-    let real = path
+    if climbs || !path.is_absolute() {
+        return None;
+    }
+    let existing = path
         .ancestors()
-        .find(|path| path.symlink_metadata().is_ok())
-        .and_then(|path| path.canonicalize().ok());
-    !climbs && matches!((real, dir.canonicalize()), (Some(real), Ok(dir)) if real.starts_with(&dir))
+        .find(|path| path.symlink_metadata().is_ok())?;
+    let mut real = existing.canonicalize().ok()?;
+    real.extend(path.strip_prefix(existing).ok()?);
+    let inner = real.strip_prefix(dir.canonicalize().ok()?).ok()?;
+    Some(inner.to_path_buf())
 }
 
 /// 文件原来的内容。文件不存在时为 `None`，太大或不是文字时按空的算。
@@ -1158,6 +1168,14 @@ mod tests {
         std::os::unix::fs::symlink(&outside, cwd.join("link")).unwrap();
         assert!(!is_inside(&cwd.join("link/a"), &cwd));
         assert!(is_inside(&cwd.join("new/a"), &cwd));
+        // 文件夹的另一种写法也算，藏在链接后面的设置不算。
+        std::os::unix::fs::symlink(&cwd, outside.join("same")).unwrap();
+        fs::create_dir(cwd.join(".git")).unwrap();
+        std::os::unix::fs::symlink(cwd.join(".git"), cwd.join("git")).unwrap();
+        assert!(is_inside(&outside.join("same/a"), &cwd));
+        assert!(!is_inside(&outside.join("same/git/config"), &cwd));
+        assert!(!is_inside(&cwd.join("git/config"), &cwd));
+        assert!(!is_inside(&cwd, &cwd));
         fs::remove_dir_all(cwd).unwrap();
         fs::remove_dir_all(outside).unwrap();
     }

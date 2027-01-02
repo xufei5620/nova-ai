@@ -334,7 +334,12 @@ fn asks_before_every_change() {
     for (name, args) in bench.changes() {
         let asked = usize::from(name == "run_command");
         let turn = bench.run("acceptEdits", name, args, Some(ChoiceKind::RejectOnce));
-        assert_eq!(turn.asked.len(), asked, "自动接受编辑: {name}");
+        assert_eq!(
+            turn.asked.len(),
+            asked,
+            "自动接受编辑: {name} {:?}",
+            turn.asked
+        );
     }
 
     // 这个工具不在第二道规则里，会问就说明系统的命令行确实执行了第一道。
