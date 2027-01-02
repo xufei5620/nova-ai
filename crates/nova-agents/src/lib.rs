@@ -25,6 +25,7 @@ pub use history::{History, Preview, Turn, Undone};
 pub use kind::{AgentKind, Approval, Gateway};
 pub use merge::{Conflict, Merged};
 pub use patch::{file_patch, preview_change, relative_path};
+pub use process::stop_all;
 pub use protocol::{
     AgentEvent, ChoiceKind, ConfigChoice, ConfigOption, FieldAnswer, FileChange, LoginMethod,
     PermissionChoice, PermissionRequest, PlanStep, PlanStepStatus, Prompt, QuestionChoice,

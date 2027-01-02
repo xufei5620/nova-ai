@@ -28,3 +28,7 @@ nova-web = { path = "crates/nova-web" }
 
 [profile.dev.package."*"]
 opt-level = 1
+
+# 去掉程序里的调试符号，安装包更小。正式发布时 release.yml 还会打开更慢、更省空间的优化。
+[profile.release]
+strip = true

@@ -211,9 +211,9 @@ impl Store {
                     params![session],
                 )?;
             }
-            // 右侧栏的样子存在设置里。
+            // 右侧栏的样子和没发出去的文字存在设置里。
             tx.execute(
-                "DELETE FROM settings WHERE key = 'panel-' || ?1
+                "DELETE FROM settings WHERE key IN ('panel-' || ?1, 'draft-' || ?1)
                  OR key IN (SELECT 'panel-' || id FROM sessions WHERE parent = ?1)",
                 params![session],
             )?;

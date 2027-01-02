@@ -8,6 +8,7 @@ mod bots;
 mod brand;
 mod chat_view;
 mod composer;
+mod draft;
 mod draw_request;
 mod figure_view;
 mod figures;
@@ -31,7 +32,7 @@ mod update;
 mod window_place;
 mod workspace;
 
-use std::{error::Error, path::PathBuf, rc::Rc};
+use std::{error::Error, path::PathBuf, rc::Rc, time::Duration};
 
 use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions, px, size};
 use nova_core::{Backend, DemoBackend, tr};
@@ -122,6 +123,7 @@ fn main() {
             })
             .detach_and_log_err(cx);
             cx.on_app_quit(move |_| {
+                nova_agents::stop_all(Duration::from_millis(100));
                 let flushed = quit_store.flush();
                 async move {
                     let _ = flushed.await;

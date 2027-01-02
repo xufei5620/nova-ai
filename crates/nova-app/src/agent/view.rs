@@ -61,7 +61,7 @@ use crate::{
         PlaceChoice, Worker, composer, folder_project, place_picker, send_button, stop_button,
         worker_picker,
     },
-    handoff,
+    draft, handoff,
     reply_text::shown,
     side_panel::{self, Progress, SidePanel, Source as PanelSource, Step, StepState},
 };
@@ -141,6 +141,9 @@ pub enum AgentEventKind {
     Finished(TurnEnd),
     SaveFailed(String),
 }
+
+/// 一次写盘的结果，写完才有。
+type Saving = futures_channel::oneshot::Receiver<Result<(), nova_store::Error>>;
 
 impl EventEmitter<AgentEventKind> for AgentView {}
 
@@ -507,6 +510,16 @@ impl AgentView {
             later: None,
             _subscriptions: subscriptions,
         };
+        // 工作期间隔一会儿才写盘，关掉程序时把最后一段也存下。
+        cx.on_release(|this, _| drop(this.write())).detach();
+        cx.on_app_quit(|this, _| {
+            drop(this.write());
+            let saved = this.store.flush();
+            async move {
+                let _ = saved.await;
+            }
+        })
+        .detach();
         this.check(fresh, cx);
         if this.baseline.is_some() {
             this.open_history(cx);
@@ -514,6 +527,20 @@ impl AgentView {
             this.end_round(cx);
         }
         this
+    }
+
+    /// 没发出去的文字留到下次打开。
+    pub fn with_saved_draft(self, window: &Window, cx: &mut Context<Self>) -> Self {
+        if self.started() {
+            let keys = vec![draft::key(&self.id)];
+            draft::restore(&self.input, &self.store, keys, window, cx);
+        }
+        let key_of = |this: &Self| match this.started() {
+            true => Some(draft::key(&this.id)),
+            false => Some(draft::NEW_TASK.into()),
+        };
+        draft::remember(&self.input, self.store.clone(), key_of, cx);
+        self
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -679,6 +706,7 @@ impl AgentView {
         self.prepare = None;
         self.history = None;
         self.running = false;
+        self.unsaved.clear();
         let store = self.host.snapshots().join(&self.id);
         cx.background_spawn(async move {
             let _ = Snapshot::remove(&store);
@@ -1611,23 +1639,7 @@ impl AgentView {
     // ---- 保存 ----
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        self.last_saved = Instant::now();
-        // 还没有发过消息时，会话本身也没有保存。
-        if !matches!(self.log.entries().first(), Some(Entry::User { .. })) {
-            return;
-        }
-        let writes: Vec<_> = std::mem::take(&mut self.unsaved)
-            .into_iter()
-            .filter_map(|index| {
-                let entry = &self.log.entries()[index];
-                let text = match entry {
-                    Entry::User { text, .. } | Entry::Text { text } => text.clone(),
-                    _ => String::new(),
-                };
-                let data = serde_json::to_string(entry).ok()?;
-                Some(self.store.save_agent_entry(&self.id, index, text, data))
-            })
-            .collect();
+        let writes = self.write();
         cx.spawn(async move |this, cx| {
             for write in writes {
                 if let Ok(Err(error)) = write.await {
@@ -1639,6 +1651,27 @@ impl AgentView {
             }
         })
         .detach();
+    }
+
+    /// 提交还没写盘的内容，返回各项的结果。
+    fn write(&mut self) -> Vec<Saving> {
+        self.last_saved = Instant::now();
+        // 还没有发过消息时，会话本身也没有保存。
+        if !matches!(self.log.entries().first(), Some(Entry::User { .. })) {
+            return Vec::new();
+        }
+        std::mem::take(&mut self.unsaved)
+            .into_iter()
+            .filter_map(|index| {
+                let entry = &self.log.entries()[index];
+                let text = match entry {
+                    Entry::User { text, .. } | Entry::Text { text } => text.clone(),
+                    _ => String::new(),
+                };
+                let data = serde_json::to_string(entry).ok()?;
+                Some(self.store.save_agent_entry(&self.id, index, text, data))
+            })
+            .collect()
     }
 
     fn save_record(&self, cx: &mut Context<Self>) {

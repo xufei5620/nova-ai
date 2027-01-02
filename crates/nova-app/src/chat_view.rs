@@ -35,12 +35,13 @@ use nova_store::{Project, SessionSummary, Store};
 use crate::links::SafeLinks as _;
 use crate::{
     agent::Downloads,
-    attachments::{ImageCache, Source, card, from_clipboard},
+    attachments::{ImageCache, Source, card, from_clipboard, to_image},
     bots::{Bots, avatar},
     composer::{
         PlaceChoice, Worker, composer, folder_project, place_picker, send_button, stop_button,
         worker_picker,
     },
+    draft,
     draw_request::wants_picture,
     figure_view::{FigureEvent, FigureView},
     figures::{self, Figures},
@@ -199,6 +200,24 @@ impl ChatView {
                 this.send(window, cx);
             }
         });
+        // 生成期间隔一会儿才写盘，关掉程序时把最后一段也存下。
+        let leave = |this: &mut Self| {
+            if let Some(last) = this.session.messages().last()
+                && this.session.is_streaming()
+            {
+                let index = this.session.messages().len() - 1;
+                drop(this.store.save_message(&this.id, index, last));
+            }
+        };
+        cx.on_release(move |this, _| leave(this)).detach();
+        cx.on_app_quit(move |this, _| {
+            leave(this);
+            let saved = this.store.flush();
+            async move {
+                let _ = saved.await;
+            }
+        })
+        .detach();
         let main = cx.weak_entity();
         let panel = cx.new(|cx| {
             let (id, store) = (id.clone(), store.clone());
@@ -254,6 +273,29 @@ impl ChatView {
     pub fn with_models(mut self, models: ModelMenu) -> Self {
         self.models = Some(models);
         self
+    }
+
+    /// 没发出去的文字留到下次打开。
+    pub fn with_saved_draft(self, window: &Window, cx: &mut Context<Self>) -> Self {
+        if !self.is_empty() {
+            let keys = vec![draft::key(&self.id)];
+            draft::restore(&self.input, &self.store, keys, window, cx);
+        }
+        let key_of = |this: &Self| match this.is_empty() {
+            // 编辑旧消息时输入框里不是新内容。
+            _ if this.editing.is_some() => None,
+            true if this.bot.is_some() => None,
+            true => Some(draft::NEW_CHAT.into()),
+            false => Some(draft::key(&this.id)),
+        };
+        draft::remember(&self.input, self.store.clone(), key_of, cx);
+        self
+    }
+
+    /// 程序刚打开时的新对话，接着上次没发出去的写。
+    pub fn resume_draft(&self, window: &Window, cx: &App) {
+        let keys = vec![draft::NEW_CHAT.into(), draft::NEW_TASK.into()];
+        draft::restore(&self.input, &self.store, keys, window, cx);
     }
 
     /// 作为另一个会话的侧边聊天。
@@ -530,6 +572,11 @@ impl ChatView {
             || !self.reading.is_empty()
             || !self.input.read(cx).value().trim().is_empty()
             || self.panel.read(cx).has_unsaved(cx)
+    }
+
+    #[cfg(test)]
+    pub fn draft(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1359,8 +1406,7 @@ impl ChatView {
         let pictures: Vec<_> = images
             .iter()
             .map(|&(at, attachment, kind, data)| {
-                let image = self.images.image(kind, data);
-                let attachment = attachment.clone();
+                let (attachment, copied) = (attachment.clone(), data.clone());
                 let id = index * 100 + at;
                 div()
                     .flex()
@@ -1388,6 +1434,7 @@ impl ChatView {
                                     .icon(Icon::new(gpui_kit::assets::IconName::Copy))
                                     .label(tr("复制图片", "Copy image"))
                                     .on_click(move |_, window, cx| {
+                                        let image = to_image(kind, &copied);
                                         cx.write_to_clipboard(ClipboardItem::new_image(&image));
                                         let copied =
                                             Notification::success(tr("复制好了", "Copied"));
@@ -2592,6 +2639,24 @@ trailer<</Size 7/Root 1 0 R>>
             assert_eq!(view.session.messages()[1].status, MessageStatus::Stopped);
         });
         assert_eq!(saved(&store)[1].status, MessageStatus::Stopped);
+    }
+
+    #[gpui_kit::test]
+    fn quitting_keeps_the_latest_text(cx: &mut TestAppContext) {
+        let Fixture {
+            window,
+            view,
+            backend,
+            store,
+        } = open(Vec::new(), cx);
+        type_and_enter(window, "一", cx);
+        backend.emit(SessionEvent::TextDelta("写到一半".into()));
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.session.messages()[1].text, "写到一半")
+        });
+        cx.update(|cx| cx.shutdown());
+        assert_eq!(saved(&store)[1].text, "写到一半");
     }
 
     #[gpui_kit::test]

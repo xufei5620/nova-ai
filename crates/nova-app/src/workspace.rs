@@ -225,6 +225,9 @@ impl Workspace {
             }),
         });
         this.new_chat(window, cx);
+        if let Some(chat) = this.chats.get(&this.active) {
+            chat.read(cx).resume_draft(window, cx);
+        }
         this.load_sessions(cx);
         window_place::remember(this.store.clone(), window, cx);
         let workspace = cx.weak_entity();
@@ -648,6 +651,7 @@ impl Workspace {
     }
 
     fn run_search(&mut self, cx: &mut Context<Self>) {
+        self.forget_found();
         let query = self.search.read(cx).value().trim().to_string();
         if query.is_empty() {
             self.found = None;
@@ -855,7 +859,7 @@ impl Workspace {
         let project = self
             .planned
             .remove(&self.active)
-            .or_else(|| self.project_of(&self.active));
+            .or_else(|| self.project_of(&self.active).map(str::to_string));
         // 项目是文件夹时，直接在那里开始。
         let folder = project.as_ref().filter(|key| Path::new(key).is_absolute());
         // 之前开着的空任务可能有没发的内容，不要盖掉。
@@ -906,7 +910,7 @@ impl Workspace {
         let project = self
             .planned
             .remove(&self.active)
-            .or_else(|| self.project_of(&self.active));
+            .or_else(|| self.project_of(&self.active).map(str::to_string));
         let folder = folder.or_else(|| {
             project
                 .as_ref()
@@ -1023,7 +1027,10 @@ impl Workspace {
     ) {
         let recent = self.recent_folders(folder);
         let services = self.services();
-        let agent = cx.new(|cx| AgentView::new(id.clone(), services, recent, restored, window, cx));
+        let agent = cx.new(|cx| {
+            AgentView::new(id.clone(), services, recent, restored, window, cx)
+                .with_saved_draft(window, cx)
+        });
         let key = id.clone();
         cx.subscribe_in(&agent, window, move |this, _, event, window, cx| {
             this.on_agent_event(&key, event, window, cx)
@@ -1146,10 +1153,11 @@ impl Workspace {
             let view = ChatView::new(id.clone(), messages, backend, store, window, cx)
                 .with_models(models)
                 .with_projects(projects, downloads, cx);
-            match bot {
+            let view = match bot {
                 Some(bot) => view.with_bot(bots, bot, cx),
                 None => view,
-            }
+            };
+            view.with_saved_draft(window, cx)
         });
         cx.subscribe_in(&chat, window, Self::on_chat_event).detach();
         self.chats.insert(id.clone(), chat);
@@ -1505,6 +1513,7 @@ mod tests {
 
     use gpui_kit::{AnyWindowHandle, AppContext as _, SharedString, component::WindowExt as _};
     use gpui_kit::{Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _};
+    use gpui_kit::{InputEvent as _, ScrollDelta, ScrollEvent, point, px};
     use nova_core::{DemoBackend, Message};
     use nova_store::{AgentRecord, Project, SessionSummary, Store};
 
@@ -1887,6 +1896,108 @@ mod tests {
         wait(cx, |cx| {
             cx.update(|cx| crate::update::tests::problem(cx).is_some())
         });
+    }
+
+    #[gpui_kit::test]
+    fn shows_many_sessions_a_few_at_a_time(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let store = Store::in_memory().unwrap();
+        for id in 0..250 {
+            drop(store.create_session(SessionSummary {
+                id: id.to_string(),
+                title: format!("会话 {id}"),
+            }));
+        }
+        let (window, view) = open(store, cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 250)
+        });
+        let more = |cx: &mut TestAppContext| {
+            view.read_with(cx, |view, _| view.sidebar.more.get("@recent").copied())
+        };
+        // 按钮在列表最下面，要先滚过去。
+        let press = |id: &'static str, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let down = ScrollEvent {
+                    position: point(px(100.), px(400.)),
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-100_000.))),
+                    ..Default::default()
+                };
+                window.dispatch_event(down.to_platform_input(), cx);
+            })
+            .unwrap();
+            click(window.into(), id, cx);
+        };
+        // 250 条里先显示 10 条，每次最多多显示 100 条。
+        for expected in [100, 200, 300] {
+            press("all-@recent", cx);
+            assert_eq!(more(cx), Some(expected));
+        }
+        press("less-@recent", cx);
+        assert_eq!(more(cx), Some(0));
+    }
+
+    #[gpui_kit::test]
+    fn unsent_text_survives_a_restart(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let store = Store::in_memory().unwrap();
+        drop(store.create_session(SessionSummary {
+            id: "a".into(),
+            title: "会话".into(),
+        }));
+        drop(store.save_message("a", 0, &Message::user("内容")));
+        let saved = |key: &str| {
+            let saved = futures_executor::block_on(store.setting(key));
+            saved.unwrap().unwrap().unwrap_or_default()
+        };
+        let input = |view: &Entity<Workspace>, cx: &mut TestAppContext| {
+            view.read_with(cx, |view, cx| view.chats[&view.active].read(cx).draft(cx))
+        };
+        let write = |view: &Entity<Workspace>,
+                     window: WindowHandle<Root>,
+                     text: &str,
+                     cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                let chat = view.read(cx).chats[&view.read(cx).active].clone();
+                chat.update(cx, |chat, cx| {
+                    chat.set_draft(text.into(), Vec::new(), window, cx)
+                });
+            })
+            .unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+        let (window, view) = open(store.clone(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 1)
+        });
+        write(&view, window, "新对话里的", cx);
+        click(window.into(), "session-a", cx);
+        wait(cx, |cx| view.read_with(cx, |view, _| view.active == "a"));
+        write(&view, window, "旧对话里的", cx);
+
+        let (window, view) = open(store.clone(), cx);
+        wait(cx, |cx| input(&view, cx) == "新对话里的");
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.sessions.len() == 1)
+        });
+        click(window.into(), "session-a", cx);
+        wait(cx, |cx| view.read_with(cx, |view, _| view.active == "a"));
+        wait(cx, |cx| input(&view, cx) == "旧对话里的");
+
+        // 清空以后不再回来，删除会话时一起删掉。
+        write(&view, window, "", cx);
+        assert_eq!(saved("draft-a"), "");
+        write(&view, window, "又写了", cx);
+        assert_eq!(saved("draft-a"), "又写了");
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.delete("a", window, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(saved("draft-a"), "");
     }
 
     #[gpui_kit::test]

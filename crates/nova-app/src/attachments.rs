@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     fs::File,
+    hash::{DefaultHasher, Hash, Hasher},
     io::{self, Read as _},
     path::{Path, PathBuf},
     sync::Arc,
@@ -213,13 +214,13 @@ pub fn from_clipboard(item: &ClipboardItem) -> Option<Vec<Source>> {
     (!sources.is_empty()).then_some(sources)
 }
 
-/// 已经转换好的图片。以数据地址为键；同时持有数据，地址不会被重用。
+/// 对话里的图片。以数据地址为键；同时持有数据，地址不会被重用。
 #[derive(Default)]
 pub struct ImageCache(HashMap<usize, Cached>);
 
 struct Cached {
+    source: ImageSource,
     data: Arc<[u8]>,
-    image: Arc<Image>,
     /// 生成的图片显示多大。
     shown: Option<Size<Pixels>>,
 }
@@ -227,19 +228,80 @@ struct Cached {
 /// 生成的图片在对话里最大显示这么大。
 const DRAWN: f32 = 480.;
 
+/// 解码后最长的一边留这么多像素，够在两倍缩放的屏幕上清楚显示。
+/// 手机照片原样解码一张要近 50 MB，翻完一个照片多的对话会占几 GB。
+const DECODED: u32 = 960;
+
+/// 原样的图片，放进剪贴板用。
+pub fn to_image(kind: ImageKind, data: &[u8]) -> Image {
+    let format = match kind {
+        ImageKind::Png => ImageFormat::Png,
+        ImageKind::Jpeg => ImageFormat::Jpeg,
+        ImageKind::Gif => ImageFormat::Gif,
+        ImageKind::Webp => ImageFormat::Webp,
+    };
+    Image::from_bytes(format, data.to_vec())
+}
+
+/// 在后台解码并缩小的图片。整个应用共用，同样的内容只解码一次。
+#[derive(Clone)]
+struct Shrunk {
+    id: u64,
+    kind: ImageKind,
+    data: Arc<[u8]>,
+}
+
+impl Hash for Shrunk {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl Asset for Shrunk {
+    type Source = Self;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(source: Self, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        let svg = cx.svg_renderer();
+        async move {
+            let image = to_image(source.kind, &source.data).to_image_data(svg);
+            let image = image.map_err(|error| ImageCacheError::Other(Arc::new(error)))?;
+            Ok(shrink(&image).map_or(image, Arc::new))
+        }
+    }
+}
+
+/// 缩小到 [`DECODED`]。已经够小的和动图返回 `None`。
+fn shrink(image: &RenderImage) -> Option<RenderImage> {
+    let size = image.size(0);
+    let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+    if image.frame_count() != 1 || width.max(height) <= DECODED {
+        return None;
+    }
+    let pixels =
+        image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(width, height, image.as_bytes(0)?)?;
+    let scale = f64::from(DECODED) / f64::from(width.max(height));
+    let scaled = |edge: u32| ((f64::from(edge) * scale).round() as u32).max(1);
+    // 红蓝两个通道的先后不影响缩小。
+    let small = image::imageops::thumbnail(&pixels, scaled(width), scaled(height));
+    Some(RenderImage::new(vec![image::Frame::new(small)]))
+}
+
 impl ImageCache {
     fn get(&mut self, kind: ImageKind, data: &Arc<[u8]>) -> &mut Cached {
-        let format = match kind {
-            ImageKind::Png => ImageFormat::Png,
-            ImageKind::Jpeg => ImageFormat::Jpeg,
-            ImageKind::Gif => ImageFormat::Gif,
-            ImageKind::Webp => ImageFormat::Webp,
-        };
         self.0.entry(data.as_ptr() as usize).or_insert_with(|| {
-            let image = Image::from_bytes(format, data.to_vec());
-            Cached {
+            let mut hasher = DefaultHasher::new();
+            data.hash(&mut hasher);
+            let shrunk = Shrunk {
+                id: hasher.finish(),
+                kind,
                 data: data.clone(),
-                image: Arc::new(image),
+            };
+            let load =
+                move |window: &mut Window, cx: &mut App| window.use_asset::<Shrunk>(&shrunk, cx);
+            Cached {
+                source: ImageSource::Custom(Arc::new(load)),
+                data: data.clone(),
                 shown: None,
             }
         })
@@ -263,15 +325,10 @@ impl ImageCache {
             .w(shown.width)
             .h(shown.height)
             .child(
-                img(cached.image.clone())
+                img(cached.source.clone())
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             )
-    }
-
-    /// 放进剪贴板用的图片。
-    pub fn image(&mut self, kind: ImageKind, data: &Arc<[u8]>) -> Arc<Image> {
-        self.get(kind, data).image.clone()
     }
 
     /// 图片显示缩略图，文本显示文件名。大小固定，图片解码完不会改变消息高度。
@@ -285,7 +342,7 @@ impl ImageCache {
             AttachmentContent::Image(kind, data) => {
                 let (width, height) = if small { (56., 56.) } else { (240., 180.) };
                 frame.w(px(width)).h(px(height)).child(
-                    img(self.image(*kind, data))
+                    img(self.get(*kind, data).source.clone())
                         .size_full()
                         .object_fit(if small {
                             ObjectFit::Cover
@@ -329,10 +386,10 @@ fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{ClipboardItem, Image, ImageFormat};
+    use gpui_kit::{ClipboardItem, Image, ImageFormat, RenderImage};
     use nova_core::{AttachmentContent, ImageKind};
 
-    use super::{Source, from_clipboard};
+    use super::{Source, from_clipboard, shrink};
 
     #[test]
     fn broken_and_empty_files_are_refused() {
@@ -351,6 +408,21 @@ mod tests {
             assert_eq!(read.is_ok(), accepted, "{name} {content}");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn large_pictures_are_shrunk_for_display() {
+        let image = |width, height| {
+            let pixels = image::RgbaImage::from_pixel(width, height, image::Rgba([1, 2, 3, 255]));
+            RenderImage::new(vec![image::Frame::new(pixels)])
+        };
+        let small = shrink(&image(4000, 3000)).unwrap();
+        let size = small.size(0);
+        assert_eq!((size.width.0, size.height.0), (960, 720));
+        assert_eq!(small.as_bytes(0).unwrap()[..4], [1, 2, 3, 255]);
+        assert!(shrink(&image(960, 10)).is_none());
+        let line = shrink(&image(5000, 1)).unwrap().size(0);
+        assert_eq!((line.width.0, line.height.0), (960, 1));
     }
 
     #[test]

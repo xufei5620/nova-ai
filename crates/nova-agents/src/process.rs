@@ -1,7 +1,10 @@
 use std::{
     path::Path,
     process::{Output, Stdio},
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -56,6 +59,37 @@ pub(crate) fn spawn(command: &AgentCommand, cwd: &Path) -> std::io::Result<Box<d
     wrap.wrap(KillOnDrop).spawn()
 }
 
+/// 程序要退出了，[`run_while`] 里的命令马上结束。
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
+/// 退出前调用：停下正在运行的安装，否则它会留在后台，下次打开时和新的安装抢同一个文件夹。
+/// 等到它们都停下，最多等 `limit`。
+pub fn stop_all(limit: Duration) {
+    LEAVING.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + limit;
+    while RUNNING.load(Ordering::Relaxed) > 0 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// 正在运行的命令有几个。
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+struct Running;
+
+impl Running {
+    fn start() -> Self {
+        RUNNING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// 同步运行一个命令并收集输出，不弹出控制台窗口。超时就结束它。
 pub(crate) fn run(
     command: &mut std::process::Command,
@@ -71,6 +105,7 @@ pub(crate) fn run_while(
     wanted: &dyn Fn() -> bool,
 ) -> std::io::Result<Output> {
     hide_console(command);
+    let running = Running::start();
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -85,7 +120,7 @@ pub(crate) fn run_while(
             break status;
         }
         let late = Instant::now() >= deadline;
-        if late || !wanted() {
+        if late || LEAVING.load(Ordering::Relaxed) || !wanted() {
             let _ = child.kill();
             let _ = child.wait();
             return Err(if late {
@@ -96,6 +131,7 @@ pub(crate) fn run_while(
         }
         thread::sleep(Duration::from_millis(10));
     };
+    drop(running);
     let join = |reader: Option<thread::JoinHandle<Vec<u8>>>| {
         reader.and_then(|r| r.join().ok()).unwrap_or_default()
     };

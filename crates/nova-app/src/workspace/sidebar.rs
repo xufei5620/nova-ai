@@ -26,6 +26,10 @@ use crate::{account, agent::brand_icon, bots, team, theme::quiet, update};
 /// 每个项目先显示这么多条，其余点“显示全部”。
 const SHOWN_IN_PROJECT: usize = 5;
 const SHOWN_IN_RECENT: usize = 10;
+/// 搜索结果和归档先显示这么多条。
+const SHOWN_IN_LONG: usize = 50;
+/// 点一次最多再显示这么多条。几千条一起排版会让整个窗口卡住。
+const MORE: usize = 100;
 pub(super) const COLLAPSED: &str = "sidebar.collapsed";
 pub(super) const CLOSED: &str = "sidebar.closed";
 pub(super) const SORT: &str = "sidebar.sort";
@@ -34,6 +38,8 @@ pub(super) const BY_NAME: &str = "name";
 const PINNED: &str = "@pinned";
 const PROJECTS: &str = "@projects";
 const RECENT: &str = "@recent";
+const ARCHIVED: &str = "@archived";
+const FOUND: &str = "@found";
 
 /// 侧边栏的状态。会话本身在 [`Workspace`] 里。
 #[derive(Default)]
@@ -49,8 +55,8 @@ pub(super) struct Sidebar {
     /// 正在选择多个会话时，已经选中的。
     pub selected: Option<Vec<String>>,
     searching: bool,
-    /// 显示全部会话的项目和分区。
-    full: Vec<String>,
+    /// 点过“显示全部”的项目和分区，比平时多显示几条。
+    pub more: HashMap<String, usize>,
     show_archived: bool,
 }
 
@@ -131,11 +137,17 @@ impl Workspace {
         self.sidebar.places.get(id).cloned().unwrap_or_default()
     }
 
+    /// 换了搜索词，结果重新从头显示。
+    pub(super) fn forget_found(&mut self) {
+        self.sidebar.more.remove(FOUND);
+    }
+
     /// 会话所在的项目：用户指定的优先，否则是它的工作文件夹。
-    pub(super) fn project_of(&self, id: &str) -> Option<String> {
-        match self.place(id).project {
+    pub(super) fn project_of(&self, id: &str) -> Option<&str> {
+        let place = self.sidebar.places.get(id);
+        match place.and_then(|place| place.project.as_deref()) {
             Some(key) => Some(key).filter(|key| !key.is_empty()),
-            None => self.agent_records.get(id).map(|record| record.cwd.clone()),
+            None => self.agent_records.get(id).map(|record| record.cwd.as_str()),
         }
     }
 
@@ -152,22 +164,23 @@ impl Workspace {
             || team.is_some_and(|team| team.read(cx).needs_user(cx))
     }
 
+    /// 每次刷新都会算一遍，会话可能有几千个，所以只复制会话编号。
     pub(super) fn sections(&self, cx: &App) -> Sections {
         let mut sections = Sections::default();
         for session in &self.sessions {
             let id = session.id.clone();
-            let place = self.place(&id);
+            let place = self.sidebar.places.get(&id);
             if self.needs_user(&id, cx) {
                 sections.waiting.push(id);
-            } else if place.archived {
+            } else if place.is_some_and(|place| place.archived) {
                 sections.archived.push(id);
-            } else if place.pinned {
+            } else if place.is_some_and(|place| place.pinned) {
                 sections.pinned.push(id);
             } else if let Some(key) = self.project_of(&id) {
                 match sections.projects.iter_mut().find(|(p, _)| p.key == key) {
                     Some((_, ids)) => ids.push(id),
                     None => {
-                        let name = self.project_name(&key);
+                        let (key, name) = (key.to_string(), self.project_name(key));
                         sections.projects.push((Project { key, name }, vec![id]));
                     }
                 }
@@ -286,7 +299,7 @@ impl Workspace {
         let inside: Vec<_> = self
             .sessions
             .iter()
-            .filter(|session| self.project_of(&session.id).as_deref() == Some(key))
+            .filter(|session| self.project_of(&session.id) == Some(key))
             .map(|session| session.id.clone())
             .collect();
         for id in inside {
@@ -421,7 +434,8 @@ impl Workspace {
             })
             .small()
         });
-        let used = self.place(id).used.map(|used| ago(now() - used));
+        let used = self.sidebar.places.get(id).and_then(|place| place.used);
+        let used = used.map(|used| ago(now() - used));
         let status = if waiting {
             let text = div().text_color(cx.theme().warning);
             Some(text.child(tr("待批准", "Waiting")).into_any_element())
@@ -519,12 +533,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let (this, session) = (cx.weak_entity(), session.clone());
-        let place = self.place(&session.id);
-        let current = self.project_of(&session.id);
-        let projects = self.project_choices(cx);
         {
             move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
                 let id = session.id.clone();
+                // 打开菜单时才取：每一行都先备好，会话多时整个窗口都会变慢。
+                let known = this.read_with(cx, |this, cx| {
+                    let current = this.project_of(&id).map(str::to_string);
+                    (this.place(&id), current, this.project_choices(cx))
+                });
+                let (place, current, projects) = known.unwrap_or_default();
                 // 菜单项：改变位置。
                 let change = |label: &'static str, icon: Lucide, change: fn(&mut Place)| {
                     let (this, id) = (this.clone(), id.clone());
@@ -644,34 +661,35 @@ impl Workspace {
         limit: usize,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let full = self.sidebar.full.iter().any(|known| known == key);
-        let shown = if full {
-            ids.len()
-        } else {
-            ids.len().min(limit)
-        };
+        let more = self.sidebar.more.get(key).copied().unwrap_or_default();
+        let shown = ids.len().min(limit + more);
+        let left = ids.len() - shown;
         let mut rows = self.render_sessions(&ids[..shown], cx);
-        if ids.len() > limit {
-            let label = match full {
-                true => tr("收起", "Show less").to_string(),
-                false => format!("{} ({})", tr("显示全部", "Show all"), ids.len()),
-            };
+        let button = |name: &str, label: String, more: usize, cx: &mut Context<Self>| {
+            let id = SharedString::from(format!("{name}-{key}"));
             let key = key.to_string();
-            rows.push(
-                div()
-                    .child(
-                        Button::new(SharedString::from(format!("all-{key}")))
-                            .ghost()
-                            .small()
-                            .text_color(cx.theme().muted_foreground)
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                flip(&mut this.sidebar.full, &key);
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element(),
-            );
+            Button::new(id)
+                .ghost()
+                .small()
+                .text_color(cx.theme().muted_foreground)
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.sidebar.more.insert(key.clone(), more);
+                    cx.notify();
+                }))
+        };
+        let expand = (left > 0).then(|| {
+            let label = match left <= MORE {
+                true => tr("显示全部", "Show all"),
+                false => tr("显示更多", "Show more"),
+            };
+            button("all", format!("{label} ({})", ids.len()), more + MORE, cx)
+        });
+        let collapse = (more > 0 && ids.len() > limit)
+            .then(|| button("less", tr("收起", "Show less").into(), 0, cx));
+        if expand.is_some() || collapse.is_some() {
+            let buttons = div().flex().justify_center().children(expand);
+            rows.push(buttons.children(collapse).into_any_element());
         }
         rows
     }
@@ -1121,7 +1139,7 @@ impl Workspace {
             if ids.is_empty() {
                 list.push(heading(tr("没有找到", "Nothing found")).into_any_element());
             }
-            list.extend(self.render_sessions(&ids, cx));
+            list.extend(self.render_some(FOUND, &ids, SHOWN_IN_LONG, cx));
         } else {
             let sections = self.sections(cx);
             if !sections.waiting.is_empty() {
@@ -1203,7 +1221,8 @@ impl Workspace {
                 ));
                 list.push(archived.into_any_element());
                 if open {
-                    list.extend(self.render_sessions(&sections.archived, cx));
+                    let rows = self.render_some(ARCHIVED, &sections.archived, SHOWN_IN_LONG, cx);
+                    list.extend(rows);
                 }
             }
         }
