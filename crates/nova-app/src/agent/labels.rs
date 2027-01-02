@@ -14,14 +14,14 @@ pub fn choice_label(kind: AgentKind, option: &ConfigOption, choice: &ConfigChoic
     let value = choice.value.as_str();
     let known = match option.category.as_str() {
         "thought_level" => match value {
-            "none" | "off" => Some(tr("不思考", "None")),
+            "none" | "off" | "disabled" => Some(tr("不思考", "None")),
             "minimal" => Some(tr("极低", "Minimal")),
             "low" => Some(tr("低", "Low")),
             "medium" => Some(tr("中", "Medium")),
             "high" => Some(tr("高", "High")),
             "xhigh" => Some(tr("很高", "Extra high")),
             "max" => Some(tr("最高", "Max")),
-            "default" => Some(tr("默认", "Default")),
+            "default" | "enabled" => Some(tr("默认", "Default")),
             _ => None,
         },
         "model" if value == "default" => Some(tr("默认模型", "Default model")),
@@ -84,6 +84,9 @@ pub fn brand_icon(kind: AgentKind) -> Icon {
         AgentKind::Codex => Brand::OpenAi,
         AgentKind::Grok => Brand::Grok,
         AgentKind::DeepSeek => Brand::DeepSeek,
+        AgentKind::WorkBuddy => Brand::WorkBuddy,
+        // 还没有拿到官方的标志文件，先用普通图标，不自己画一个。
+        AgentKind::Antigravity => return Icon::new(IconName::Bot),
     }
     .icon()
 }

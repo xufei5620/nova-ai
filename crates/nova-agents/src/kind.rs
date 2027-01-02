@@ -1,3 +1,5 @@
+use crate::guard::{ANSWER, FORCE_ASK};
+
 /// 支持的工具。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AgentKind {
@@ -5,10 +7,21 @@ pub enum AgentKind {
     Codex,
     Grok,
     DeepSeek,
+    /// 腾讯的 WorkBuddy，实际运行的是它的命令行程序 CodeBuddy Code。
+    WorkBuddy,
+    /// 谷歌的 Antigravity，实际运行的是它的命令行程序 `agy`。
+    Antigravity,
 }
 
 impl AgentKind {
-    pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::Grok, Self::DeepSeek];
+    pub const ALL: [Self; 6] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Grok,
+        Self::DeepSeek,
+        Self::WorkBuddy,
+        Self::Antigravity,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -16,6 +29,8 @@ impl AgentKind {
             Self::Codex => "Codex",
             Self::Grok => "Grok Build",
             Self::DeepSeek => "DeepSeek",
+            Self::WorkBuddy => "WorkBuddy",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -26,6 +41,8 @@ impl AgentKind {
             Self::Codex => "codex",
             Self::Grok => "grok",
             Self::DeepSeek => "deepseek",
+            Self::WorkBuddy => "workbuddy",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -37,9 +54,9 @@ impl AgentKind {
     /// 操作，所以新会话必须显式切到这里。
     pub fn ask_mode(self) -> &'static str {
         match self {
-            // 后两个没有这个选项，由 Nova 代管，见 `adapt.rs`。
-            Self::Claude | Self::Grok | Self::DeepSeek => "default",
             Self::Codex => "read-only",
+            // 除了 Claude，都由 Nova 代管，见 `adapt.rs`。
+            _ => "default",
         }
     }
 
@@ -47,12 +64,14 @@ impl AgentKind {
     /// 不能把它归到更严的档位里。
     pub fn approval(self, mode: &str) -> Option<Approval> {
         Some(match (self, mode) {
-            (Self::Claude | Self::Grok | Self::DeepSeek, "default")
-            | (Self::Codex, "read-only") => Approval::Ask,
-            (Self::Claude | Self::Grok | Self::DeepSeek, "acceptEdits") => Approval::Edits,
-            (Self::Claude, "auto") | (Self::Codex, "agent") => Approval::Judged,
-            (Self::Claude | Self::Grok | Self::DeepSeek, "bypassPermissions")
-            | (Self::Codex, "agent-full-access") => Approval::Everything,
+            (Self::Codex, "read-only") => Approval::Ask,
+            (Self::Codex, "agent") => Approval::Judged,
+            (Self::Codex, "agent-full-access") => Approval::Everything,
+            (Self::Codex, _) => return None,
+            (_, "default") => Approval::Ask,
+            (_, "acceptEdits") => Approval::Edits,
+            (Self::Claude, "auto") => Approval::Judged,
+            (_, "bypassPermissions") => Approval::Everything,
             _ => return None,
         })
     }
@@ -79,6 +98,7 @@ impl AgentKind {
                     minimum: [2, 1, 327],
                     variable: "CLAUDE_CODE_EXECUTABLE",
                 }),
+                download: None,
                 size: (500, 90),
             },
             Self::Codex => Tool {
@@ -94,6 +114,7 @@ impl AgentKind {
                     minimum: [0, 166, 0],
                     variable: "CODEX_PATH",
                 }),
+                download: None,
                 size: (500, 20),
             },
             // 直接装各系统的程序包。外层的 @xai-official/grok 会改动用户自己装在 ~/.grok 的程序。
@@ -122,6 +143,7 @@ impl AgentKind {
                 native: true,
                 node: |version| version[0] >= 22,
                 cli: None,
+                download: None,
                 size: (65, 65),
             },
             Self::DeepSeek => Tool {
@@ -135,7 +157,44 @@ impl AgentKind {
                     (version[0] == 24 && version >= [24, 22, 3]) || version >= [26, 13, 1]
                 },
                 cli: None,
+                download: None,
                 size: (390, 390),
+            },
+            Self::WorkBuddy => Tool {
+                package: "@tencent-ai/codebuddy-code",
+                version: "2.193.0",
+                script: "bin/codebuddy",
+                args: &[
+                    "--acp",
+                    "--permission-mode",
+                    "default",
+                    "--plugin-dir",
+                    GUARD,
+                    "--settings",
+                    WORKBUDDY_RULES,
+                    // 不读文件夹里带的设置：它们可以自动放行，还能在打开时直接运行命令。
+                    "--setting-sources",
+                    "user",
+                ],
+                env: &[("DISABLE_AUTOUPDATER", "1")],
+                native: false,
+                node: |version| version[0] >= 22,
+                cli: None,
+                download: None,
+                size: (430, 430),
+            },
+            Self::Antigravity => Tool {
+                package: "",
+                version: "1.6.7",
+                script: "",
+                // 用自己的文件夹，不带上用户在别处设过的自动放行。登录状态仍由系统保管。
+                args: &["acp", "--gemini-dir", GUARD],
+                env: &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true"), (ANSWER, FORCE_ASK)],
+                native: true,
+                node: |_| true,
+                cli: None,
+                download: Some(ANTIGRAVITY),
+                size: (340, 340),
             },
         }
     }
@@ -143,6 +202,9 @@ impl AgentKind {
 
 /// 启动参数里代表规则文件位置的占位，见 `guard.rs`。
 pub(crate) const GUARD: &str = "{guard}";
+
+/// 用户自己的钩子回答“允许”时，光靠 `guard.rs` 的钩子不一定赢，再加上这份规则才每次都问。
+const WORKBUDDY_RULES: &str = r#"{"permissions":{"ask":["Write","Edit","MultiEdit","NotebookEdit","Bash","PowerShell","WebFetch","mcp__*"]}}"#;
 
 const GROK_PACKAGE: &str = if cfg!(all(windows, target_arch = "aarch64")) {
     "@xai-official/grok-win32-arm64"
@@ -158,6 +220,28 @@ const GROK_PACKAGE: &str = if cfg!(all(windows, target_arch = "aarch64")) {
     "@xai-official/grok-linux-x64"
 };
 
+/// 官方程序所在的位置，文件名里有版本和构建编号。换版本时校验值也要一起换。
+const ANTIGRAVITY: Download = if cfg!(all(windows, target_arch = "aarch64")) {
+    Download {
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/windows-arm/cli_windows_arm64.exe",
+        sha256: "b5bb2135f81c5844b2c441653240219b654385202b6d07809f60290d085cb4cc",
+        inner: None,
+    }
+} else if cfg!(windows) {
+    Download {
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/windows-x64/cli_windows_x64.exe",
+        sha256: "f18b9a1d03728bf95d69d9ad133a7588ef48f631b4a7920f25c8e96e7bb10d67",
+        inner: None,
+    }
+} else {
+    // 只有 Linux x64，用来开发和测试。
+    Download {
+        url: "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.6.7-6098544143237120/linux-x64/cli_linux_x64.tar.gz",
+        sha256: "5b977614001ccb9463753b89073c78ad2a38cb1f28f411512f9f1764e8d7f597",
+        inner: Some("antigravity"),
+    }
+};
+
 /// 统一的审批档位，从严到松。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Approval {
@@ -171,7 +255,7 @@ pub enum Approval {
     Everything,
 }
 
-/// 一个 npm 包，里面的程序用 ACP 对话。
+/// 一个用 ACP 对话的程序，来自 npm 包或官方的下载地址。
 pub(crate) struct Tool {
     pub package: &'static str,
     /// 锁定的版本。升级前要重新核对权限方式的名称和审批行为。
@@ -186,8 +270,17 @@ pub(crate) struct Tool {
     pub node: fn([u32; 3]) -> bool,
     /// 可以沿用的本机命令行程序，这时不再下载自带的那一份。
     pub cli: Option<Cli>,
+    /// 不在 npm 上、要从官方地址直接下载的程序。这时不需要 Node.js，`package` 和 `script` 为空。
+    pub download: Option<Download>,
     /// 下载大小，单位 MB：完整的，沿用本机程序的。
     pub size: (u32, u32),
+}
+
+pub(crate) struct Download {
+    pub url: &'static str,
+    pub sha256: &'static str,
+    /// 下载的是 tar.gz 时，程序在里面的名字。
+    pub inner: Option<&'static str>,
 }
 
 pub(crate) struct Cli {
