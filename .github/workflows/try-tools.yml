@@ -1,0 +1,54 @@
+# 临时：在 Windows 上真的下载和安装一次，测完删除。
+name: Try tools
+on:
+  push:
+    branches: [claude/project-thread-rlokro]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo build --locked -p nova-tools --example tools
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools
+          path: target/debug/examples/tools.exe
+          retention-days: 1
+  try:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tool: [chatgpt, codex, claude-desktop, claude, deepseek, workbuddy, grok, antigravity, agy]
+        from: [bucket, official]
+        exclude:
+          - { tool: deepseek, from: bucket }
+          - { tool: workbuddy, from: bucket }
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: tools }
+      - shell: pwsh
+        run: |
+          $tool = '${{ matrix.tool }}'
+          if ('${{ matrix.from }}' -eq 'official') { $env:NOVA_TOOLS_NO_BUCKET = '1' }
+          function Say($title, $text) {
+            $text = ($text | Out-String).Trim()
+            if ($text.Length -gt 3500) { $text = $text.Substring(0, 3500) }
+            $text = $text.Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
+            Write-Output "::notice title=$tool ${{ matrix.from }} $title::$text"
+          }
+          Say latest (.\tools.exe latest $tool 2>&1)
+          $time = Measure-Command { $script:out = .\tools.exe install $tool 2>&1 }
+          Say "install $([int]$time.TotalSeconds)s exit $LASTEXITCODE" $out
+          Say again (.\tools.exe install $tool 2>&1)
+          Say open (.\tools.exe open $tool 2>&1)
+          Start-Sleep 15
+          Say processes (Get-Process | Where-Object Path -Match 'WindowsApps|AppData|Program Files\\(Claude|DeepSeek|WorkBuddy|Antigravity)|\.local|\.grok' | Select-Object Name, MainWindowTitle, Path -Unique | Format-List)
+          if ($tool -eq 'claude-desktop') {
+            Say data (Get-ChildItem "$env:LOCALAPPDATA\Packages\Claude_*\LocalCache\Roaming\Claude", "$env:LOCALAPPDATA\Claude-Data", "$env:APPDATA\Claude" -Recurse -Depth 4 -ErrorAction Ignore | Where-Object FullName -Match 'vm_bundles|claude-code|config' | ForEach-Object { "$($_.Length) $($_.FullName)" })
+          }
+          exit 0
