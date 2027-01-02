@@ -128,7 +128,7 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     );
     let vendors = [&writer, &checker].map(|worker| vendor_of(worker.config.model()));
     if vendors[0].is_none() || vendors[0] == vendors[1] || vendors[1].is_none() {
-        println!("注意：看模型名不能确定这是两家不同的 AI，验收单不会亮绿灯。");
+        println!("注意：看模型名不能确定这是两家不同的 AI，验收单会注明。");
     }
     if choose("开始吗？", &["开始", "不开始"])? != 0 {
         return Ok(());

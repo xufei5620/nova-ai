@@ -244,3 +244,33 @@ fn splits_author_year_entries_with_and_without_blank_lines() {
     );
     assert!(check(&manuscript, None).issues.is_empty());
 }
+
+#[test]
+fn reads_bare_numbers_and_gives_an_unheaded_appendix_back_to_the_text() {
+    let text = "Intro cites [1] and a range [0.4, 1.0] that is not a citation.\nSizes such as [256, 480] are not citations either.\nReferences\n1 Abdelrazec A, Shan C H. Modeling the spread of dengue with limited\nresources. Math Biosci, 2016, 271: 136–145\n2 Alto B W, Wiggins K. Transmission risk of two lineages. PLoS Negl Trop Dis, 2017,\n11: e0005724\n3 Asamoah J K K, Jin Z. Optimal control for a dengue model. Results Phys, 2021, 31: 104919\n4 Last A. The final entry of the list. Some Journal, 2020, 1: 1–2.\nA. Further results\nThe appendix relies on [2], on the method of [3] and on [4].\nFig. 7 reveals nothing new.\n";
+    let manuscript = Manuscript::from_text(text);
+    let numbers: Vec<_> = manuscript.references.iter().map(|r| r.number).collect();
+    assert_eq!(numbers, [Some(1), Some(2), Some(3), Some(4)]);
+    assert!(
+        manuscript.references[1]
+            .text
+            .ends_with("2017, 11: e0005724")
+    );
+    let report = check(&manuscript, None);
+    assert!(report.issues.is_empty(), "{:#?}", report.issues);
+}
+
+#[test]
+fn keeps_wrapped_apa_entries_together() {
+    let text = "Prior work (Autor, 2015; Bonney et al., 2024; Korea Labor Institute, 2026a) exists.\nReferences\nAutor, D. H. (2015). Why are there still so many jobs? The history and future of workplace automation.\nJournal of Economic Perspectives, 29(3), 3–30. https://doi.org/10.1257/jep.29.3.3\nBonney, K., Breaux, C., Buffington, C., Dinlersoz, E., Foster, L., Goldschlag, N., Haltiwanger, J., Kroff, Z.,\nand Savage, K. (2024). Tracking firm use of AI in real time. Working paper.\nKorea Labor Institute. (2026a). Workplace Panel Survey user guide.\nWeb resource, accessed November 9, 2026. https://example.org/guide\nOnline Supplement\nTable S1 reports estimates for 2019 and 2021.\n";
+    let manuscript = Manuscript::from_text(text);
+    assert_eq!(
+        manuscript.references.len(),
+        3,
+        "{:#?}",
+        manuscript.references
+    );
+    let report = check(&manuscript, None);
+    assert_eq!(report.pack, Pack::Apa7);
+    assert!(report.issues.is_empty(), "{:#?}", report.issues);
+}

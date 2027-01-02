@@ -75,11 +75,27 @@ pub(crate) fn check(manuscript: &Manuscript) -> Vec<Issue> {
             Some(second) => (what, Some(first), second),
             None => (what, None, first),
         };
-        let is_caption = lead.trim().is_empty()
-            && !whole.as_str().contains('\n')
+        // “Figure 5: …”“Table 2. Results”这样带冒号或句点的一定是图题，再长也算。
+        let mut after = rest.chars();
+        let marked = match after.next() {
+            Some(':' | '：' | '|') => true,
+            Some('.' | '．') => {
+                after.next() == Some(' ') && after.next().is_some_and(char::is_uppercase)
+            }
+            _ => false,
+        };
+        // 图题不会以小写单词开头，“Fig. 7 reveals …”是正文。
+        let lower = rest
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase());
+        let plain = !lower
             && body[from..to].chars().count() <= MAX_CAPTION
             && !SENTENCE.is_match(rest)
             && !rest.trim_start().starts_with(['-', '–', '.', '．']);
+        let is_caption =
+            lead.trim().is_empty() && !whole.as_str().contains('\n') && (marked || plain);
         let text: String = body[from..to].trim().chars().take(60).collect();
         if is_caption {
             captions.push((label, at, text));

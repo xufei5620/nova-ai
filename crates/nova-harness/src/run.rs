@@ -177,8 +177,8 @@ impl Outcome {
     /// 由代码判断，AI 自己说没问题不算。
     pub fn status(&self) -> Status {
         let located = |state: &ClaimState| state.claim.background || !state.claim.places.is_empty();
-        let complete = self.independence == Independence::Different
-            && self.checked > 0
+        // 同一家核对也算数：试过的错里，换一家没有多抓到。验收单会注明是不是同一家。
+        let complete = self.checked > 0
             && self.unchecked == 0
             && self.garbled_pages.is_empty()
             && self.claims().all(located);

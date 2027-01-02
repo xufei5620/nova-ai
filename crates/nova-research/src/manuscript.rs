@@ -48,7 +48,7 @@ static HEADING: LazyLock<Regex> = LazyLock::new(|| {
 
 static AFTER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?ix)^\s*(?:(?:[0-9]{1,2}|[A-Z])[.、]?\s+)?(?:附\s*录|致\s*谢|谢\s*辞|作者简介|个人简历|攻读.{0,12}期间|在学期间|appendix|appendices|acknowledge?ments?|supplementary|謝辞|付録)",
+        r"(?ix)^\s*(?:(?:[0-9]{1,2}|[A-Z])[.、]?\s+)?(?:附\s*录|致\s*谢|谢\s*辞|作者简介|个人简历|攻读.{0,12}期间|在学期间|appendix|appendices|acknowledge?ments?|supplementa(?:ry|l)|online\s+supplement|supporting\s+information|謝辞|付録)",
     )
     .expect("valid")
 });
@@ -63,6 +63,13 @@ static LABELLED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(?:\d{1,4}\s+)??[\[［]([A-Za-z][A-Za-z+\-]{0,9}\d{2,4}[a-z]?)[\]］]()\s*(.*)$")
         .expect("valid")
 });
+
+/// `1 Abdelrazec A, …` 这种只有数字和空格的编号。正文折行也可能以数字开头，所以还要求编号连着。
+static BARE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(\d{1,3})()\s+([A-Z\p{Han}].*)$").expect("valid"));
+
+static YEAR_IN_PARENTHESES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\((?:1[5-9]|20)\d{2}[a-z]?[,)]").expect("valid"));
 
 /// 一行的开头像“姓, 名”：`Smith, J.`、`van der Berg, H.`、`张三, 李四.`
 static AUTHOR_FIRST: LazyLock<Regex> = LazyLock::new(|| {
@@ -148,6 +155,8 @@ impl Manuscript {
                 .map_or(lines.len(), |offset| heading + 1 + offset)
         });
         let listed = heading.map_or(0..0, |heading| heading + 1..end);
+        let (found, used) = entries(&lines[listed.clone()]);
+        let listed = listed.start..listed.start + used;
 
         let mut body = String::new();
         let mut starts = Vec::with_capacity(lines.len());
@@ -162,7 +171,7 @@ impl Manuscript {
             page: lines[index].1,
             line: index + 1,
         };
-        let references = entries(&lines[listed.clone()])
+        let references = found
             .into_iter()
             .map(|(offset, mark, text)| Reference {
                 number: mark.as_ref().and_then(|mark| mark.parse().ok()),
@@ -193,7 +202,7 @@ impl Manuscript {
 }
 
 /// 把参考文献表的行合成条目：第几行开始、编号、文字。
-fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<String>, String)> {
+fn entries(lines: &[(String, Option<usize>)]) -> (Vec<(usize, Option<String>, String)>, usize) {
     // 表后面可能跟着没有标题的附录，所以只看开头的一段。折行会让带编号的行不到一半，门槛放低。
     let filled: Vec<&str> = lines
         .iter()
@@ -205,10 +214,27 @@ fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<String>, Str
         let count = filled.iter().filter(|line| marked.is_match(line)).count();
         count >= 2 && count * 4 >= filled.len()
     };
+    let in_sequence = {
+        let mut next = 1u32;
+        for line in &filled {
+            let number = BARE.captures(line).and_then(|found| found[1].parse().ok());
+            next += u32::from(number == Some(next));
+        }
+        next > 3 && (next - 1) as usize * 4 >= filled.len()
+    };
     let marked: Option<&Regex> = [&*NUMBERED, &*LABELLED]
         .into_iter()
-        .find(|marked| enough(marked));
+        .find(|marked| enough(marked))
+        .or(in_sequence.then_some(&*BARE));
+    let bare = marked.is_some_and(|marked| std::ptr::eq(marked, &*BARE));
     let by_number = marked.is_some();
+    // 多数条目把年份写在括号里时，没有“(2020)”的行是折行，不是新的一条。
+    let apa = filled
+        .iter()
+        .filter(|line| YEAR_IN_PARENTHESES.is_match(line))
+        .count()
+        * 3
+        >= filled.len();
     let has_gaps = lines.windows(3).any(|w| {
         !w[0].0.trim().is_empty() && w[1].0.trim().is_empty() && !w[2].0.trim().is_empty()
     });
@@ -221,6 +247,8 @@ fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<String>, Str
             .iter()
             .any(|(line, _)| !indented(line) && !line.trim().is_empty());
 
+    // 表到第几行为止。后面的是没有标题的附录，要还给正文。
+    let mut used = lines.len();
     let mut out: Vec<(usize, Option<String>, String)> = Vec::new();
     let mut open = false;
     for (index, (line, _)) in lines.iter().enumerate() {
@@ -230,7 +258,11 @@ fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<String>, Str
             continue;
         }
         let start = if let Some(marked) = marked {
-            marked.captures(line).map(|found| {
+            let expected = out.len() + 1;
+            let found = marked
+                .captures(line)
+                .filter(|found| !bare || found[1].parse().ok() == Some(expected));
+            found.map(|found| {
                 let mark = found
                     .get(1)
                     .or(found.get(2))
@@ -255,7 +287,8 @@ fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<String>, Str
                 .chars()
                 .next()
                 .is_some_and(|c| c.is_uppercase() || !c.is_ascii());
-            (complete && fresh).then(|| (None, text.to_owned()))
+            let named = YEAR_IN_PARENTHESES.is_match(text) || AUTHOR_FIRST.is_match(text);
+            (complete && fresh && (!apa || named)).then(|| (None, text.to_owned()))
         };
         match (start, out.last_mut()) {
             (Some((mark, text)), _) => out.push((index, mark, text)),
@@ -267,6 +300,7 @@ fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<String>, Str
                     .take(4)
                     .any(|(line, _)| marked.is_some_and(|m| m.is_match(line)));
                 if by_number && ends_sentence(last) && !more {
+                    used = index;
                     break;
                 }
                 join(last, text);
@@ -283,9 +317,12 @@ fn entries(lines: &[(String, Option<usize>)]) -> Vec<(usize, Option<String>, Str
         let end = (0..out.len())
             .find(|&i| !dated(&out[i].2) && out.get(i + 1).is_none_or(|next| !dated(&next.2)))
             .unwrap_or(out.len());
+        if let Some(dropped) = out.get(end) {
+            used = dropped.0;
+        }
         out.truncate(end);
     }
-    out
+    (out, used)
 }
 
 fn ends_sentence(text: &str) -> bool {
