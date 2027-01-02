@@ -42,7 +42,7 @@ impl AgentHost for MemberHost {
         &self,
         kind: AgentKind,
         reuse: bool,
-        progress: &dyn Fn(InstallStep),
+        progress: &dyn Fn(InstallStep) -> bool,
     ) -> Result<(), String> {
         self.inner.install(kind, reuse, progress)
     }
@@ -55,6 +55,10 @@ impl AgentHost for MemberHost {
         start: SessionStart,
     ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
         self.inner.connect(kind, command, cwd, start)
+    }
+
+    fn is_demo(&self) -> bool {
+        self.inner.is_demo()
     }
 
     fn snapshots(&self) -> &Path {

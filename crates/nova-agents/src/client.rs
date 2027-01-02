@@ -12,13 +12,13 @@ use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     process::{ChildStderr, ChildStdin},
     sync::mpsc,
-    task::JoinHandle,
     time::{Instant, sleep_until},
 };
 
 use crate::{
     AgentCommand, AgentEvent, AgentKind, ConfigOption, FieldAnswer, Prompt, QuestionField, TurnEnd,
-    failure::explain,
+    adapt::Adapter,
+    failure::{explain, missing_key},
     process,
     protocol::{
         AUTH_REQUIRED, config_options, initialize_params, login_methods, permission_request,
@@ -26,8 +26,6 @@ use crate::{
     },
 };
 
-/// 断开后，等最后几行错误输出的时间。
-const STDERR_GRACE: Duration = Duration::from_secs(1);
 /// 点了停止之后，等智能体自己收尾的时间。到时还没停就直接结束进程。
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// 关闭输入后，等适配器自己退出的时间。
@@ -155,6 +153,7 @@ enum Pending {
 
 struct Client<'a> {
     kind: AgentKind,
+    adapter: Adapter,
     cwd: &'a Path,
     resume: Option<String>,
     wanted: VecDeque<(String, String)>,
@@ -172,6 +171,8 @@ struct Client<'a> {
     prompting: bool,
     permissions: HashMap<u64, Value>,
     questions: HashMap<u64, (Value, Vec<QuestionField>)>,
+    /// 程序最近一次报告的选项。
+    options: Vec<ConfigOption>,
     kill_at: Option<Instant>,
 }
 
@@ -187,11 +188,12 @@ async fn run(
         .map_err(|error| format!("{}: {error}", tr("启动失败", "Could not start")))?;
     let mut stdin = child.stdin().take().expect("已设置管道");
     let stdout = child.stdout().take().expect("已设置管道");
-    let mut stderr = LastLines::read(child.stderr().take().expect("已设置管道"));
+    let mut stderr = keep_last_lines(child.stderr().take().expect("已设置管道"));
     let mut lines = BufReader::new(stdout).lines();
 
     let mut client = Client {
         kind,
+        adapter: Adapter::new(kind, cwd),
         cwd,
         resume: start.resume,
         wanted: start.options.into(),
@@ -207,6 +209,7 @@ async fn run(
         prompting: false,
         permissions: HashMap::new(),
         questions: HashMap::new(),
+        options: Vec::new(),
         kill_at: None,
     };
     client.request("initialize", initialize_params(), Pending::Initialize);
@@ -254,33 +257,31 @@ async fn flush(outbox: &mut VecDeque<Value>, stdin: &mut ChildStdin) -> std::io:
     stdin.flush().await
 }
 
-/// 持续读走错误输出，只留最后几行，用来说明退出原因。
-struct LastLines {
+struct Stderr {
     kept: Arc<Mutex<VecDeque<String>>>,
-    reading: JoinHandle<()>,
+    reader: tokio::task::JoinHandle<()>,
 }
 
-impl LastLines {
-    fn read(stderr: ChildStderr) -> Self {
-        let kept = Arc::new(Mutex::new(VecDeque::new()));
-        let sink = kept.clone();
-        let reading = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let mut kept = sink.lock().unwrap();
-                if kept.len() == STDERR_LINES {
-                    kept.pop_front();
-                }
-                kept.push_back(line);
+/// 持续读走错误输出，只留最后几行，用来说明退出原因。
+fn keep_last_lines(stderr: ChildStderr) -> Stderr {
+    let kept = Arc::new(Mutex::new(VecDeque::new()));
+    let sink = kept.clone();
+    let reader = tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut kept = sink.lock().unwrap();
+            if kept.len() == STDERR_LINES {
+                kept.pop_front();
             }
-        });
-        Self { kept, reading }
-    }
+            kept.push_back(line);
+        }
+    });
+    Stderr { kept, reader }
 }
 
-async fn describe_exit(error: &str, stderr: &mut LastLines) -> String {
-    // 退出时最后几行可能还在路上。它留下的子进程也可能一直占着，所以不一直等。
-    let _ = tokio::time::timeout(STDERR_GRACE, &mut stderr.reading).await;
+async fn describe_exit(error: &str, stderr: &mut Stderr) -> String {
+    // 进程刚退出时错误输出可能还没读完。它启动的子进程可能还开着管道，所以不能一直等。
+    let _ = tokio::time::timeout(Duration::from_millis(500), &mut stderr.reader).await;
     let lines: Vec<_> = stderr.kept.lock().unwrap().iter().cloned().collect();
     let detail = if lines.is_empty() {
         error.to_string()
@@ -303,6 +304,11 @@ impl Client<'_> {
         let _ = self.events.unbounded_send(event);
     }
 
+    fn emit_options(&mut self, options: Vec<ConfigOption>) {
+        self.options = options.clone();
+        self.emit(AgentEvent::Options(self.adapter.options(options)));
+    }
+
     fn request(&mut self, method: &str, params: Value, pending: Pending) {
         let id = self.next_id;
         self.next_id += 1;
@@ -312,6 +318,7 @@ impl Client<'_> {
     }
 
     fn reply(&mut self, id: Value, result: Value) {
+        let result = self.adapter.outgoing(&id, result);
         self.outbox
             .push_back(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     }
@@ -319,10 +326,9 @@ impl Client<'_> {
     fn handle(&mut self, request: AgentRequest) {
         match request {
             AgentRequest::Prompt(prompt) => {
-                let steering = &self.initialized["_meta"]["steering"]["supported"];
                 // 停止之后才发的消息属于下一轮。
                 let running = self.prompting && self.queued.is_empty() && self.kill_at.is_none();
-                if running && *steering == true {
+                if running && self.can_steer() {
                     self.held.push(prompt);
                     self.send_held();
                 } else {
@@ -344,7 +350,10 @@ impl Client<'_> {
                 }
             }
             AgentRequest::SetOption { id, value } => {
-                if self.session.is_some() {
+                if self.adapter.owns_mode() && id == "mode" {
+                    self.adapter.set_mode(&value);
+                    self.emit_options(self.options.clone());
+                } else if self.session.is_some() {
                     self.set_option(&id, &value, Pending::SetOption);
                 }
             }
@@ -360,6 +369,10 @@ impl Client<'_> {
     }
 
     /// 把补充的话交给正在工作的智能体。它正好做完时会要求另发一条消息。
+    fn can_steer(&self) -> bool {
+        self.initialized["_meta"]["steering"]["supported"] == true
+    }
+
     fn steer(&mut self, prompt: Prompt) {
         let params = json!({
             "sessionId": self.session,
@@ -417,6 +430,12 @@ impl Client<'_> {
         if let Some(prompt) = self.queued.pop_front() {
             self.prompting = true;
             self.emit(AgentEvent::TurnStarted);
+            let images = &self.initialized["agentCapabilities"]["promptCapabilities"]["image"];
+            let prompt = if *images == false {
+                prompt.images_as_files()
+            } else {
+                prompt
+            };
             let params = json!({"sessionId": self.session, "prompt": prompt.blocks()});
             self.request("session/prompt", params, Pending::Prompt);
         }
@@ -424,11 +443,15 @@ impl Client<'_> {
 
     fn new_session(&mut self, context_lost: bool) {
         let params = json!({"cwd": self.cwd, "mcpServers": []});
+        let params = self.adapter.session(params);
         self.request("session/new", params, Pending::NewSession { context_lost });
     }
 
     /// 处理一条消息。返回错误表示会话不能继续。
-    fn receive(&mut self, mut message: Value) -> Result<(), String> {
+    fn receive(&mut self, message: Value) -> Result<(), String> {
+        let Some(mut message) = self.adapter.incoming(message) else {
+            return Ok(());
+        };
         let Some(method) = message["method"].as_str().map(str::to_string) else {
             let pending = message["id"]
                 .as_u64()
@@ -445,12 +468,21 @@ impl Client<'_> {
                 if params["sessionId"].as_str() == self.session.as_deref()
                     && let Some(event) = session_update(&params["update"])
                 {
-                    self.emit(event);
+                    match event {
+                        AgentEvent::Options(options) => self.emit_options(options),
+                        event => self.emit(event),
+                    }
                 }
             }
             ("session/request_permission", Some(id)) => {
                 let (key, id) = (self.next_id, id.clone());
                 self.next_id += 1;
+                if let Some(choice) = self.adapter.approve(params)
+                    && self.kill_at.is_none()
+                {
+                    self.answer(id, Some(choice));
+                    return Ok(());
+                }
                 match permission_request(key, params) {
                     // 停止之后才到的审批不再打扰用户。
                     Some(request) if self.kill_at.is_none() && !request.choices.is_empty() => {
@@ -508,6 +540,7 @@ impl Client<'_> {
                 match &self.resume {
                     Some(id) if can_resume => {
                         let params = json!({"sessionId": id, "cwd": self.cwd, "mcpServers": []});
+                        let params = self.adapter.session(params);
                         self.request("session/resume", params, Pending::Resume);
                     }
                     resume => {
@@ -563,6 +596,8 @@ impl Client<'_> {
                     explain(&error)
                 ));
             }
+            // 密钥在启动时交给程序，所以要断开，填好后发下一条消息会重新启动。
+            (Pending::Prompt, Some(error)) if missing_key(&error) => return Err(explain(&error)),
             (Pending::Prompt, error) => {
                 self.prompting = false;
                 self.kill_at = None;
@@ -588,7 +623,7 @@ impl Client<'_> {
                 }
             }
             (Pending::SetOption, None) => {
-                self.emit(AgentEvent::Options(config_options(&result)));
+                self.emit_options(config_options(&result));
             }
             (Pending::Login, None) => self.emit(AgentEvent::LoggedIn),
             (Pending::SetOption | Pending::Login, Some(error)) => {
@@ -604,6 +639,10 @@ impl Client<'_> {
     /// 会话打开后先切到逐项审批，再接受消息。
     fn ask_first(&mut self, result: Value, context_lost: bool) {
         let options = config_options(&result);
+        if self.adapter.owns_mode() {
+            self.restore(options, context_lost);
+            return;
+        }
         let wanted = self.kind.ask_mode();
         let mode = options.iter().find(|option| option.category == "mode");
         if mode.is_some_and(|mode| mode.current == wanted) {
@@ -618,6 +657,10 @@ impl Client<'_> {
     /// 所以每次都按最新的选项判断。
     fn restore(&mut self, options: Vec<ConfigOption>, context_lost: bool) {
         while let Some((category, value)) = self.wanted.pop_front() {
+            if self.adapter.owns_mode() && category == "mode" {
+                self.adapter.set_mode(&value);
+                continue;
+            }
             let option = options.iter().find(|option| {
                 (option.category == category || option.id == category)
                     && option.current != value
@@ -637,10 +680,12 @@ impl Client<'_> {
 
     fn make_ready(&mut self, options: Vec<ConfigOption>, context_lost: bool) {
         self.ready = true;
+        self.options = options.clone();
         self.emit(AgentEvent::Ready {
             id: self.session.clone().unwrap_or_default(),
-            options,
+            options: self.adapter.options(options),
             context_lost,
+            steering: self.can_steer(),
         });
         self.send_queued();
     }

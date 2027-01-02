@@ -1,0 +1,17 @@
+[package]
+name = "nova-documents"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+nova-core.workspace = true
+nova-ocr.workspace = true
+# 以下都是纯 Rust。
+calamine = "0.41"
+csv = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# 试过的几个库里只有它能读出没有内嵌字体的日文。更新很快，锁定精确版本。
+pdf_oxide = { version = "=0.3.83", default-features = false, features = ["legacy-crypto", "rendering"] }
+roxmltree = "0.21"
+zip = { version = "8.6", default-features = false, features = ["deflate"] }

@@ -22,7 +22,6 @@ pub enum ChangesEvent {
     Accepted(String),
     /// 用户写完批注，要发给智能体。
     Comments(String),
-    Close,
 }
 
 struct Comment {
@@ -90,6 +89,12 @@ impl ChangesView {
 
     pub fn file_count(&self, cx: &App) -> usize {
         self.diff.read(cx).files().len()
+    }
+
+    /// 改过的文件，相对工作文件夹的路径。
+    pub fn paths(&self, cx: &App) -> Vec<String> {
+        let files = self.diff.read(cx).files();
+        files.iter().map(|file| file.path().to_string()).collect()
     }
 
     /// 增加和删除的行数。
@@ -489,14 +494,6 @@ impl ChangesView {
                     .disabled(locked)
                     .on_click(cx.listener(|this, _, _, cx| this.accept(cx)))
             }))
-            .child(
-                Button::new("close-changes")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Close)
-                    .tooltip(tr("关闭", "Close"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ChangesEvent::Close))),
-            )
     }
 }
 

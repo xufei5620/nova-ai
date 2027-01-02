@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 use nova_agents::{AgentKind, Prompt, SnapshotError, TurnEnd};
 use nova_core::{Attachment, tr};
+use nova_documents::Control;
 use nova_store::{AgentRecord, SessionSummary, Store};
 use nova_team::{
     Action, Applied, CheckedBy, Disk, Duty, EditRule, Keep, MergeOutcome, Status, Team, vendor,
@@ -27,8 +28,10 @@ use serde::{Deserialize, Serialize};
 use super::{KEY, MemberHost, disk, form::Form};
 use crate::{
     agent::{
-        AgentEventKind, AgentHost, AgentView, ChangesEvent, ChangesView, Restored, brand_icon,
+        AgentEventKind, AgentHost, AgentView, ChangesEvent, ChangesView, Downloaded, Downloads,
+        Restored, brand_icon,
     },
+    attachments::Source,
     composer::{Worker, composer, send_button, stop_button, worker_picker},
     reply_text::shown,
 };
@@ -132,6 +135,8 @@ pub struct TeamView {
     input: Entity<TextareaState>,
     hinted: bool,
     attachments: Vec<Attachment>,
+    /// 正在后台读取的文件数量，读完才能发。
+    reading: usize,
 }
 
 impl TeamView {
@@ -150,6 +155,7 @@ impl TeamView {
                 .placeholder(placeholder(false))
         });
         let changes = cx.new(|cx| ChangesView::new(cx).pending());
+        let downloads = Downloads::shared(&host, &store, cx);
         let subscriptions = vec![
             cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
@@ -163,9 +169,11 @@ impl TeamView {
                     }
                 }
                 ChangesEvent::Accepted(_) => {}
-                ChangesEvent::Close => {
-                    this.show_changes = false;
-                    cx.notify();
+            }),
+            // 在别处下载好一家，这里马上能选。
+            cx.subscribe(&downloads, |this, _, _: &Downloaded, cx| {
+                if this.saved.is_none() {
+                    this.check(cx);
                 }
             }),
         ];
@@ -190,6 +198,7 @@ impl TeamView {
             input,
             hinted: false,
             attachments: Vec::new(),
+            reading: 0,
         };
         this.check(cx);
         this
@@ -266,9 +275,30 @@ impl TeamView {
         cx.notify();
     }
 
+    /// 从单个 AI 改过来时带着的文件。副本里没有它们，所以把内容读进来。
+    pub fn add_files(&mut self, files: Vec<PathBuf>, cx: &mut Context<Self>) {
+        for path in files {
+            self.reading += 1;
+            cx.spawn(async move |this, cx| {
+                let load = async move { Source::File(path).load(Control::default()) };
+                let loaded = cx.background_spawn(load).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.reading -= 1;
+                    match loaded {
+                        Ok(attachment) => this.attachments.push(attachment),
+                        Err(error) => this.error = Some(error.into()),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
     pub fn has_draft(&self, cx: &App) -> bool {
         !self.input.read(cx).value().trim().is_empty()
-            || (self.saved.is_none() && !self.attachments.is_empty())
+            || (self.saved.is_none() && (self.reading > 0 || !self.attachments.is_empty()))
             || self.changes.read(cx).has_comments()
     }
 
@@ -285,7 +315,7 @@ impl TeamView {
     pub fn needs_user(&self, cx: &App) -> bool {
         self.members
             .values()
-            .any(|member| member.read(cx).needs_user())
+            .any(|member| member.read(cx).needs_user(cx))
     }
 
     /// 被删除：停下所有人，清掉副本和记录。
@@ -342,7 +372,7 @@ impl TeamView {
             Some(_) => self.can_change(),
             None => self.form.folder.is_some() && self.form.roster(cx).is_some(),
         };
-        !empty && possible && !crate::update::blocked(cx)
+        !empty && self.reading == 0 && possible && !crate::update::blocked(cx)
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -964,7 +994,7 @@ impl TeamView {
             Status::Running => (
                 member.as_ref().map_or_else(String::new, |member| {
                     let member = member.read(cx);
-                    match member.needs_user() {
+                    match member.needs_user(cx) {
                         true => tr("等你处理", "Needs you").into(),
                         false => member.activity(),
                     }
@@ -982,7 +1012,7 @@ impl TeamView {
         let reply = (run.status == Status::Done && run.duty.edits() && !run.reply.is_empty())
             .then(|| SharedString::from(shown(&run.reply).into_owned()));
         let can_skip = failed && run.duty != Duty::Plan;
-        let requests = member.filter(|member| member.read(cx).needs_user());
+        let requests = member.filter(|member| member.read(cx).needs_user(cx));
         let requests = requests.map(|member| {
             let cards = member.update(cx, |member, cx| member.render_requests(window, cx));
             // 每个成员的按钮编号一样，要用外层区分开。
@@ -1226,7 +1256,20 @@ impl TeamView {
 
     fn render_progress(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(saved) = &self.saved else {
-            return self.form.render(cx);
+            let error = self.error.clone();
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h_0().child(self.form.render(cx)))
+                .children(error.map(|error| {
+                    div()
+                        .px_4()
+                        .text_sm()
+                        .text_color(cx.theme().danger)
+                        .child(error)
+                }))
+                .into_any_element();
         };
         let (goal, count) = (saved.team.goal.clone(), saved.team.runs.len());
         let skipped = (!saved.skipped.is_empty()).then(|| {
@@ -1332,25 +1375,32 @@ impl TeamView {
                 .disabled(!self.can_send(cx))
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
-        let attached = (self.saved.is_none() && !self.attachments.is_empty()).then(|| {
-            let chips = self.attachments.iter().enumerate().map(|(index, item)| {
-                Button::new(("team-attachment", index))
-                    .small()
-                    .label(item.name.clone())
-                    .icon(IconName::Close)
-                    .tooltip(tr("去掉", "Remove"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.attachments.remove(index);
-                        cx.notify();
+        let attached = (self.saved.is_none() && (self.reading > 0 || !self.attachments.is_empty()))
+            .then(|| {
+                let chips = self.attachments.iter().enumerate().map(|(index, item)| {
+                    Button::new(("team-attachment", index))
+                        .small()
+                        .label(item.name.clone())
+                        .icon(IconName::Close)
+                        .tooltip(tr("去掉", "Remove"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.attachments.remove(index);
+                            cx.notify();
+                        }))
+                });
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(chips.collect::<Vec<_>>())
+                    .children((self.reading > 0).then(|| {
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr("正在读取文件…", "Reading files…"))
                     }))
+                    .into_any_element()
             });
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(chips.collect::<Vec<_>>())
-                .into_any_element()
-        });
         let input = Textarea::new(&self.input)
             .appearance(false)
             .aria_label(tr("任务", "Task"));
@@ -1360,6 +1410,7 @@ impl TeamView {
             .mx_auto()
             .p_4()
             .child(composer(
+                None,
                 attached,
                 input,
                 left.into_iter().collect(),

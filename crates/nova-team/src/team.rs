@@ -517,14 +517,18 @@ pub fn vendor(agent: &str, model: &str) -> Option<&'static str> {
         ("minimax", "minimax"),
     ];
     let model = model.to_lowercase();
-    if let Some((_, vendor)) = NAMES.iter().find(|(name, _)| model.contains(name)) {
-        return Some(vendor);
+    let mut named = NAMES.iter().filter(|(name, _)| model.contains(name));
+    if let Some((_, vendor)) = named.next() {
+        // 名字里有两家的，例如用一家的回答训练另一家的模型，不好说是哪家。
+        return named.all(|(_, other)| other == vendor).then_some(vendor);
     }
     // “默认模型”这类名字看不出来，只有工具本身是哪家的时候才能推断。
     (model.is_empty() || model == "default")
         .then_some(match agent {
             "claude" => Some("anthropic"),
             "codex" => Some("openai"),
+            "grok" => Some("xai"),
+            "deepseek" => Some("deepseek"),
             _ => None,
         })
         .flatten()
@@ -706,6 +710,8 @@ mod tests {
         assert_eq!(vendor("claude", "deepseek-v4"), Some("deepseek"));
         assert_eq!(vendor("codex", "gpt-5.6-sol"), Some("openai"));
         assert_eq!(vendor("codex", "mystery"), None);
+        assert_eq!(vendor("deepseek", "deepseek-r1-distill-qwen-32b"), None);
+        assert_eq!(vendor("grok", ""), Some("xai"));
         assert_eq!(vendor("nova", ""), None);
     }
 }
