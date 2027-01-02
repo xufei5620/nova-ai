@@ -3,7 +3,7 @@ name: Release
 # 推送 v0.2.0-beta.1 这样的标签发布测试版，v0.2.0 发布正式版。发布后已安装的程序会自动收到。
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]*"]
 
 concurrency:
   group: release

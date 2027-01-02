@@ -42,6 +42,18 @@ check() { # 文件 位置
   curl -fsSL --retry 5 --retry-all-errors "$PUBLIC_URL/$2" | cmp - "$1"
 }
 
+# 不发布版本，只试传一份签过名的样本，确认密钥、桶和下载地址都能用。
+if [[ $tag == verify-* ]]; then
+  printf '{"Tag":"%s"}\n' "$tag" >"$work/verify.json"
+  sign "$work/key" verify "$work/verify.json" >"$work/verify.json.sig"
+  for file in verify.json verify.json.sig; do
+    put "$work/$file" "$tag/$file" no-cache
+    check "$work/$file" "$tag/$file"
+  done
+  echo "$SITE 试传成功：$PUBLIC_URL/$tag/verify.json"
+  exit
+fi
+
 gh release download "$tag" --dir "$work/files"
 gh release download feed --pattern 'releases.*.json' --dir "$work/feed"
 for file in "$work"/files/*; do
