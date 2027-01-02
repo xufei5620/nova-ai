@@ -14,6 +14,7 @@ mod figures;
 mod handoff;
 mod hotkey;
 mod language;
+mod links;
 mod messages_view;
 mod model;
 mod model_menu;

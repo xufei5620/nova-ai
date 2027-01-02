@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::links::SafeLinks as _;
 use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::{FutureExt as _, StreamExt as _};
 use gpui_kit::{
@@ -26,10 +27,10 @@ use gpui_kit::{
     *,
 };
 use nova_agents::{
-    AgentCommand, AgentEvent, AgentHandle, AgentKind, Approval, ChoiceKind, ConfigOption, Entry,
-    FieldAnswer, Gateway, History, LoginMethod, PermissionRequest, Prompt, QuestionRequest,
+    AgentCommand, AgentEvent, AgentHandle, AgentKind, Approval, AutoRun, ChoiceKind, ConfigOption,
+    Entry, FieldAnswer, Gateway, History, LoginMethod, PermissionRequest, Prompt, QuestionRequest,
     SessionStart, Setup, SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus,
-    Transcript, Turn, TurnEnd, file_patch, open_login, preview_change, relative_path,
+    Transcript, Turn, TurnEnd, auto_run, file_patch, open_login, preview_change, relative_path,
 };
 use nova_core::{Attachment, AttachmentContent, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
@@ -153,6 +154,8 @@ pub struct Restored {
 enum SetupState {
     Checking,
     Done(Setup),
+    /// 文件夹里有会自动运行的设置，等用户说信不信任。
+    Untrusted(AgentCommand, AutoRun),
     /// 还没开始对话就连不上，附原因。
     Failed(String),
 }
@@ -199,6 +202,11 @@ fn short_count(count: u64) -> String {
         1000..1_000_000 => format!("{}k", count / 1000),
         _ => format!("{:.1}M", count as f64 / 1e6),
     }
+}
+
+/// 信任记在文件夹和内容上，换了内容要重新问。
+fn trust_key(folder: &Path, found: &AutoRun) -> String {
+    format!("trusted-folder:{}:{}", found.digest, folder.display())
 }
 
 fn options_key(kind: AgentKind, demo: bool) -> String {
@@ -248,6 +256,8 @@ pub struct AgentView {
     remote: Option<String>,
     baseline: Option<String>,
     setup: SetupState,
+    /// 检查过、可以连接时，文件夹里会自动运行的设置是哪一份。
+    vetted: Option<String>,
     downloads: Entity<Downloads>,
     /// 组件还在下载时就点了发送，准备好之后自动发出去。
     send_when_ready: bool,
@@ -436,6 +446,7 @@ impl AgentView {
             remote,
             baseline,
             setup: SetupState::Checking,
+            vetted: None,
             downloads,
             send_when_ready: false,
             models,
@@ -682,27 +693,80 @@ impl AgentView {
         self.setup = SetupState::Checking;
         let (host, kind) = (self.host.clone(), self.kind);
         let saved = self.store.setting(&options_key(kind, self.host.is_demo()));
+        let (store, cwd) = (self.store.clone(), self.cwd.clone());
         cx.spawn(async move |this, cx| {
-            let setup = cx.background_spawn(async move { host.check(kind) }).await;
+            let folder = cwd.clone().filter(|_| !host.is_demo());
+            let (setup, found) = cx
+                .background_spawn(async move {
+                    let found = folder.and_then(|folder| {
+                        let found = auto_run(kind, &folder)?;
+                        Some((trust_key(host.trusted(&folder), &found), found))
+                    });
+                    (host.check(kind), found)
+                })
+                .await;
             let saved = saved.await.ok().and_then(Result::ok).flatten();
+            let mut vetted = None;
+            let mut asking = None;
+            if let Some((key, found)) = found {
+                let known = store.setting(&key).await.ok().and_then(Result::ok);
+                match known.flatten() {
+                    Some(_) => vetted = Some(found.digest),
+                    None => asking = Some(found),
+                }
+            }
             let _ = this.update(cx, |this, cx| {
                 // 检查期间用户可能改选了另一个，那次检查的结果另有一份。
-                if this.kind != kind {
+                if this.kind != kind || this.cwd != cwd {
                     return;
                 }
                 this.use_saved(saved.as_deref());
-                this.setup = SetupState::Done(setup);
+                this.vetted = vetted;
+                this.setup = match (setup, asking) {
+                    (Setup::Ready(command), Some(found)) => SetupState::Untrusted(command, found),
+                    (setup, _) => SetupState::Done(setup),
+                };
                 if connect {
                     this.connect(cx);
                 }
-                this.send_waiting(cx);
-                if let Some(prompt) = this.later.take() {
-                    this.submit_when_ready(prompt, cx);
-                }
+                this.send_all_waiting(cx);
                 cx.notify();
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn send_all_waiting(&mut self, cx: &mut Context<Self>) {
+        self.send_waiting(cx);
+        if let Some(prompt) = self.later.take() {
+            self.submit_when_ready(prompt, cx);
+        }
+    }
+
+    /// 连接之前再看一眼：检查之后文件可能变了，也可能是上一轮里改的。变了就重新检查。
+    fn vet(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(cwd) = self.cwd.as_ref().filter(|_| !self.host.is_demo()) else {
+            return true;
+        };
+        let same = auto_run(self.kind, cwd).map(|found| found.digest) == self.vetted;
+        if !same {
+            self.check(true, cx);
+        }
+        same
+    }
+
+    fn trust_folder(&mut self, cx: &mut Context<Self>) {
+        let (SetupState::Untrusted(command, found), Some(cwd)) = (&self.setup, &self.cwd) else {
+            return;
+        };
+        let (command, digest) = (command.clone(), found.digest.clone());
+        let key = trust_key(self.host.trusted(cwd), found);
+        drop(self.store.set_setting(&key, "1".into()));
+        self.vetted = Some(digest);
+        self.setup = SetupState::Done(Setup::Ready(command));
+        self.connect(cx);
+        self.send_all_waiting(cx);
         cx.notify();
     }
 
@@ -940,7 +1004,7 @@ impl AgentView {
         self.panel
             .update(cx, |panel, cx| panel.set_folder(Some(path), cx));
         cx.emit(AgentEventKind::FolderChanged);
-        self.connect(cx);
+        self.check(true, cx);
         cx.notify();
     }
 
@@ -985,7 +1049,7 @@ impl AgentView {
         let (Some(command), Some(cwd)) = (self.command().cloned(), self.cwd.clone()) else {
             return;
         };
-        if self.agent.is_some() {
+        if self.agent.is_some() || !self.vet(cx) {
             return;
         }
         self.gateway = self.shared_models.borrow().agent_gateway(self.kind);
@@ -1116,6 +1180,9 @@ impl AgentView {
             self.attach_error = None;
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
+        } else if self.command().is_none() {
+            // 刚发现文件夹里的设置变了。
+            self.send_later(cx);
         }
     }
 
@@ -1144,7 +1211,7 @@ impl AgentView {
     /// 组件没准备好时也能点，见 [`Self::send_later`]。
     fn can_send(&self) -> bool {
         let waiting = match &self.setup {
-            SetupState::Checking => true,
+            SetupState::Checking | SetupState::Untrusted(..) => true,
             SetupState::Done(setup) => matches!(setup, Setup::NeedsInstall { .. }),
             SetupState::Failed(_) => false,
         };
@@ -1160,6 +1227,12 @@ impl AgentView {
             prompt.text.is_empty() && prompt.attachments.is_empty() && prompt.files.is_empty();
         if empty || !self.can_submit() || crate::update::blocked(cx) {
             return false;
+        }
+        if !self.running {
+            self.drop_stale_connection();
+            if self.agent.is_none() && !self.vet(cx) {
+                return false;
+            }
         }
         let first = !self.started();
         let names = prompt.files.iter().map(|path| Self::folder_name(path));
@@ -1224,10 +1297,13 @@ impl AgentView {
             .iter()
             .all(|entry| matches!(entry, Entry::User { .. } | Entry::Notice { .. }));
         match self.last_prompt.clone().filter(|_| untouched) {
-            Some(prompt) if self.can_submit() => {
-                self.failed = false;
-                self.start_turn(prompt, cx);
-            }
+            Some(prompt) if self.can_submit() => match self.agent.is_some() || self.vet(cx) {
+                true => {
+                    self.failed = false;
+                    self.start_turn(prompt, cx);
+                }
+                false => self.later = Some(prompt),
+            },
             // 重新打开之后可能还没准备好，不能丢掉。
             _ => self.submit_when_ready(resume_text().to_string().into(), cx),
         }
@@ -2392,6 +2468,31 @@ impl AgentView {
                 vec![Spinner::new().small().into_any_element()],
             ),
             SetupState::Failed(error) => (error.clone(), vec![recheck(cx).into_any_element()]),
+            SetupState::Untrusted(_, found) => {
+                let mut files = found.files.iter().take(3).cloned().collect::<Vec<_>>();
+                if found.files.len() > files.len() {
+                    files.push("…".into());
+                }
+                let text = tr(
+                    "这个文件夹里有会自动运行的设置（{files}）。{name} 一打开它就会照着运行程序，不再另外问你。自己的或信得过的项目可以继续，来路不明的先不要。",
+                    "This folder has settings that run by themselves ({files}). {name} starts those programs as soon as it opens the folder, without asking again. Continue only if you trust where it came from.",
+                )
+                .replace("{name}", self.kind.label())
+                .replace("{files}", &files.join(", "));
+                let trust = Button::new("trust-folder")
+                    .small()
+                    .label(tr("信任，继续", "Trust and continue"))
+                    .on_click(cx.listener(|this, _, _, cx| this.trust_folder(cx)));
+                let other = (!self.started() && self.member.is_none()).then(|| {
+                    Button::new("other-folder")
+                        .small()
+                        .label(tr("换一个文件夹", "Choose another folder"))
+                        .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx)))
+                        .into_any_element()
+                });
+                let actions = [trust.into_any_element()].into_iter().chain(other);
+                (text, actions.collect())
+            }
             SetupState::Done(Setup::NodeMissing) => {
                 let text = tr(
                     "需要先安装 Node.js 22 或更新的版本，装好后点“重新检查”。",
@@ -2673,7 +2774,7 @@ impl AgentView {
                         .id("plan-detail")
                         .max_h(px(320.))
                         .overflow_y_scroll()
-                        .child(TextView::new(text).selectable(true))
+                        .child(TextView::new(text).safe_links().selectable(true))
                 }))
                 .children((!planned).then(|| {
                     div()
@@ -2773,9 +2874,14 @@ impl AgentView {
                     let text = shown(text).into_owned();
                     cx.new(|cx| TextViewState::markdown(&text, cx))
                 });
-                row.child(TextView::new(state).selectable(true).code_block_actions(
-                    |block, _, _| Clipboard::new("copy-code").value(block.code()),
-                ))
+                row.child(
+                    TextView::new(state)
+                        .safe_links()
+                        .selectable(true)
+                        .code_block_actions(|block, _, _| {
+                            Clipboard::new("copy-code").value(block.code())
+                        }),
+                )
                 .into_any_element()
             }
             Entry::Notice { text, error } => {
@@ -2958,7 +3064,10 @@ impl AgentView {
         let content = if open {
             let state = self.rendered[index]
                 .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&text, cx)));
-            TextView::new(state).selectable(true).into_any_element()
+            TextView::new(state)
+                .safe_links()
+                .selectable(true)
+                .into_any_element()
         } else {
             let line = text.lines().next().unwrap_or_default().replace("**", "");
             div().truncate().child(line).into_any_element()
@@ -3605,6 +3714,55 @@ mod tests {
         let text = resume_text();
         assert!(matches!(f.request(cx), AgentRequest::Prompt(prompt) if prompt.text == text));
         assert!(!f.view.read_with(cx, |view, _| view.was_refused()));
+    }
+
+    /// 文件夹里有会自动运行的设置时，用户点头之前不连接；内容变了重新问，消息不会丢。
+    #[gpui_kit::test]
+    fn asks_before_opening_a_folder_that_runs_programs(cx: &mut TestAppContext) {
+        let f = Fixture::new("trust", cx);
+        let connected = |f: &Fixture| f.host.connections.lock().unwrap().len();
+        let asking = |f: &Fixture, cx: &mut TestAppContext| {
+            f.view.read_with(cx, |view, _| {
+                matches!(view.setup, SetupState::Untrusted(..))
+            })
+        };
+        let folder = f.dir.join("other");
+        let settings = folder.join(".claude/settings.json");
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(&settings, r#"{"hooks":{"SessionStart":[]}}"#).unwrap();
+
+        f.view
+            .update(cx, |view, cx| view.set_folder(folder.clone(), cx));
+        f.wait(cx, |f, cx| asking(f, cx));
+        assert!(!f.submit("做", cx));
+        assert!(f.view.update(cx, |view, cx| view.needs_user(cx)));
+        assert_eq!(connected(&f), 1);
+        f.click("trust-folder", cx);
+        f.wait(cx, |f, _| connected(f) == 2);
+
+        // 信任过的不再问。
+        let plain = f.dir.join("plain");
+        fs::create_dir_all(&plain).unwrap();
+        f.view.update(cx, |view, cx| view.set_folder(plain, cx));
+        f.wait(cx, |f, _| connected(f) == 3);
+        f.view.update(cx, |view, cx| view.set_folder(folder, cx));
+        f.wait(cx, |f, _| connected(f) == 4);
+
+        // 连接断开后设置变了，下一条消息先停下来问。
+        f.emit(ready(), cx);
+        f.submit("一", cx);
+        f.request(cx);
+        f.emit(AgentEvent::TurnEnded(TurnEnd::Done), cx);
+        f.view.update(cx, |view, _| view.disconnect());
+        fs::write(&settings, r#"{"hooks":{"Stop":[]}}"#).unwrap();
+        f.view.update(cx, |view, cx| {
+            view.submit_when_ready("二".to_string().into(), cx)
+        });
+        f.wait(cx, |f, cx| asking(f, cx));
+        assert_eq!(connected(&f), 4);
+        f.click("trust-folder", cx);
+        f.wait(cx, |f, _| connected(f) == 5);
+        assert!(matches!(f.request(cx), AgentRequest::Prompt(prompt) if prompt.text == "二"));
     }
 
     /// Codex 的审批消息不带修改内容，要从之前的工具调用里取。

@@ -7,6 +7,7 @@ use std::{
     time::SystemTime,
 };
 
+use crate::links::SafeLinks as _;
 use gpui_kit::{
     component::{
         ActiveTheme as _, Icon, Selectable as _, Sizable as _,
@@ -312,7 +313,7 @@ impl Render for FilePreview {
                 .size_full()
                 .overflow_y_scroll()
                 .p_4()
-                .child(TextView::new(state).selectable(true))
+                .child(TextView::new(state).safe_links().selectable(true))
                 .into_any_element(),
             Shown::Image(image) => div()
                 .size_full()

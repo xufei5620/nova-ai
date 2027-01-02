@@ -31,6 +31,7 @@ use nova_core::{
 use nova_documents::Control;
 use nova_store::{Project, SessionSummary, Store};
 
+use crate::links::SafeLinks as _;
 use crate::{
     agent::Downloads,
     attachments::{ImageCache, Source, card, from_clipboard},
@@ -1523,6 +1524,7 @@ impl ChatView {
             .children(reasoning)
             .child(
                 TextView::new(&text)
+                    .safe_links()
                     .selectable(true)
                     .code_block_actions(|block, _, _| {
                         Clipboard::new("copy-code").value(block.code())

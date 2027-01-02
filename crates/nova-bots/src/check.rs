@@ -101,6 +101,7 @@ pub(crate) async fn answer(
     };
     let (result, text) = join(work, listen).await;
     result?;
+    checking.keep_links(&text, tx);
     let sources = Sources::new(&checking);
     if let Some(quotes) = sources.verify(&text) {
         card(tx, QUOTES_CARD, &quotes);

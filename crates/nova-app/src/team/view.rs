@@ -4,6 +4,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::links::SafeLinks as _;
 use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -706,6 +707,7 @@ impl TeamView {
             false => EditRule::Refuse,
         };
         let host = Arc::new(MemberHost {
+            folder: self.form.folder.clone()?,
             inner: self.host.clone(),
             store: self.host.snapshots().join(&self.id),
         });
@@ -1075,7 +1077,7 @@ impl TeamView {
                         .text_sm()
                         .max_h(px(200.))
                         .overflow_hidden()
-                        .child(TextView::markdown(("team-reply", index), reply))
+                        .child(TextView::markdown(("team-reply", index), reply).safe_links())
                 }))
                 .children(requests)
                 .when(failed, |this| {

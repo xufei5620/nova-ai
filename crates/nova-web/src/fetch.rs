@@ -18,6 +18,8 @@ use tokio::time::timeout;
 
 /// 打开一个网页最多等这么久，包括跳转。
 const LIMIT: Duration = Duration::from_secs(25);
+/// 走代理时先查一下域名，最多等这么久。
+const LOOKUP: Duration = Duration::from_secs(2);
 /// 再大的多半不是文章。
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 6;
@@ -105,6 +107,20 @@ impl Resolve for PublicOnly {
     }
 }
 
+/// 走代理时由代理去查域名，代理又常常就在这台电脑上，所以指向内网的域名它也能打开。
+/// 先自己查一遍：查到内网就不去；查不到很正常（所以才用代理），照常交给代理。
+async fn leads_inside(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+    let found = timeout(LOOKUP, tokio::net::lookup_host((host, port))).await;
+    let Ok(Ok(mut found)) = found else {
+        return false;
+    };
+    found.any(|addr| !is_public_ip(addr.ip()))
+}
+
 fn client(url: &Url, local: bool) -> Result<Client, String> {
     let builder = Client::builder()
         .user_agent(AGENT)
@@ -132,6 +148,9 @@ pub(crate) async fn fetch(url: Url, local: bool) -> Result<Fetched, String> {
 async fn follow(mut url: Url, local: bool) -> Result<Fetched, String> {
     for _ in 0..=MAX_REDIRECTS {
         if !local && !is_public(&url) {
+            return Err("only public websites can be opened".into());
+        }
+        if !local && system_proxy(&url).is_some() && leads_inside(&url).await {
             return Err("only public websites can be opened".into());
         }
         let request = client(&url, local)?
@@ -221,5 +240,14 @@ mod tests {
         let found =
             nova_providers::runtime().block_on(PublicOnly.resolve("localhost".parse().unwrap()));
         assert!(found.is_err());
+        // 走代理时也一样；查不到的交给代理。
+        for (url, inside) in [
+            ("http://localhost/", true),
+            ("http://nothing.invalid/", false),
+        ] {
+            let url = Url::parse(url).unwrap();
+            let found = nova_providers::runtime().block_on(leads_inside(&url));
+            assert_eq!(found, inside, "{url}");
+        }
     }
 }

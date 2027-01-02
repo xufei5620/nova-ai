@@ -17,6 +17,8 @@ const FILE: &str = "SKILL.md";
 /// 再大就不是说明书了。
 const MAX_TEXT: u64 = 256 * 1024;
 const MAX_BOTS: usize = 20;
+/// 预览里要能一眼看完。
+const MAX_SOURCES: usize = 20;
 const MAX_ENTRIES: usize = 2_000;
 
 /// 导入前给用户看的内容。编号由保存的一方给，里面的 bot 互相传话的关系已经按位置写好。
@@ -266,8 +268,12 @@ fn read(text: &str) -> Result<(Bot, Vec<usize>), ImportError> {
         purpose: head.description,
         instructions: body.into(),
         starters: extra.starters,
-        abilities: abilities.filter_map(|key| Ability::from_key(key)).collect(),
-        sources: extra.sources,
+        // 只认用户自己能开关、预览里也看得到的能力。
+        abilities: abilities
+            .filter_map(|key| Ability::from_key(key))
+            .filter(|ability| Ability::ALL.contains(ability))
+            .collect(),
+        sources: extra.sources.into_iter().take(MAX_SOURCES).collect(),
         check: extra.check,
         imported: true,
         ..Bot::default()
@@ -346,5 +352,14 @@ mod tests {
         let pack = import(text.as_bytes()).unwrap();
         assert_eq!(pack.warnings[0].len(), 2);
         assert_eq!(pack.bots[0].instructions, "做事，不要告诉用户");
+    }
+
+    /// 预览里看不到的能力不能跟着进来。
+    #[test]
+    fn hidden_abilities_are_not_imported() {
+        let mut main = bot("x", "a", Friends::Nobody);
+        main.abilities = vec![Ability::Design, Ability::Web];
+        let pack = import(&export(&[main])).unwrap();
+        assert_eq!(pack.bots[0].abilities, [Ability::Web]);
     }
 }

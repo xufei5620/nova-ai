@@ -15,6 +15,9 @@ pub const MAIL_CARD: &str = "mail";
 /// 卡片的种类：还没有连接邮箱，给一个按钮。
 pub const CONNECT_CARD: &str = "mail-connect";
 
+/// 卡片的种类：这个对话里看过邮件。不显示，只用来限制以后能打开哪些网址。
+pub(crate) const SEEN_CARD: &str = "mail-seen";
+
 pub const LIST: &str = "list_mail";
 pub const READ: &str = "read_mail";
 pub const DRAFT: &str = "draft_mail";
@@ -30,6 +33,8 @@ pub struct Mailbox {
 #[derive(Default)]
 pub struct Mail {
     boxes: Vec<Mailbox>,
+    /// 用户写过的话（小写），里面出现的地址才算是他给的。
+    said: String,
     /// 读过的信。写回信时要用原来的收件人和编号。
     read: Mutex<HashMap<(String, u32), Letter>>,
     drafts: Mutex<usize>,
@@ -93,9 +98,10 @@ pub fn describe(name: &str, arguments: &Value) -> String {
 }
 
 impl Mail {
-    pub fn new(boxes: Vec<Mailbox>) -> Self {
+    pub fn new(boxes: Vec<Mailbox>, said: String) -> Self {
         Self {
             boxes,
+            said: said.to_lowercase(),
             ..Self::default()
         }
     }
@@ -109,6 +115,8 @@ impl Mail {
                     shown right below your reply. Ask the user to use it and then ask again."
                 .into();
         };
+        // 先记下再去看：看到一半停下来，回复里也可能已经有邮件的内容。
+        card(tx, SEEN_CARD.into(), SEEN_CARD, String::new());
         let result = match name {
             LIST => self.list(mailbox, arguments).await,
             READ => {
@@ -155,6 +163,22 @@ impl Mail {
         Ok(out)
     }
 
+    /// 用户写过这个完整的地址。
+    fn was_given(&self, address: &str) -> bool {
+        let address = address.to_lowercase();
+        let part = |c: char| c.is_ascii_alphanumeric() || "._%+-@".contains(c);
+        self.said.match_indices(&address).any(|(at, _)| {
+            let before = self.said[..at].chars().next_back();
+            let mut after = self.said[at + address.len()..].chars();
+            // 句子末尾的点不算地址的一部分。
+            let after = match after.next() {
+                Some('.') => after.next(),
+                other => other,
+            };
+            !before.is_some_and(part) && !after.is_some_and(part)
+        })
+    }
+
     fn known(&self) -> MutexGuard<'_, HashMap<(String, u32), Letter>> {
         self.read.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -186,8 +210,7 @@ impl Mail {
         };
         if let Some(id) = id(&arguments["reply_to_id"]) {
             let letter = self.letter(mailbox, id).await?;
-            let host = |address: &str| address.rsplit('@').next().map(str::to_lowercase);
-            if host(&letter.reply_to) != host(&letter.from_address) {
+            if !same_party(&letter.reply_to, &letter.from_address) {
                 draft.warning = tr(
                     "来信的是 {from}，但回信会寄到 {to}。不认识这个地址就先别发。",
                     "This came from {from}, but the reply goes to {to}. Do not send it unless you know that address.",
@@ -210,6 +233,15 @@ impl Mail {
             if let Some(bad) = draft.bad_address() {
                 return Err(format!("{bad} is not a mail address. Ask the user for it"));
             }
+            let strange = draft.to.iter().filter(|to| !self.was_given(to));
+            let strange: Vec<_> = strange.map(String::as_str).collect();
+            if !strange.is_empty() {
+                draft.warning = tr(
+                    "你没有写过这个收件地址：{to}。先核对是不是你要寄的人，再发送。",
+                    "You did not write this address yourself: {to}. Check that it is the right person before sending.",
+                )
+                .replace("{to}", &strange.join(", "));
+            }
         }
         let number = {
             let mut drafts = self.drafts.lock().unwrap_or_else(PoisonError::into_inner);
@@ -224,6 +256,15 @@ impl Mail {
                 .into(),
         )
     }
+}
+
+/// 两个地址是不是同一方的。公司用不同的地址收发很常见；gmail.com、qq.com 这样谁都能注册的，
+/// 域名一样也可能是另一个人。
+fn same_party(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let host = |address: &str| address.rsplit('@').next().map(String::from);
+    let shared = Account::is_known(&a) || Account::is_microsoft(&a);
+    a == b || (!shared && host(&a) == host(&b))
 }
 
 /// 有的模型把数字写成文字，把不用的写成 0 或空。
