@@ -65,6 +65,8 @@ pub enum ChatEvent {
     UseDirect {
         drawing: bool,
     },
+    /// 还没有能用的模型，用户要去设置里填。
+    OpenSettings,
     /// 第一次问答后起好了标题。`from` 是之前自动取的标题。
     Titled {
         id: String,
@@ -1190,6 +1192,15 @@ impl ChatView {
                 .gap_1()
                 .when(!message.text.is_empty(), |this| {
                     this.child(Clipboard::new(("copy", index)).value(message.text.clone()))
+                })
+                .when(last && !drawing && model.is_none(), |this| {
+                    this.child(
+                        Button::new("set-up-model")
+                            .primary()
+                            .small()
+                            .label(tr("去设置模型", "Set up a model"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::OpenSettings))),
+                    )
                 })
                 .when(last, |this| {
                     this.child(
