@@ -27,6 +27,15 @@ pub struct AccountError {
 }
 
 impl AccountError {
+    /// 还没发给服务就发现填得不对。
+    pub fn unfilled(message: &str) -> Self {
+        Self {
+            code: String::new(),
+            message: message.into(),
+            proxy: false,
+        }
+    }
+
     /// 登录已失效或账号被停用，要重新登录。
     pub fn signed_out(&self) -> bool {
         matches!(self.code.as_str(), "signed_out" | "account_disabled")

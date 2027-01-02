@@ -118,13 +118,13 @@ impl Route {
         let Some((host, port)) = &self.proxy else {
             return if self.direct {
                 tr(
-                    "直连连不上模型服务。请检查网络和接口地址，或者在设置里改回跟随系统代理",
-                    "Cannot reach the service directly. Check your network and the API address, or switch back to the system proxy in Settings",
+                    "直连连不上服务。请检查网络，或者在设置里改回跟随系统代理。接口地址是自己填的，也请核对一下",
+                    "Cannot reach the service directly. Check your network, or switch back to the system proxy in Settings. If you typed the API address yourself, check it too",
                 )
             } else {
                 tr(
-                    "连不上模型服务，请检查网络和接口地址",
-                    "Cannot reach the service. Check your network and the API address",
+                    "连不上服务，请检查网络。接口地址是自己填的，也请核对一下",
+                    "Cannot reach the service. Check your network. If you typed the API address yourself, check it too",
                 )
             }
             .into();
@@ -132,7 +132,7 @@ impl Route {
         let probe = timeout(PROBE_TIMEOUT, TcpStream::connect((host.as_str(), *port))).await;
         let reason = if matches!(probe, Ok(Ok(_))) {
             tr(
-                "VPN 或代理软件开着，但通过它连不到模型服务，可能是它的线路不通",
+                "VPN 或代理软件开着，但通过它连不到服务，可能是它的线路不通",
                 "Your VPN or proxy is running but cannot reach the service. Its connection may be down",
             )
             .to_string()
@@ -214,7 +214,7 @@ mod tests {
             route.explain(error).await
         });
         assert!(
-            !error.proxy && error.reason.contains("连不上模型服务"),
+            !error.proxy && error.reason.contains("连不上服务"),
             "{error:?}"
         );
     }

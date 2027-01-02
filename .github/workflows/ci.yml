@@ -37,6 +37,14 @@ jobs:
       - run: cargo build --release --locked -p nova-app
         env:
           NOVA_SERVICE_URL: ${{ vars.NOVA_SERVICE_URL }}
+      - name: Check that the account service is built in
+        if: vars.NOVA_SERVICE_URL != ''
+        shell: bash
+        env:
+          NOVA_SERVICE_URL: ${{ vars.NOVA_SERVICE_URL }}
+        run: |
+          grep -aqF "${NOVA_SERVICE_URL%% *}" target/release/nova-app.exe
+          echo "登录入口已编译进程序"
       - uses: actions/upload-artifact@v4
         with:
           name: nova-ai-windows-x64

@@ -146,6 +146,12 @@ impl AccountView {
         input.read(cx).value().trim().to_string()
     }
 
+    /// 该填的没填好，直接说明，不去问服务。
+    fn ask_for(&mut self, message: &str, cx: &mut Context<Self>) {
+        self.error = Some(AccountError::unfilled(message));
+        cx.notify();
+    }
+
     /// 等服务回答，出错时显示原因。
     fn wait<T: 'static>(
         &mut self,
@@ -184,7 +190,7 @@ impl AccountView {
         };
         let code = Self::text(&self.code, cx);
         if code.is_empty() {
-            return;
+            return self.ask_for(tr("请先填写验证码", "Enter the code first"), cx);
         }
         let invite = Self::text(&self.invite, cx);
         let invite = Some(invite).filter(|code| self.inviting && !code.is_empty());
@@ -208,8 +214,16 @@ impl AccountView {
             Some(email) => email.clone(),
             None => Self::text(&self.email, cx),
         };
-        if email.is_empty() {
-            return;
+        // 只挡住明显没填完的，其他的由服务判断。
+        let domain = email.split_once('@').filter(|(name, _)| !name.is_empty());
+        if !domain.is_some_and(|(_, domain)| domain.contains('.')) {
+            return self.ask_for(
+                tr(
+                    "请填写完整的邮箱，例如 name@example.com",
+                    "Enter a full email address, such as name@example.com",
+                ),
+                cx,
+            );
         }
         let work = self.account.read(cx).send_code(email.clone());
         self.wait(work, window, cx, move |this, (), window, cx| {
@@ -232,7 +246,7 @@ impl AccountView {
     fn enter_invite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let code = Self::text(&self.invite, cx);
         if code.is_empty() {
-            return;
+            return self.ask_for(tr("请先填写邀请码", "Enter the invite code first"), cx);
         }
         let work = self
             .account
@@ -250,7 +264,13 @@ impl AccountView {
                 let username = Self::text(&self.username, cx);
                 let password = self.password.read(cx).value().to_string();
                 if username.is_empty() || password.is_empty() {
-                    return;
+                    return self.ask_for(
+                        tr(
+                            "请先填写用户名和密码",
+                            "Enter the username and password first",
+                        ),
+                        cx,
+                    );
                 }
                 let work = self
                     .account
@@ -270,7 +290,7 @@ impl AccountView {
             Linking::Code { ticket } => {
                 let (ticket, code) = (ticket.clone(), Self::text(&self.code, cx));
                 if code.is_empty() {
-                    return;
+                    return self.ask_for(tr("请先填写验证码", "Enter the code first"), cx);
                 }
                 let work = self
                     .account
