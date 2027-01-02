@@ -128,6 +128,8 @@ struct Checked {
     report: Report,
     shown: Entity<TextViewState>,
     notes: Vec<String>,
+    /// 存到了哪里，或者为什么没存上。
+    saved: Option<String>,
 }
 
 enum Screen {
@@ -201,6 +203,11 @@ impl ResearchView {
             Screen::Figure(form) => form.read(cx).is_running(),
             _ => false,
         }
+    }
+
+    #[cfg(test)]
+    pub fn pretend_to_run(&mut self) {
+        self.screen = Screen::Reading("a.pdf".into());
     }
 
     /// 写好了但还没保存，关掉就没有了。
@@ -367,6 +374,7 @@ impl ResearchView {
             report,
             shown,
             notes,
+            saved: None,
         }))
     }
 
@@ -502,6 +510,37 @@ impl ResearchView {
                     Err(error) => format!("{}: {error}", tr("保存失败", "Could not save")),
                 });
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_check(&mut self, cx: &mut Context<Self>) {
+        let Screen::Checked(checked) = &self.screen else {
+            return;
+        };
+        let stem = std::path::Path::new(&checked.name).file_stem();
+        let stem = stem.unwrap_or_default().to_string_lossy();
+        let name = format!("{stem} {}.md", tr("检查结果", "findings"));
+        let text = checked.report.to_markdown();
+        let folder = dirs::document_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_default();
+        let picked = cx.prompt_for_new_path(&folder, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(path))) = picked.await else {
+                return;
+            };
+            let result = std::fs::write(&path, text);
+            let _ = this.update(cx, |this, cx| {
+                if let Screen::Checked(checked) = &mut this.screen {
+                    checked.saved = Some(match result {
+                        Ok(()) => tr("已保存到 {file}", "Saved to {file}")
+                            .replace("{file}", &path.display().to_string()),
+                        Err(error) => format!("{}: {error}", tr("保存失败", "Could not save")),
+                    });
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -812,7 +851,13 @@ impl ResearchView {
                 .selected(checked.report.pack == pack)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_pack(pack, cx)))
         });
-        let found = if checked.report.issues.is_empty() {
+        let found = if checked.report.references == 0 && checked.report.issues.is_empty() {
+            tr(
+                "没认出参考文献，引用没有核对。",
+                "No references were recognised, so citations were not checked.",
+            )
+            .to_string()
+        } else if checked.report.issues.is_empty() {
             tr("没有发现问题。", "No problems found.").to_string()
         } else {
             tr("发现 {n} 处要看一眼。", "{n} places need a look.")
@@ -847,7 +892,22 @@ impl ResearchView {
                     })
                     .child(div().flex().flex_wrap().gap_2().children(packs)),
             )
-            .child(div().font_semibold().child(SharedString::from(found)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().font_semibold().child(SharedString::from(found)))
+                    .child(
+                        Button::new("research-save-check")
+                            .small()
+                            .label(tr("保存检查结果", "Save the findings"))
+                            .on_click(cx.listener(|this, _, _, cx| this.save_check(cx))),
+                    ),
+            )
+            .children(checked.saved.clone().map(|saved| {
+                div().text_sm().text_color(muted).child(SharedString::from(saved))
+            }))
             .child(TextView::new(&checked.shown).safe_links().selectable(true))
     }
 }

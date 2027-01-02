@@ -291,3 +291,16 @@ fn reads_text_that_came_from_a_word_file() {
     assert_eq!(count(Kind::FigureNotMentioned), 1);
     assert_eq!(report.issues.len(), 9, "{:#?}", report.issues);
 }
+
+#[test]
+fn a_single_reference_counts_and_an_unreadable_list_is_explained() {
+    let text = "正文提到两篇[1][2]。\n参考文献\n[1] 张三 夜空笔记 2020\n";
+    let report = check(&Manuscript::from_text(text), None);
+    assert_eq!((report.references, report.citations), (1, 2));
+    assert!(!report.issues.is_empty(), "[2] 没有对应的条目");
+
+    let report = check(&Manuscript::from_text("正文。\n参考文献\n见附件\n"), None);
+    assert_eq!(report.references, 0);
+    let text = report.to_markdown();
+    assert!(text.contains("没认出下面的条目") || text.contains("no entries were recognised"));
+}

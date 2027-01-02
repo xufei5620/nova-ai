@@ -5,6 +5,8 @@ use std::{fs, path::Path};
 use nova_core::tr;
 use nova_documents::{Control, MAX_BYTES, is_document};
 
+use crate::attachments::should_be_document;
+
 /// 读出来的文件。
 pub struct Loaded {
     pub name: String,
@@ -21,7 +23,17 @@ pub struct Loaded {
 impl Loaded {
     /// 给 nova-harness 用的分页文档，出处会带页码。
     pub fn document(&self) -> Result<nova_harness::Document, String> {
-        nova_harness::Document::from_pages(self.pages.clone()).map_err(|error| error.to_string())
+        use nova_harness::ReadError;
+        nova_harness::Document::from_pages(self.pages.clone()).map_err(|error| match error {
+            // 扫描页已经认过字了，再说“可能是扫描件”没有帮助。
+            ReadError::Scanned { pages, unreadable } => tr(
+                "{pages} 页里有 {n} 页几乎没有文字，或者字认不清，没法讲解。请换一份更完整、更清楚的文件。",
+                "{n} of {pages} pages have almost no text, or text that cannot be recognized. Try a more complete or clearer file.",
+            )
+            .replace("{pages}", &pages.to_string())
+            .replace("{n}", &unreadable.to_string()),
+            error => error.to_string(),
+        })
     }
 
     pub fn text(&self) -> String {
@@ -68,6 +80,9 @@ pub fn read(path: &Path) -> Result<Loaded, String> {
     }
     let bytes = fs::read(path).map_err(|error| error.to_string())?;
     if !is_document(&bytes) {
+        if should_be_document(&name) {
+            return Err(nova_documents::ReadError::Unreadable.to_string());
+        }
         let text = String::from_utf8(bytes).map_err(|_| {
             tr(
                 "只支持 PDF、Word 和文本文件",

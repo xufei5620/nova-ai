@@ -22,6 +22,7 @@ mod reply_text;
 mod research;
 mod settings_view;
 mod side_panel;
+mod single;
 mod studio;
 mod team;
 mod theme;
@@ -60,6 +61,11 @@ fn main() {
     let alone = instances.as_ref().is_some_and(Instances::alone);
     // 安装程序会带参数启动本程序，处理完直接退出，所以要在打开窗口和数据库之前。
     let updater = nova_update::startup(alone);
+    // 更新后自动重开的那次不算，旧的可能还没退干净。
+    let minimized = std::env::args().any(|arg| arg == update::MINIMIZED);
+    if !minimized && instances.as_ref().is_some_and(single::shown_by_another) {
+        return;
+    }
     let (store, notice) = match open_store() {
         Ok(store) => (store, None),
         Err(error) => (
@@ -73,7 +79,6 @@ fn main() {
             )),
         ),
     };
-    let minimized = std::env::args().any(|arg| arg == update::MINIMIZED);
     gpui_kit::application()
         // 默认只带组件自己用的图标，用到别的图标会显示空白，所以带上全部。
         .with_assets(gpui_kit::assets::AllAssets)
@@ -108,7 +113,7 @@ fn main() {
             };
             let quit_store = store.clone();
             gpui_kit::open_window(options, cx, move |window, cx| {
-                window.set_window_title("Nova AI");
+                window.set_window_title(single::TITLE);
                 hotkey::listen(window.window_handle(), cx);
                 if minimized {
                     window.minimize_window();

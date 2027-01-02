@@ -1,6 +1,8 @@
 //! 放大看一个作品：保存、复制、圈出一块来改、做成视频、往后接。
 
-use gpui_kit::component::{Disableable as _, IconName, WindowExt as _, button::ButtonVariant};
+use gpui_kit::component::{
+    Disableable as _, IconName, WindowExt as _, button::ButtonVariant, notification::Notification,
+};
 
 use super::*;
 
@@ -120,7 +122,7 @@ impl Studio {
         .detach();
     }
 
-    fn copy(&mut self, work: &Work, cx: &mut Context<Self>) {
+    fn copy(&mut self, work: &Work, window: &mut Window, cx: &mut Context<Self>) {
         let Some(file) = self.works.read(cx).file(work) else {
             return;
         };
@@ -135,13 +137,15 @@ impl Studio {
             image.write_to(&mut png, image::ImageFormat::Png).ok()?;
             Some(png.into_inner())
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let png = read.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 match png {
                     Some(png) => {
                         let image = Image::from_bytes(ImageFormat::Png, png);
                         cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                        let copied = Notification::success(tr("复制好了", "Copied"));
+                        window.push_notification(copied, cx);
                     }
                     None => {
                         this.notice = Some(tr("没有复制成功", "Could not copy").into());
@@ -221,8 +225,9 @@ impl Studio {
             )
             .when(!video, |this| {
                 this.child(
-                    button("studio-copy", Lucide::Copy, tr("复制", "Copy"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.copy(&copy, cx))),
+                    button("studio-copy", Lucide::Copy, tr("复制", "Copy")).on_click(
+                        cx.listener(move |this, _, window, cx| this.copy(&copy, window, cx)),
+                    ),
                 )
                 .child(
                     button(

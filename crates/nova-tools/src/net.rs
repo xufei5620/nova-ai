@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use hyper_util::client::proxy::matcher::Matcher;
+use nova_core::tr;
 use reqwest::{StatusCode, blocking::Client, redirect::Policy};
 
 use crate::{Error, Options};
@@ -34,9 +35,23 @@ pub fn system_proxy(options: &Options, url: &str) -> Option<String> {
 
 /// 只说最里面的原因，外面几层是地址和重复的话。
 pub fn network(error: reqwest::Error) -> Error {
+    if error.is_timeout() {
+        return Error::Network(tr("等了很久没有回应", "No response for a long time").into());
+    }
     let mut reason: &dyn std::error::Error = &error;
     while let Some(source) = reason.source() {
         reason = source;
+    }
+    // 系统给的原因是英文加错误编号，多数人看不懂。
+    let system = reason
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|reason| reason.raw_os_error().is_some());
+    if error.is_connect() && (system || reason.to_string().contains("dns")) {
+        let plain = tr(
+            "连不上，请检查网络或代理",
+            "Cannot connect. Check the network or proxy",
+        );
+        return Error::Network(plain.into());
     }
     Error::Network(reason.to_string())
 }

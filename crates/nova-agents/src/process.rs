@@ -6,6 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use nova_core::tr;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use tokio::runtime::Runtime;
 
@@ -25,6 +26,16 @@ pub(crate) fn runtime() -> &'static Runtime {
 
 /// 启动适配器。结束时连同它启动的子进程一起结束。
 pub(crate) fn spawn(command: &AgentCommand, cwd: &Path) -> std::io::Result<Box<dyn ChildWrapper>> {
+    if !cwd.is_dir() {
+        return Err(std::io::Error::other(format!(
+            "{} ({})",
+            tr(
+                "找不到这个文件夹，可能已经改名、移走或删除",
+                "This folder cannot be found. It may have been renamed, moved or deleted",
+            ),
+            cwd.display()
+        )));
+    }
     let mut wrap = CommandWrap::with_new(&command.program, |process| {
         process
             .args(&command.args)

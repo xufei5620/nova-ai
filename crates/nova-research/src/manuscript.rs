@@ -212,7 +212,9 @@ fn entries(lines: &[(String, Option<usize>)]) -> (Vec<(usize, Option<String>, St
         .collect();
     let enough = |marked: &Regex| {
         let count = filled.iter().filter(|line| marked.is_match(line)).count();
-        count >= 2 && count * 4 >= filled.len()
+        // 只有一条时，要排在最前面才算。
+        let first = filled.first().is_some_and(|line| marked.is_match(line));
+        (count >= 2 || first) && count * 4 >= filled.len()
     };
     let in_sequence = {
         let mut next = 1u32;

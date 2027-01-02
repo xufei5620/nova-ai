@@ -118,6 +118,16 @@ impl Report {
                 )
             );
         }
+        if self.has_reference_list && self.references == 0 {
+            let _ = writeln!(
+                out,
+                "{}\n",
+                tr(
+                    "找到了“参考文献”这个标题，但没认出下面的条目，所以没有核对引用。请看看每条是不是单独一段。",
+                    "A \"References\" heading was found, but no entries were recognised below it, so citations were not checked. Check that each entry is its own paragraph.",
+                )
+            );
+        }
         let style = match self.style {
             Style::Numeric => tr("按编号引用", "numbered citations"),
             Style::Label => tr("按代号引用", "label citations"),

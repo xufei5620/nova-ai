@@ -117,10 +117,16 @@ fn read_file(path: &Path, name: &str, control: Control) -> Result<Attachment, St
     let io = |error: io::Error| error.to_string();
     let mut file = File::open(path).map_err(io)?;
     let size = file.metadata().map_err(io)?.len();
+    if size == 0 {
+        return Err(tr("这是空文件", "This file is empty").into());
+    }
     let mut bytes = Vec::new();
     let mut head = file.by_ref().take(HEAD_BYTES as u64);
     head.read_to_end(&mut bytes).map_err(io)?;
     let document = is_document(&bytes);
+    if !document && should_be_document(name) {
+        return Err(ReadError::Unreadable.to_string());
+    }
     let head = Attachment::from_bytes(name, bytes.clone()).map(|head| head.content);
     let image = matches!(head, Ok(AttachmentContent::Image(..)));
     if image && size > MAX_IMAGE_BYTES as u64 {
@@ -142,6 +148,15 @@ fn read_file(path: &Path, name: &str, control: Control) -> Result<Attachment, St
         name: name.into(),
         content: AttachmentContent::Document(document.map_err(|e| e.to_string())?.into()),
     })
+}
+
+/// 扩展名是文档，内容却不是，说明文件坏了。
+/// 旧的 .xls 不算：不少系统导出的其实是网页或文本，照样能读。
+pub fn should_be_document(name: &str) -> bool {
+    let name = name.to_lowercase();
+    [".pdf", ".docx", ".xlsx", ".pptx", ".doc", ".ppt"]
+        .iter()
+        .any(|extension| name.ends_with(extension))
 }
 
 fn is_table(name: &str) -> bool {
@@ -317,7 +332,26 @@ mod tests {
     use gpui_kit::{ClipboardItem, Image, ImageFormat};
     use nova_core::{AttachmentContent, ImageKind};
 
-    use super::from_clipboard;
+    use super::{Source, from_clipboard};
+
+    #[test]
+    fn broken_and_empty_files_are_refused() {
+        let dir = std::env::temp_dir().join(format!("nova-broken-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, content, accepted) in [
+            ("a.docx", "not a zip", false),
+            ("a.pdf", "", false),
+            ("a.txt", "", false),
+            ("a.txt", "文字", true),
+            ("a.xls", "<table></table>", true),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, content).unwrap();
+            let read = Source::File(path).load(Default::default());
+            assert_eq!(read.is_ok(), accepted, "{name} {content}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn pasted_screenshots_become_png() {

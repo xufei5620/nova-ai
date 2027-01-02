@@ -96,6 +96,8 @@ pub struct Workspace {
     /// 从项目里新建、还没发过消息的会话，和它们的项目。
     planned: HashMap<String, String>,
     notice: Option<SharedString>,
+    /// 已经问过“现在关闭吗”，还没回答。
+    asked_to_close: bool,
 }
 
 impl Workspace {
@@ -211,6 +213,7 @@ impl Workspace {
             sidebar: Sidebar::default(),
             planned: HashMap::new(),
             notice: notice.map(Into::into),
+            asked_to_close: false,
         };
         let workspace = cx.weak_entity();
         let models = Self::model_menu(&this.models, cx);
@@ -224,6 +227,12 @@ impl Workspace {
         this.new_chat(window, cx);
         this.load_sessions(cx);
         window_place::remember(this.store.clone(), window, cx);
+        let workspace = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            workspace
+                .update(cx, |this, cx| this.may_close(window, cx))
+                .unwrap_or(true)
+        });
         this.cancel_selection_on_escape(cx);
         Downloads::shared(&this.agent_host, &this.store, cx)
             .update(cx, |downloads, cx| downloads.prepare_ahead(cx));
@@ -330,6 +339,52 @@ impl Workspace {
             || self.teams.values().any(|team| team.read(cx).has_draft(cx))
             || self.research.read(cx).has_unsaved()
             || self.bots_view.read(cx).has_unsaved(cx)
+    }
+
+    /// 关窗口之前。花过额度又没法接着做的事，关掉就白费了，先问一句。
+    fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let research = self.research.read(cx);
+        let description = if research.is_running(cx) {
+            tr(
+                "论文还没处理完。现在关掉会停下来，已经用掉的额度不会退回。",
+                "The paper is still being processed. Closing now stops it, and credit already used is not returned.",
+            )
+        } else if research.has_unsaved() {
+            tr(
+                "写好的论文讲解还没保存，关掉就没有了。",
+                "The paper explanation has not been saved and will be lost.",
+            )
+        } else if self.bots_view.read(cx).has_unsaved(cx) {
+            tr(
+                "bot 的修改还没保存，关掉就没有了。",
+                "Changes to the bot have not been saved and will be lost.",
+            )
+        } else {
+            return true;
+        };
+        // 已经问过一次还点关闭，就是真的要关。
+        if std::mem::replace(&mut self.asked_to_close, true) {
+            return true;
+        }
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title(tr("现在关闭 Nova AI？", "Close Nova AI now?"))
+                .description(description)
+                .show_cancel(true)
+                .cancel_text(tr("先不关", "Keep it open"))
+                .ok_text(tr("仍然关闭", "Close anyway"))
+                .on_cancel(move |_, _, cx| {
+                    let _ = this.update(cx, |this, _| this.asked_to_close = false);
+                    true
+                })
+                .on_ok(|_, window, _| {
+                    window.remove_window();
+                    true
+                })
+        });
+        false
     }
 
     fn restart_to_update(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -715,6 +770,9 @@ impl Workspace {
         let plain = self.chats.iter();
         let plain = plain.filter(|(_, chat)| chat.read(cx).bot_id().is_none());
         if let Some(id) = self.unused(plain.map(|(id, _)| id)) {
+            if let Some(chat) = self.chats.get(&id) {
+                chat.update(cx, |chat, cx| chat.forget_error(cx));
+            }
             self.activate(id, window, cx);
             self.plan_project(None, cx);
             return;
@@ -1547,6 +1605,27 @@ mod tests {
             })
         })
         .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn asks_before_closing_over_a_running_paper(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (window, view) = open(Store::in_memory().unwrap(), cx);
+        cx.run_until_parked();
+        let may_close = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |this, cx| this.may_close(window, cx))
+                })
+                .unwrap()
+        };
+        assert!(may_close(cx));
+        view.update(cx, |this, cx| {
+            this.research
+                .update(cx, |research, _| research.pretend_to_run())
+        });
+        assert!(!may_close(cx), "先问");
+        assert!(may_close(cx), "问过还要关就关");
     }
 
     #[gpui_kit::test]

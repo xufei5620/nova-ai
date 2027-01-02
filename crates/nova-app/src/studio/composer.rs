@@ -279,6 +279,7 @@ impl Studio {
                                     .tooltip(tr("移除", "Remove"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.slots.remove(index);
+                                        this.notice = None;
                                         cx.notify();
                                     })),
                             ),

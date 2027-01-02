@@ -11,11 +11,12 @@ use std::{
 use futures_util::{FutureExt as _, StreamExt as _};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariants as _},
         clipboard::Clipboard,
         input::{InputEvent, Textarea, TextareaState},
         message_scroller::{MessageScroller, MessageScrollerState},
+        notification::Notification,
         spinner::Spinner,
         text::{TextView, TextViewState},
     },
@@ -516,6 +517,12 @@ impl ChatView {
 
     pub fn is_running(&self) -> bool {
         self.session.is_streaming()
+    }
+
+    /// 上次没加成的文件不再提示，写了一半的内容留着。
+    pub fn forget_error(&mut self, cx: &mut Context<Self>) {
+        self.attachment_error = None;
+        cx.notify();
     }
 
     pub fn has_draft(&self, cx: &App) -> bool {
@@ -1380,8 +1387,11 @@ impl ChatView {
                                     .small()
                                     .icon(Icon::new(gpui_kit::assets::IconName::Copy))
                                     .label(tr("复制图片", "Copy image"))
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_image(&image))
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                                        let copied =
+                                            Notification::success(tr("复制好了", "Copied"));
+                                        window.push_notification(copied, cx);
                                     }),
                             )
                             .child(
