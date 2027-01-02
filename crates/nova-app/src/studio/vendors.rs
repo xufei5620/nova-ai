@@ -30,7 +30,7 @@ impl Vendor {
             Self::Xai
         } else if has(&["gemini", "imagen", "veo", "nano-banana"]) {
             Self::Google
-        } else if has(&["doubao", "seedream", "seedance"]) {
+        } else if has(&["doubao", "jimeng", "seedream", "seedance"]) {
             Self::ByteDance
         } else if has(&["qwen", "wan2", "wanx"]) {
             Self::Alibaba
@@ -52,7 +52,7 @@ impl Vendor {
             Self::OpenAi => "OpenAI",
             Self::Xai => "xAI",
             Self::Google => "Google",
-            Self::ByteDance => tr("豆包", "ByteDance"),
+            Self::ByteDance => tr("字节跳动", "ByteDance"),
             Self::Alibaba => tr("通义", "Alibaba"),
             Self::Kuaishou => tr("可灵", "Kling"),
             Self::MiniMax => "MiniMax",
@@ -84,6 +84,33 @@ pub fn note(model: &str) -> Option<&'static str> {
             tr("可选的设置较少", "Fewer settings")
         });
     }
+    if model.contains("minimax-h3") {
+        return Some(if model.contains("fast") {
+            tr("出片快，能指定首帧", "Faster, can start from a picture")
+        } else {
+            tr("能指定首帧", "Can start from a picture")
+        });
+    }
+    if model.contains("nano-banana") || (model.contains("gemini") && model.contains("image")) {
+        return Some(if model.contains("2.5") || model == "nano-banana" {
+            tr("上一代", "Older")
+        } else if model.contains("lite") {
+            tr("能参考多张图", "Takes many pictures")
+        } else if model.contains("pro") {
+            tr("适合带文字、细节多的图", "Good at text and detail")
+        } else {
+            tr("能参考多张图，最大 4K", "Takes many pictures, up to 4K")
+        });
+    }
+    if model.contains("grok-imagine") && !model.contains("video") {
+        return Some(tr(
+            "比例由模型决定，不能改图",
+            "Picks the ratio itself, cannot edit",
+        ));
+    }
+    if model.contains("jimeng") {
+        return Some(tr("不能改图", "Cannot edit"));
+    }
     if model.contains("grok-imagine-video") {
         return Some(if model.contains("lite") {
             tr("能指定首帧", "Can start from a picture")
@@ -109,6 +136,9 @@ mod tests {
         assert_eq!(vendor("gpt-image-2.6-flare"), Vendor::OpenAi);
         assert_eq!(vendor("grok-imagine-video"), Vendor::Xai);
         assert_eq!(vendor("gemini-3-pro-image"), Vendor::Google);
+        assert_eq!(vendor("nano-banana-3"), Vendor::Google);
+        assert_eq!(vendor("jimeng_high_aes_general_v21_L"), Vendor::ByteDance);
+        assert_eq!(vendor("minimax-h3-fast"), Vendor::MiniMax);
         assert_eq!(vendor("my-draw"), Vendor::Other(Provider::Custom));
     }
 }

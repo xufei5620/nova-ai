@@ -205,7 +205,10 @@ impl Studio {
         let (save, copy, delete) = (work.clone(), work.clone(), work.id.clone());
         let (to_video, outside, longer) = (file.clone(), file.clone(), work.clone());
         let picking = detail.picking;
-        let can_edit = matches!(self.options(), Options::Image(model) if model.pictures > 0);
+        let (can_edit, can_mark) = match self.options() {
+            Options::Image(model) => (model.pictures > 0, model.area),
+            Options::Video { .. } => (false, false),
+        };
         let actions = div()
             .flex()
             .flex_wrap()
@@ -230,7 +233,13 @@ impl Studio {
                         },
                     )
                     .selected(picking)
-                    .disabled(!can_edit)
+                    .disabled(!can_mark)
+                    .when(!can_mark, |this| {
+                        this.tooltip(tr(
+                            "这个模型不能只改一块，换成 GPT Image 就可以",
+                            "This model cannot edit just a part. GPT Image can",
+                        ))
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(detail) = &mut this.detail {
                             (detail.picking, detail.area) = (!detail.picking, None);

@@ -9,7 +9,6 @@ use nova_providers::{DrawingOptions, FilmOptions};
 use serde::{Deserialize, Serialize};
 
 const COUNTS: [u32; 7] = [1, 2, 3, 4, 6, 8, 10];
-const SECONDS: [u32; 7] = [3, 5, 6, 8, 10, 12, 15];
 const FORMATS: [ImageKind; 3] = [ImageKind::Png, ImageKind::Jpeg, ImageKind::Webp];
 
 /// 画风，以及写进描述里的说法。
@@ -168,9 +167,9 @@ fn nearest(all: &[u32], value: u32) -> usize {
 impl Settings {
     fn ratios(options: Options) -> Vec<Ratio> {
         match options {
-            Options::Image(model) => model.ratios(),
+            Options::Image(model) => model.ratios.into(),
             Options::Video { first: true, .. } => Vec::new(),
-            Options::Video { .. } => Ratio::ALL.into(),
+            Options::Video { model, .. } => model.ratios.into(),
         }
     }
 
@@ -189,9 +188,14 @@ impl Settings {
         self.ratio = at.unwrap_or(0);
     }
 
+    /// GPT 的尺寸是按比例算出的像素，没选比例就没有尺寸可选。
+    fn can_scale(model: DrawingOptions, ratio: Ratio) -> bool {
+        model.scales && (!model.exact || ratio != Ratio::Auto)
+    }
+
     fn scale(&self, options: Options) -> Scale {
         match options {
-            Options::Image(model) if model.sizes => pick(&Scale::ALL, self.scale),
+            Options::Image(model) if model.scales => pick(&Scale::ALL, self.scale),
             _ => Scale::default(),
         }
     }
@@ -210,17 +214,12 @@ impl Settings {
     }
 
     fn all_seconds(options: Options) -> Vec<u32> {
-        let max = match options {
+        match options {
             Options::Video {
                 model, references, ..
-            } if references => model.reference_seconds,
-            Options::Video { model, .. } => model.max_seconds,
-            Options::Image(_) => 0,
-        };
-        SECONDS
-            .into_iter()
-            .filter(|seconds| *seconds <= max || *seconds == SECONDS[0])
-            .collect()
+            } => model.seconds(references),
+            Options::Image(_) => vec![1],
+        }
     }
 
     pub fn seconds(&self, options: Options) -> u32 {
@@ -229,16 +228,12 @@ impl Settings {
     }
 
     fn resolutions(options: Options) -> Vec<Resolution> {
-        let max = match options {
+        match options {
             Options::Video {
                 model, references, ..
-            } if !references => model.max_resolution,
-            _ => Resolution::P720,
-        };
-        Resolution::ALL
-            .into_iter()
-            .filter(|resolution| *resolution <= max)
-            .collect()
+            } => model.resolutions(references),
+            Options::Image(_) => vec![Resolution::default()],
+        }
     }
 
     fn resolution(&self, options: Options) -> Resolution {
@@ -272,7 +267,7 @@ impl Settings {
             ratio => ratio.label(),
         };
         match options {
-            Options::Image(_) if self.ratio(options) == Ratio::Auto => ratio,
+            Options::Image(model) if !Self::can_scale(model, self.ratio(options)) => ratio,
             Options::Image(_) => format!("{ratio} · {}", self.scale(options).label()),
             Options::Video { first, .. } => {
                 let ratio = match first {
@@ -303,7 +298,7 @@ impl Settings {
             (Panel::Shape, _) => {
                 let ratios = Self::ratios(options);
                 let mut groups = Vec::new();
-                if !ratios.is_empty() {
+                if ratios.len() > 1 {
                     let now = self.ratio(options);
                     let at = ratios.iter().position(|ratio| *ratio == now);
                     let choices = ratios.clone();
@@ -319,7 +314,7 @@ impl Settings {
                 }
                 match options {
                     Options::Image(model) => {
-                        if model.sizes && self.ratio(options) != Ratio::Auto {
+                        if Self::can_scale(model, self.ratio(options)) {
                             groups.push(group(
                                 "scale",
                                 (
@@ -334,12 +329,15 @@ impl Settings {
                     }
                     Options::Video { references, .. } => {
                         let all = Self::resolutions(options);
-                        let note = match (references, all.contains(&Resolution::P1080)) {
+                        let note = match (references, &all[..]) {
                             (true, _) => tr(
                                 "用了参考图，最高 720p",
                                 "At most 720p with reference pictures",
                             ),
-                            (_, false) => tr("这个模型最高 720p", "This model goes up to 720p"),
+                            (_, [_]) => tr("这个模型只有这一种", "The only one for this model"),
+                            (_, [.., Resolution::P720]) => {
+                                tr("这个模型最高 720p", "This model goes up to 720p")
+                            }
                             _ => "",
                         };
                         groups.push(group(
@@ -476,12 +474,22 @@ impl Settings {
         match (panel, options) {
             (Panel::Shape, Options::Image(model)) => {
                 let ratio = self.ratio(options);
-                match self.scale(options).pixels(ratio) {
+                if model.ratios.len() == 1 {
+                    return Some(
+                        tr(
+                            "这个模型自己决定比例，可以在描述里写明，例如“竖图”",
+                            "This model picks the ratio itself. You can ask for one in your description, such as “portrait”",
+                        )
+                        .into(),
+                    );
+                }
+                let scale = self.scale(options);
+                match scale.pixels(ratio).filter(|_| model.exact) {
                     Some((width, height)) => Some(format!(
                         "{} {width} × {height}",
                         tr("输出像素", "Output pixels")
                     )),
-                    None if model.sizes => Some(
+                    None if model.scales && model.exact => Some(
                         tr(
                             "自动由模型决定。选好比例后可以再选尺寸，最大 4K",
                             "Auto lets the model decide. Pick a ratio to choose a size up to 4K",

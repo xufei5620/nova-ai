@@ -13,6 +13,7 @@ use serde::Deserialize;
 use crate::{
     anthropic,
     http::{ConfigError, Protocol, describe_status, endpoint, runtime, unreadable},
+    images::Family,
     route::{RequestError, Route},
 };
 
@@ -157,13 +158,14 @@ fn draws(model: &Model) -> bool {
         return output.iter().any(|kind| kind == "image") && output.len() == 1;
     }
     let id = model.id.to_lowercase();
-    let openai = id.contains("dall-e") || id.contains("gpt-image");
+    // 这几家的画图模型，服务常常只标成聊天接口，或者不标。
+    let known = id.contains("dall-e") || Family::of(&id) != Family::Other;
     let kinds = model.supported_endpoint_types.as_deref().unwrap_or(&[]);
     if kinds.iter().any(|kind| kind == "image-generation") {
         return true;
     }
-    // 只注明了别的接口，说明它要用别的办法画图。OpenAI 自家的只有画图接口。
-    if !kinds.is_empty() && !openai {
+    // 只注明了别的接口，说明它要用别的办法画图。
+    if !kinds.is_empty() && !known {
         return false;
     }
     if id.starts_with("ft:") {
@@ -173,7 +175,7 @@ fn draws(model: &Model) -> bool {
         id.split(|c: char| !c.is_ascii_alphanumeric())
             .any(|word| list.contains(&word))
     };
-    (openai || has(&WORDS)) && !has(&NOT)
+    (known || has(&WORDS)) && !has(&NOT)
 }
 
 /// 能不能做视频。接口注明是视频就按注明的，不然看名称。
@@ -199,7 +201,7 @@ fn films(model: &Model) -> bool {
     !id.starts_with("ft:")
         && id
             .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| WORDS.contains(&word))
+            .any(|word| WORDS.contains(&word) || word == "h3" && id.contains("minimax"))
 }
 
 /// 服务标注的、不能聊天的接口类型。
@@ -376,6 +378,10 @@ mod tests {
             ["grok-imagine-video-1.5", "veo-4", "some-model"]
         );
         assert_eq!(list.chat, ["gpt-6"]);
+
+        let list = ["minimax-h3-fast", "MiniMax-M3", "jimeng_vgfm_t2v_l20"];
+        let list = list.iter().map(|id| model(id, 1.)).collect();
+        assert_eq!(sort_out(list, false, false).videos, ["minimax-h3-fast"]);
     }
 
     #[test]
@@ -409,6 +415,37 @@ mod tests {
                 "gpt-image-2.6-flare",
             ]
         );
+    }
+
+    #[test]
+    fn finds_drawing_models_labelled_as_chat() {
+        let list = [
+            "nano-banana-2.1",
+            "gemini-3.1-flash-image",
+            "grok-imagine",
+            "grok-imagine-video",
+            "jimeng_high_aes_general_v21_L",
+            "some-image",
+            "gemini-4-pro",
+        ];
+        let list = list.iter().map(|id| {
+            let mut model = model(id, 1.);
+            model.supported_endpoint_types = Some(vec!["gemini".into(), "openai".into()]);
+            model
+        });
+        let found = sort_out(list.collect(), false, false);
+        let mut names = found.images;
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "gemini-3.1-flash-image",
+                "grok-imagine",
+                "jimeng_high_aes_general_v21_L",
+                "nano-banana-2.1",
+            ]
+        );
+        assert_eq!(found.videos, ["grok-imagine-video"]);
     }
 
     #[test]
