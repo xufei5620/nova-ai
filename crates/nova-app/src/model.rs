@@ -3,7 +3,7 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 use gpui_kit::component::{Icon, IconName};
 use nova_agents::{AgentKind, Gateway};
 use nova_core::{Backend, EventStream, Message, SessionEvent, Shape, event_channel, tr};
-use nova_providers::{HttpBackend, ModelList, Protocol, ProviderConfig, draw};
+use nova_providers::{DrawingOptions, HttpBackend, ModelList, Protocol, ProviderConfig, draw};
 
 use crate::{account, brand::Brand};
 
@@ -148,8 +148,14 @@ impl Models {
                 .any(|(known, names)| known == provider && names.contains(model))
         });
         chosen.cloned().or_else(|| {
-            let (provider, names) = models.into_iter().next()?;
-            Some((provider, names.into_iter().next()?))
+            // 先选功能全的：能圈选修改的，再是能改图的，都没有就用最新的。
+            let all = models
+                .into_iter()
+                .flat_map(|(provider, names)| names.into_iter().map(move |name| (provider, name)));
+            all.min_by_key(|(_, name)| {
+                let options = DrawingOptions::of(name);
+                (!options.area, options.pictures == 0)
+            })
         })
     }
 }

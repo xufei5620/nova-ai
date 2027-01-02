@@ -291,6 +291,7 @@ impl Studio {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.notice = None;
         match self.kind {
             WorkKind::Image => {
                 let choose = self.menu.choose_drawing.clone();
@@ -456,7 +457,10 @@ impl Studio {
             provider,
             model,
         };
-        self.notice = None;
+        self.notice = self.cannot_take_pictures();
+        if self.notice.is_some() {
+            return cx.notify();
+        }
         if self.detail.is_some() {
             return self.send_edit(order, window, cx);
         }
@@ -491,6 +495,38 @@ impl Studio {
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
+    }
+
+    /// 换成不能改图的模型以后，输入框里的图就用不上了。发出去之前说明，不白画一张。
+    fn cannot_take_pictures(&self) -> Option<SharedString> {
+        let Options::Image(model) = self.options() else {
+            return None;
+        };
+        let detail = self.detail.as_ref();
+        let count = detail.map_or(self.slots.len(), |_| 1);
+        let area = detail.is_some_and(|detail| detail.area.is_some());
+        let reason = if model.pictures == 0 && count > 0 {
+            tr(
+                "这个模型不能改图，也不能用参考图，请换一个模型",
+                "This model cannot edit or use pictures. Choose another one",
+            )
+            .to_string()
+        } else if count > model.pictures {
+            tr(
+                "这个模型最多放 {n} 张图",
+                "This model takes at most {n} pictures",
+            )
+            .replace("{n}", &model.pictures.to_string())
+        } else if area && !model.area {
+            tr(
+                "这个模型不能只改圈出的地方，请换一个模型",
+                "This model cannot edit only the marked area. Choose another one",
+            )
+            .to_string()
+        } else {
+            return None;
+        };
+        Some(reason.into())
     }
 
     /// 按要求改正在看的这张图。
@@ -565,6 +601,11 @@ impl Studio {
                     Ok(Role::First)
                 } else if model.last && count(Role::Last) == 0 {
                     Ok(Role::Last)
+                } else if model.references == 0 {
+                    Err(tr(
+                        "这个模型放不下更多图了",
+                        "This model cannot take more pictures",
+                    ))
                 } else {
                     Err(tr(
                         "首帧已经放好了。想用参考图，请先移除首帧",
@@ -704,6 +745,7 @@ impl Studio {
         }
         self.forget_picture(cx);
         self.detail = None;
+        self.notice = None;
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.update_placeholder(window, cx);
@@ -1304,6 +1346,32 @@ mod tests {
             });
         })
         .unwrap();
+
+        // 换成不能改图的模型：说明原因，写的话留着，离开后提醒也不留。
+        {
+            let model = "jimeng_high_aes_general_v21_L".to_string();
+            let mut models = open.models.borrow_mut();
+            let list = models.available.get_mut(&Provider::Custom).unwrap();
+            list.images.push(model.clone());
+            models.drawing_choice = Some((Provider::Custom, model));
+        }
+        cx.update_window(window.into(), |_, window, cx| {
+            studio.update(cx, |studio, cx| {
+                studio.open(&done.id, window, cx);
+                let input = studio.input.clone();
+                input.update(cx, |input, cx| input.set_value("换成晚上", window, cx));
+            });
+            window.render_frame(cx);
+            window.click("studio-send", cx);
+            studio.update(cx, |studio, cx| {
+                assert!(studio.notice.is_some());
+                assert_eq!(studio.prompt(cx), "换成晚上");
+                studio.close(window, cx);
+                assert!(studio.notice.is_none());
+            });
+        })
+        .unwrap();
+        assert!(requests.try_recv().is_err(), "没有发出去");
         works.update(cx, |works, cx| works.delete(&done.id, cx));
         wait(cx, |_| !file.exists());
         std::fs::remove_dir_all(open.folder).unwrap();

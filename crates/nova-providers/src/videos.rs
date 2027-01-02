@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use futures_channel::mpsc;
-use nova_core::{Film, Picture, Resolution, tr};
+use nova_core::{Film, Picture, Ratio, Resolution, tr};
 use reqwest::{Response, StatusCode, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -41,11 +41,17 @@ pub enum FilmEvent {
 pub type FilmStream = mpsc::UnboundedReceiver<FilmEvent>;
 type Sender = mpsc::UnboundedSender<FilmEvent>;
 
+/// 横屏和竖屏。
+const TWO: &[Ratio] = &[Ratio::Auto, Ratio::Sides(9, 16), Ratio::Sides(16, 9)];
+
 /// 一个视频模型能用哪些设置。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilmOptions {
-    pub max_resolution: Resolution,
-    pub max_seconds: u32,
+    pub ratios: &'static [Ratio],
+    /// 从低到高。
+    pub resolutions: &'static [Resolution],
+    /// 能选多少秒，从短到长。
+    pub seconds: &'static [u32],
     /// 能指定最后一帧。
     pub last: bool,
     /// 最多放几张参考图。
@@ -61,9 +67,11 @@ pub struct FilmOptions {
 impl FilmOptions {
     /// 接口不说明模型支持什么，只能按名称判断。认不出的只用最基本的设置。
     pub fn of(model: &str) -> Self {
+        use Resolution::{P480, P720, P768, P1080};
         let basic = Self {
-            max_resolution: Resolution::P720,
-            max_seconds: 8,
+            ratios: TWO,
+            resolutions: &[P720],
+            seconds: &[5, 8],
             last: false,
             references: 0,
             reference_seconds: 0,
@@ -71,22 +79,34 @@ impl FilmOptions {
             extend: false,
         };
         let model = model.to_lowercase();
+        if model.contains("sora") {
+            return Self {
+                seconds: &[4, 8, 12],
+                ..basic
+            };
+        }
+        if is_h3(&model) {
+            // 尾帧、参考图和 2K 要看服务怎么转发，没有真的试过，先不提供。
+            return Self {
+                resolutions: &[P768],
+                seconds: &[5, 6, 8, 10, 12, 15],
+                ..basic
+            };
+        }
         if !model.contains("grok-imagine-video") {
             return basic;
         }
         let grok = Self {
-            max_seconds: 15,
+            ratios: &Ratio::ALL,
+            resolutions: &[P480, P720, P1080],
+            seconds: &[3, 5, 6, 8, 10, 12, 15],
             sound: true,
             ..basic
         };
         if model.contains("lite") {
-            Self {
-                max_resolution: Resolution::P1080,
-                ..grok
-            }
+            grok
         } else if model.contains("1.5") {
             Self {
-                max_resolution: Resolution::P1080,
                 last: true,
                 references: 14,
                 reference_seconds: 15,
@@ -94,6 +114,7 @@ impl FilmOptions {
             }
         } else {
             Self {
+                resolutions: &[P480, P720],
                 references: 7,
                 reference_seconds: 10,
                 extend: true,
@@ -101,6 +122,24 @@ impl FilmOptions {
             }
         }
     }
+
+    /// 这次能选的清晰度。用参考图时最高 720p。
+    pub fn resolutions(&self, references: bool) -> Vec<Resolution> {
+        let all = self.resolutions.iter().copied();
+        all.filter(|resolution| !references || *resolution <= Resolution::P720)
+            .collect()
+    }
+
+    /// 这次能选的时长。
+    pub fn seconds(&self, references: bool) -> Vec<u32> {
+        let all = self.seconds.iter().copied();
+        all.filter(|seconds| !references || *seconds <= self.reference_seconds)
+            .collect()
+    }
+}
+
+fn is_h3(model: &str) -> bool {
+    model.to_lowercase().contains("minimax-h3")
 }
 
 /// 提交一个视频，一直等到做好。丢弃返回的流只是不再等，已经提交的不能取消。
@@ -164,18 +203,26 @@ fn request_body(model: &str, film: &Film) -> Value {
         .take(options.references)
         .map(|picture| json!({ "url": picture_url(picture) }))
         .collect();
-    // 参考图不能和首帧、尾帧一起用，最高 720p。
-    let (resolution, seconds) = if references.is_empty() {
-        (options.max_resolution, options.max_seconds)
-    } else {
-        (Resolution::P720, options.reference_seconds)
+    // 参考图不能和首帧、尾帧一起用。模型没有的设置换成最接近的。
+    let referring = !references.is_empty();
+    let (resolutions, seconds) = (options.resolutions(referring), options.seconds(referring));
+    let resolution = resolutions.iter().rfind(|known| **known <= film.resolution);
+    let resolution = *resolution.unwrap_or(&resolutions[0]);
+    let seconds = film.seconds.clamp(seconds[0], seconds[seconds.len() - 1]);
+    let ratio = match options.ratios.contains(&film.ratio) {
+        true => film.ratio,
+        false => Ratio::Auto,
     };
-    let resolution = film.resolution.min(resolution);
-    let (width, height) = resolution.pixels(film.ratio);
+    let h3 = is_h3(model);
+    // 有的兼容接口只认 Sora 的尺寸，H3 真正的清晰度另外写在 metadata 里。
+    let (width, height) = match h3 {
+        true => Resolution::P720.pixels(ratio),
+        false => resolution.pixels(ratio),
+    };
     let mut body = json!({
         "model": model,
         "prompt": film.prompt,
-        "seconds": film.seconds.clamp(1, seconds).to_string(),
+        "seconds": seconds.to_string(),
         "size": format!("{width}x{height}"),
     });
     // 各家自己的设置放在 metadata 里。
@@ -186,13 +233,19 @@ fn request_body(model: &str, film: &Film) -> Value {
         if let Some(first) = &film.first {
             body["input_reference"] = picture_url(first).into();
             // 有首帧时画面跟着它的比例，再指定尺寸会把它拉变形。
-            if options.sound {
+            if options.sound || h3 {
                 body.as_object_mut().map(|body| body.remove("size"));
                 extra.insert("resolution".into(), resolution.label().into());
             }
         }
         if let Some(last) = film.last.as_ref().filter(|_| options.last) {
             extra.insert("last_frame".into(), json!({ "url": picture_url(last) }));
+        }
+    }
+    if h3 {
+        extra.insert("resolution".into(), "768P".into());
+        if let (None, Ratio::Sides(..)) = (&film.first, ratio) {
+            extra.insert("ratio".into(), ratio.label().into());
         }
     }
     if options.sound && !film.sound {
@@ -369,7 +422,7 @@ async fn get(config: &ProviderConfig, path: &str) -> Result<(Response, Route), T
 mod tests {
     use futures_executor::block_on;
     use futures_util::StreamExt as _;
-    use nova_core::{ImageKind, Ratio};
+    use nova_core::ImageKind;
 
     use super::*;
     use crate::{Protocol, http::tests::serve_each};
@@ -470,5 +523,23 @@ mod tests {
 
         let body = request_body("some-video", &film);
         assert!(body["metadata"].is_null());
+        assert_eq!(
+            (&body["size"], &body["seconds"]),
+            (&json!("720x1280"), &json!("8"))
+        );
+
+        film.seconds = 1;
+        film.ratio = Ratio::Sides(1, 1);
+        let body = request_body("minimax-h3-base", &film);
+        assert!(body["size"].is_null());
+        assert_eq!(body["metadata"], json!({ "resolution": "768P" }));
+        (film.first, film.ratio) = (None, Ratio::Sides(9, 16));
+        let body = request_body("minimax-h3-base", &film);
+        assert_eq!(body["size"], "720x1280");
+        assert_eq!(body["seconds"], "5");
+        assert_eq!(
+            body["metadata"],
+            json!({ "resolution": "768P", "ratio": "9:16" })
+        );
     }
 }
