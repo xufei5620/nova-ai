@@ -191,8 +191,10 @@ fn by_number(manuscript: &Manuscript, cited: &[Numbered], pack: Pack, issues: &m
             }
         }
     }
+    // 比表里最大的编号大得多的，是数学区间或尺寸，例如 [256, 480]。
+    let far = listed.last().map_or(u32::MAX, |most| most * 2 + 10);
     for (number, citation) in &first {
-        if !listed.contains(number) {
+        if !listed.contains(number) && *number <= far {
             issues.push(Issue {
                 kind: Kind::MissingReference,
                 at: citation.at,
