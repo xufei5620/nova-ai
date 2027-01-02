@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use nova_bots::{Bot, Cast, Member, Sites, run};
+use nova_bots::{Bot, Cast, Member, ModelChoice, Sites, run};
 use nova_core::{Backend, EventStream, Message, tr};
 use nova_providers::ProviderConfig;
 
@@ -43,15 +43,25 @@ impl BotBackend {
 
 /// bot 用哪个模型。指定的那家不能用了，就跟着聊天用的走，回复旁边会写实际用的是谁。
 pub fn model_of(bot: &Bot, models: &Models) -> Option<(Provider, ProviderConfig)> {
-    let chosen = bot.model.as_ref().and_then(|choice| {
-        let provider = Provider::from_key(&choice.provider)?;
-        let config = models.ready.get(&provider)?;
-        Some((provider, config.with_model(&choice.model)))
-    });
-    chosen.or_else(|| {
+    chosen(bot.model.as_ref(), models).or_else(|| {
         let config = models.ready.get(&models.active)?;
         Some((models.active, config.clone()))
     })
+}
+
+fn chosen(choice: Option<&ModelChoice>, models: &Models) -> Option<(Provider, ProviderConfig)> {
+    let choice = choice?;
+    let provider = Provider::from_key(&choice.provider)?;
+    let config = models.ready.get(&provider)?;
+    Some((provider, config.with_model(&choice.model)))
+}
+
+/// 写完再查一遍用哪个模型。指定的用不了，就用回答的那个。
+fn checker_of(bot: &Bot, models: &Models) -> Option<(ProviderConfig, String)> {
+    let found = chosen(bot.checker.as_ref(), models).or_else(|| model_of(bot, models));
+    let (provider, config) = found.filter(|_| bot.check)?;
+    let name = format!("{} · {}", provider.label(), config.model());
+    Some((config, name))
 }
 
 impl Backend for BotBackend {
@@ -85,6 +95,7 @@ impl Backend for BotBackend {
             model: model_of(bot, &models)
                 .map(|(_, config)| config)
                 .ok_or_else(|| tr("没有可以用的模型", "No model is available").to_string()),
+            checker: checker_of(bot, &models),
             bot: bot.clone(),
         });
         let cast = Cast {

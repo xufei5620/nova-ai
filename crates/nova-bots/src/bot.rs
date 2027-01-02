@@ -78,6 +78,8 @@ pub struct Bot {
     pub sources: Vec<String>,
     /// 写完以后再独立查一遍。
     pub check: bool,
+    /// 由谁来查。没指定时用回答的那个模型。
+    pub checker: Option<ModelChoice>,
     /// 从别人那里导入的。
     pub imported: bool,
 }

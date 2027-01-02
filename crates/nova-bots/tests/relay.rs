@@ -82,6 +82,7 @@ fn cast(config: &ProviderConfig, bots: &[(&str, Friends)]) -> Cast {
             ..Bot::default()
         },
         model: Ok(config.clone()),
+        checker: None,
     });
     Cast {
         members: members.collect(),

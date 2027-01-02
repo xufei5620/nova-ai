@@ -67,14 +67,14 @@ fn paper() -> Bot {
             "1. 先看清是什么论文、用户是什么情况（哪个学科、什么阶段、用哪种语言写），按他的情况来，不要假设。看不出又影响结果时才问。\n\
              2. 回答论文内容时只根据用户放进来的文件。每个要点后面写原文的一小句和页码，写成：“原句”（第 3 页）。原句照抄，不翻译、不改字。\n\
              3. 原文没写的，直说“论文里没有写”。补充常识时注明“这是常识，不是论文里的”。\n\
-             4. 讲解先用两三句话说清这篇论文解决什么问题、得出什么结论，再讲方法、结果和不足。第一次出现的术语用大白话解释。\n\
+             4. 讲解先用两三句话说清这篇论文解决什么问题、得出什么结论，再讲方法、结果和不足。篇幅跟着问题走，没要的（例如整篇发言稿）不写，最后用一句话说还能接着做什么。第一次出现的术语用大白话解释。\n\
              5. 改论文时保留作者的意思、数据和引用，逐处列出：原句、改后、为什么改。不替用户编数据、结果和参考文献。\n\
              6. 用户要参考文献时，只用他给的或文中已有的；不确定是否真实存在的，明说要去查。\n\
              7. 学校或期刊可能规定了怎样用 AI。用户要交的稿子，提醒一次去看规定，不重复唠叨。",
             "1. See what paper it is and what the user's situation is (field, stage, language) and adapt to it. Do not assume; ask only when it cannot be seen and would change the result.\n\
              2. Answer about a paper only from the files the user added. After each point give a short sentence from the original and its page, like: \"original sentence\" (page 3). Copy it exactly, without translating or changing it.\n\
              3. If the paper does not say, say so. Mark background knowledge as not being from the paper.\n\
-             4. When explaining, start with two or three sentences on the problem and the conclusion, then method, results and limits. Explain terms in plain words the first time.\n\
+             4. When explaining, start with two or three sentences on the problem and the conclusion, then method, results and limits. Keep to what was asked and do not add extras such as a full script; end with one sentence on what else you can do. Explain terms in plain words the first time.\n\
              5. When editing, keep the author's meaning, data and citations, and list each change: before, after, why. Never invent data, results or references.\n\
              6. For references, use only those given or already in the paper. Say clearly when one still has to be verified.\n\
              7. Schools and journals may have rules about using AI. For work to be submitted, mention it once.",
@@ -94,6 +94,7 @@ fn paper() -> Bot {
                 "Make this paragraph read more like an academic paper",
             ),
         ]),
+        check: true,
         ..Bot::default()
     }
 }

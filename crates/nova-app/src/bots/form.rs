@@ -216,10 +216,16 @@ impl BotForm {
         cx.notify();
     }
 
-    fn render_model(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 选模型的按钮。`follow` 是没有指定时用的那个，`set` 把选好的写进 bot。
+    fn render_model(
+        &self,
+        id: &'static str,
+        follow: &'static str,
+        current: Option<ModelChoice>,
+        set_choice: fn(&mut Bot, Option<ModelChoice>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let this = cx.weak_entity();
-        let follow = tr("跟着聊天用的模型", "Same as the chat");
-        let current = self.bot.model.clone();
         let label = current
             .as_ref()
             .map_or(follow.into(), |choice| choice.model.clone());
@@ -236,7 +242,7 @@ impl BotForm {
                 (*provider, names)
             })
             .collect();
-        Button::new("bot-model")
+        Button::new(id)
             .small()
             .label(label)
             .dropdown_caret(true)
@@ -245,8 +251,9 @@ impl BotForm {
                     let this = this.clone();
                     move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                         let choice = choice.clone();
-                        let _ =
-                            this.update(cx, |this, cx| this.change(|bot| bot.model = choice, cx));
+                        let _ = this.update(cx, |this, cx| {
+                            this.change(|bot| set_choice(bot, choice), cx)
+                        });
                     }
                 };
                 let mut menu = menu.item(
@@ -496,8 +503,53 @@ impl Render for BotForm {
             .child(field(
                 tr("用哪个模型", "Model"),
                 "",
-                div().flex().child(self.render_model(cx)).into_any_element(),
+                div()
+                    .flex()
+                    .child(self.render_model(
+                        "bot-model",
+                        tr("跟着聊天用的模型", "Same as the chat"),
+                        self.bot.model.clone(),
+                        |bot, choice| bot.model = choice,
+                        cx,
+                    ))
+                    .into_any_element(),
             ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        Checkbox::new("bot-check")
+                            .label(tr("写完再独立查一遍", "Check every answer independently"))
+                            .checked(self.bot.check)
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                let checked = *checked;
+                                this.change(|bot| bot.check = checked, cx)
+                            })),
+                    )
+                    .child(div().text_sm().text_color(muted).child(tr(
+                        "另外请一个 AI 只对照材料重新核对，把有问题的地方列出来。会多等一会儿，也多用一份额度。",
+                        "A second AI checks the answer against the material and lists what is wrong. It takes longer and uses more of your quota.",
+                    )))
+                    .when(self.bot.check, |this| {
+                        this.child(
+                            div()
+                                .pt_1()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(tr("由谁来查", "Checked by"))
+                                .child(self.render_model(
+                                    "bot-checker",
+                                    tr("和回答用同一个", "Same model as the answer"),
+                                    self.bot.checker.clone(),
+                                    |bot, choice| bot.checker = choice,
+                                    cx,
+                                )),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .flex()

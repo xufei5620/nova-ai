@@ -295,6 +295,7 @@ mod tests {
             }),
             sources: vec!["https://a.com/feed".into()],
             check: true,
+            checker: None,
             imported: false,
         }
     }

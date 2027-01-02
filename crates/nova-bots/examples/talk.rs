@@ -6,7 +6,7 @@ use std::env;
 
 use futures_executor::block_on_stream;
 use nova_bots::{Cast, Member, Sites, presets, run};
-use nova_core::{Message, SessionEvent};
+use nova_core::{Attachment, Message, SessionEvent};
 use nova_providers::{Protocol, ProviderConfig};
 
 fn main() {
@@ -26,6 +26,7 @@ fn main() {
     let members = presets().into_iter().map(|bot| Member {
         bot,
         model: Ok(config.clone()),
+        checker: Some((config.clone(), model.clone())),
     });
     let cast = Cast {
         members: members.collect(),
@@ -43,6 +44,12 @@ fn main() {
             _ => Message::assistant(text),
         })
         .collect();
+    // `NOVA_FILE` 随最后一句话一起发。文字里可以写 `[第 1 页]` 来分页。
+    let mut history = history;
+    if let (Ok(path), Some(last)) = (env::var("NOVA_FILE"), history.last_mut()) {
+        let data = std::fs::read(&path).expect("NOVA_FILE");
+        last.attachments = vec![Attachment::from_bytes("论文.txt", data).expect("文字文件")];
+    }
     for event in block_on_stream(run(cast, &bot, &history)) {
         match event {
             SessionEvent::TextDelta(text) => print!("{text}"),

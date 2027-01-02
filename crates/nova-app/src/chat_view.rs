@@ -1,3 +1,4 @@
+mod check;
 mod mail;
 
 use std::{
@@ -22,7 +23,7 @@ use gpui_kit::{
     *,
 };
 use nova_agents::AgentKind;
-use nova_bots::{Ability, BOT_CARD, Bot, CONNECT_CARD, Draft, MAIL_CARD};
+use nova_bots::{Ability, BOT_CARD, Bot, CHECK_CARD, CONNECT_CARD, Draft, MAIL_CARD, QUOTES_CARD};
 use nova_core::{
     Attachment, AttachmentContent, Backend, ChatSession, Message, MessageStatus, Note, NoteKind,
     Picture, Role, SessionEvent, Shape, tr,
@@ -602,7 +603,7 @@ impl ChatView {
         });
     }
 
-    #[cfg(test)]
+    /// 替用户发一句话。
     pub fn send_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.to_string();
         self.input
@@ -979,6 +980,17 @@ impl ChatView {
                     if let Ok(draft) = serde_json::from_str(data) {
                         let place = (index, id.clone());
                         cards.push(self.render_mail(index * 100 + at, place, draft, cx));
+                    }
+                }
+                NoteKind::Card { kind, data } if kind == QUOTES_CARD => {
+                    if let Ok(quotes) = serde_json::from_str(data) {
+                        cards.push(check::render_quotes(&quotes, cx));
+                    }
+                }
+                NoteKind::Card { kind, data } if kind == CHECK_CARD => {
+                    if let Ok(checked) = serde_json::from_str(data) {
+                        let last = index + 1 == self.session.messages().len();
+                        cards.push(self.render_checked(index, checked, running, last, cx));
                     }
                 }
                 NoteKind::Card { kind, .. } if kind == CONNECT_CARD => {
@@ -1962,6 +1974,103 @@ mod tests {
     fn settle(cx: &mut TestAppContext) {
         cx.executor().advance_clock(FRAME * 2);
         cx.run_until_parked();
+    }
+
+    /// 只发一次，发出后重开对话也记得。没发出去时说明原因，可以再点。
+    #[gpui_kit::test]
+    fn sends_a_mail_draft_once(cx: &mut TestAppContext) {
+        use crate::chat_view::{Bots, Duration, MAIL_CARD, Note, NoteKind, mail};
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = sent.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut out = stream.unwrap();
+                let mut body = false;
+                write!(out, "220 hi\r\n").unwrap();
+                for line in BufReader::new(out.try_clone().unwrap()).lines() {
+                    let line = line.unwrap();
+                    let answer = match line.as_str() {
+                        "." => {
+                            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            body = false;
+                            "250 ok"
+                        }
+                        _ if body => continue,
+                        "DATA" => {
+                            body = true;
+                            "354 go"
+                        }
+                        line if line.starts_with("EHLO") => "250 AUTH PLAIN",
+                        line if line.starts_with("AUTH") => "235 ok",
+                        _ => "250 ok",
+                    };
+                    let _ = write!(out, "{answer}\r\n");
+                }
+            }
+        });
+        let draft = nova_mail::Draft {
+            account: "me@example.com".into(),
+            to: vec!["you@example.com".into()],
+            subject: "好".into(),
+            body: "好的".into(),
+            ..Default::default()
+        };
+        let mut message = reply("写好了");
+        message.notes = vec![Note {
+            id: "mail-1".into(),
+            kind: NoteKind::Card {
+                kind: MAIL_CARD.into(),
+                data: serde_json::to_string(&draft).unwrap(),
+            },
+        }];
+        let Fixture { view, store, .. } = open(vec![Message::user("回信"), message], cx);
+        let bots = cx.update(|cx| cx.new(|cx| Bots::new(store.clone(), cx)));
+        view.update(cx, |view, _| view.bot = Some((bots.clone(), "mail".into())));
+        let place = || (1, "mail-1".to_string());
+        // 邮箱已经断开。
+        view.update(cx, |view, cx| view.send_mail(place(), cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.mail.get(&place()),
+                Some(mail::Sending::Failed(_))
+            ))
+        });
+        let mailbox = nova_bots::Mailbox {
+            account: nova_mail::Account {
+                address: "me@example.com".into(),
+                smtp_host: "127.0.0.1".into(),
+                smtp_port: port,
+                plain: true,
+                ..Default::default()
+            },
+            password: "x".into(),
+        };
+        bots.update(cx, |bots, cx| bots.add_mailbox(mailbox, cx));
+        view.update(cx, |view, cx| {
+            view.send_mail(place(), cx);
+            view.send_mail(place(), cx);
+        });
+        let is_sent = |message: &Message| match &message.notes[0].kind {
+            NoteKind::Card { data, .. } => serde_json::from_str::<nova_mail::Draft>(data)
+                .unwrap()
+                .sent
+                .is_some(),
+            _ => false,
+        };
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| is_sent(&view.session.messages()[1])) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        view.update(cx, |view, cx| view.send_mail(place(), cx));
+        cx.run_until_parked();
+        assert!(is_sent(&saved(&store)[1]));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[gpui_kit::test]

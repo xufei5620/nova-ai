@@ -5992,6 +5992,7 @@ dependencies = [
  "futures-executor",
  "futures-util",
  "nova-core",
+ "nova-harness",
  "nova-mail",
  "nova-providers",
  "nova-web",

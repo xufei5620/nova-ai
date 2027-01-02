@@ -14,7 +14,7 @@ use nova_web::{Sites, Web};
 use serde_json::{Value, json};
 
 use crate::{
-    Ability, Bot, Draft,
+    Ability, Bot, Draft, check,
     draft::DRAFT_RULES,
     mail::{self, Mail, Mailbox},
     parse_draft,
@@ -41,6 +41,8 @@ pub const BOT_CARD: &str = "bot";
 pub struct Member {
     pub bot: Bot,
     pub model: Result<ProviderConfig, String>,
+    /// 写完再查一遍时用的模型，以及给用户看的名字。不用查时没有。
+    pub checker: Option<(ProviderConfig, String)>,
 }
 
 /// 这次回复能用到的全部 bot 和服务。
@@ -84,7 +86,7 @@ pub fn run(cast: Cast, bot: &str, history: &[Message]) -> EventStream {
             relays: AtomicUsize::new(0),
         });
         let history: Vec<_> = history.iter().map(with_cards).collect();
-        answer(job, member, Vec::new(), &history, &tx).await
+        check::answer(job, member, &history, &tx).await
     })
 }
 
@@ -146,18 +148,18 @@ fn said(cast: &Cast, bot: &Bot, history: &[Message]) -> String {
 }
 
 /// 一条回复的全过程共用的东西。
-struct Job {
+pub(crate) struct Job {
     web: Web,
     mail: Mail,
     cast: Cast,
     past: Vec<(String, String, String, String)>,
     /// 用户在这个对话里给过的文件。
-    files: Vec<nova_core::Attachment>,
+    pub files: Vec<nova_core::Attachment>,
     relays: AtomicUsize,
 }
 
 /// `chain` 是正在等回答的 bot，从用户找的那个开始。
-async fn answer(
+pub(crate) async fn answer(
     job: Arc<Job>,
     member: Member,
     chain: Vec<String>,
@@ -176,6 +178,45 @@ async fn answer(
         tools: (!kit.definitions().is_empty()).then(|| Arc::new(kit) as Arc<dyn Tools>),
     };
     reply(&config, history, &extras, tx).await
+}
+
+/// 让 `member` 回答，等它写完，只要最后的文字。
+pub(crate) async fn collect(
+    job: Arc<Job>,
+    member: Member,
+    history: &[Message],
+) -> Result<String, String> {
+    gather(job, member, Vec::new(), history, drop).await
+}
+
+async fn gather(
+    job: Arc<Job>,
+    member: Member,
+    chain: Vec<String>,
+    history: &[Message],
+    note: impl Fn(Note),
+) -> Result<String, String> {
+    let (tx, mut events) = event_channel();
+    // 里面又会用到这个函数，装进盒子才有固定的大小。
+    let work: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
+        Box::pin(async move { answer(job, member, chain, history, &tx).await });
+    let listen = async {
+        let mut text = String::new();
+        while let Some(event) = events.next().await {
+            match event {
+                SessionEvent::TextDelta(delta) => text.push_str(&delta),
+                SessionEvent::Note(shown) => note(shown),
+                _ => {}
+            }
+        }
+        text
+    };
+    let (result, text) = join(work, listen).await;
+    result.map_err(|error| error.reason)?;
+    if text.trim().is_empty() {
+        return Err(tr("没有给出回答", "It gave no answer").into());
+    }
+    Ok(text)
 }
 
 /// 一个 bot 这次能用的工具。
@@ -302,30 +343,10 @@ impl Kit {
         });
         let mut chain = self.chain.clone();
         chain.push(self.bot.id.clone());
-        let (tx, mut events) = event_channel();
-        let job = self.job.clone();
-        // 里面又会用到这个函数，装进盒子才有固定的大小。
-        let work: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
-            Box::pin(async move { answer(job, member, chain, &history, &tx).await });
-        let listen = async {
-            let mut text = String::new();
-            while let Some(event) = events.next().await {
-                match event {
-                    SessionEvent::TextDelta(delta) => text.push_str(&delta),
-                    SessionEvent::Note(note) => {
-                        let _ = self.tx.unbounded_send(SessionEvent::Note(note));
-                    }
-                    _ => {}
-                }
-            }
-            text
-        };
-        let (result, text) = join(work, listen).await;
-        result.map_err(|error| error.reason)?;
-        if text.trim().is_empty() {
-            return Err(tr("没有给出回答", "It gave no answer").into());
-        }
-        Ok(text)
+        gather(self.job.clone(), member, chain, &history, |note| {
+            let _ = self.tx.unbounded_send(SessionEvent::Note(note));
+        })
+        .await
     }
 
     fn propose(&self, arguments: &Value) -> String {
