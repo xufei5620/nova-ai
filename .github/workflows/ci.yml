@@ -2,6 +2,8 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -9,6 +11,11 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  # 测试用不到调试信息，缓存能小一半。
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
   # 下载官方的 agy（约 340 MB），配本机的假模型，确认改文件、运行命令前一定会先问。
@@ -18,25 +25,54 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: cargo test -p nova-agents --locked --test antigravity -- --ignored --nocapture
-  windows:
+  # 测试和打包同时跑，各用各的缓存。缓存按名字存一次就不再更新，
+  # 所以名字里要有所有影响依赖编译的文件，不然改了编译设置后每次都要重编全部依赖。
+  test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: cache
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: ${{ runner.os }}-
+          key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
+          restore-keys: ${{ runner.os }}-test-
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked --no-run
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
       - run: cargo test --workspace --locked
+  # 只有合并用的分支才打包。别的分支要安装包时，在 Actions 页面手动运行。
+  package:
+    if: startsWith(github.ref_name, 'next-') || github.ref_name == 'main' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
+          restore-keys: ${{ runner.os }}-release-
       # Nova 账号服务的地址在仓库的 Actions 变量里设置，没设置时没有账号功能。
       - run: cargo build --release --locked -p nova-app
         env:
           NOVA_SERVICE_URL: ${{ vars.NOVA_SERVICE_URL }}
+      # 试装时用的小程序。
+      - run: cargo build --release --locked -p nova-update --example probe
       - name: Check that the account service is built in
         if: vars.NOVA_SERVICE_URL != ''
         shell: bash
@@ -45,6 +81,14 @@ jobs:
         run: |
           grep -aqF "${NOVA_SERVICE_URL%% *}" target/release/nova-app.exe
           echo "登录入口已编译进程序"
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-release-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.github/workflows/ci.yml') }}
       - uses: actions/upload-artifact@v4
         with:
           name: nova-ai-windows-x64
@@ -68,7 +112,6 @@ jobs:
       - name: Try installing, updating and uninstalling
         shell: pwsh
         run: |
-          cargo build --release --locked -p nova-update --example probe
           git fetch -q --depth 1 origin a89204f83e893f1fee87e32c69518e4f24abb683
           git worktree add -q old FETCH_HEAD
           New-Item -ItemType Directory old\target\release | Out-Null
