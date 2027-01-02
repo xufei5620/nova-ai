@@ -7,6 +7,7 @@ mod demo;
 mod drawing;
 mod i18n;
 mod session;
+mod video;
 
 pub use attachment::{
     Attachment, AttachmentContent, AttachmentError, Document, DocumentKind, ImageKind,
@@ -14,6 +15,7 @@ pub use attachment::{
 };
 pub use backend::{Backend, EventSender, EventStream, SessionEvent, event_channel};
 pub use demo::DemoBackend;
-pub use drawing::Shape;
+pub use drawing::{Area, Backdrop, Drawing, Picture, Quality, Ratio, Scale, Shape};
 pub use i18n::{Language, language, set_language, tr};
 pub use session::{ChatSession, Message, MessageStatus, Role};
+pub use video::{Film, Resolution};

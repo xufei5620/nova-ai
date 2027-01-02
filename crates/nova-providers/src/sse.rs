@@ -3,6 +3,8 @@
 #[derive(Default)]
 pub struct SseDecoder {
     buffer: Vec<u8>,
+    /// 开头这么多字节里没有换行。图片的一行有几十 MB，不能每来一段就重新找一遍。
+    searched: usize,
     data: Vec<String>,
 }
 
@@ -11,7 +13,9 @@ impl SseDecoder {
         self.buffer.extend_from_slice(bytes);
         let mut events = Vec::new();
         let mut start = 0;
-        while let Some(len) = self.buffer[start..].iter().position(|b| *b == b'\n') {
+        let mut from = self.searched;
+        while let Some(found) = self.buffer[from..].iter().position(|b| *b == b'\n') {
+            let len = from + found - start;
             let line = self.buffer[start..start + len].strip_suffix(b"\r");
             let line = line.unwrap_or(&self.buffer[start..start + len]);
             if line.is_empty() {
@@ -23,8 +27,10 @@ impl SseDecoder {
                 self.data.push(String::from_utf8_lossy(value).into_owned());
             }
             start += len + 1;
+            from = start;
         }
         self.buffer.drain(..start);
+        self.searched = self.buffer.len();
         events
     }
 }

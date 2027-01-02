@@ -120,11 +120,20 @@ impl Models {
 
     /// 可以画图的提供商和它们的模型，正在聊天用的那家在前。
     pub fn drawing_models(&self) -> Vec<(Provider, Vec<String>)> {
+        self.models_for(|list| &list.images)
+    }
+
+    /// 可以做视频的，排列方法相同。
+    pub fn film_models(&self) -> Vec<(Provider, Vec<String>)> {
+        self.models_for(|list| &list.videos)
+    }
+
+    fn models_for(&self, kind: fn(&ModelList) -> &Vec<String>) -> Vec<(Provider, Vec<String>)> {
         let mut found: Vec<_> = self
             .available
             .iter()
-            .filter(|(provider, list)| self.ready.contains_key(provider) && !list.images.is_empty())
-            .map(|(provider, list)| (*provider, list.images.clone()))
+            .filter(|(provider, list)| self.ready.contains_key(provider) && !kind(list).is_empty())
+            .map(|(provider, list)| (*provider, kind(list).clone()))
             .collect();
         found.sort_by_key(|(provider, _)| *provider != self.active);
         found

@@ -123,11 +123,11 @@ impl ProviderConfig {
         Self { direct, ..self }
     }
 
-    /// 同一个接口的画图地址。Anthropic 没有画图接口。
-    pub(crate) fn images_endpoint(&self) -> Option<Url> {
-        let path = self.endpoint.path().strip_suffix("/chat/completions")?;
+    /// 同一个接口里的另一个地址，例如画图的 `/images/generations`。Anthropic 没有这些。
+    pub(crate) fn sibling(&self, path: &str) -> Option<Url> {
+        let base = self.endpoint.path().strip_suffix("/chat/completions")?;
         let mut url = self.endpoint.clone();
-        url.set_path(&format!("{path}/images/generations"));
+        url.set_path(&format!("{base}{path}"));
         Some(url)
     }
 
@@ -581,7 +581,7 @@ pub mod tests {
     }
 
     /// 依次用这些内容应答。
-    fn serve_each(replies: &[(&str, &str)]) -> (String, mpsc::Receiver<String>) {
+    pub fn serve_each(replies: &[(&str, &str)]) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
             "http://127.0.0.1:{}/v1/",

@@ -10,7 +10,8 @@ use std::{
 
 use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
 use nova_core::{
-    Attachment, AttachmentContent, AttachmentError, ImageKind, MAX_IMAGE_BYTES, decode_text, tr,
+    Attachment, AttachmentContent, AttachmentError, ImageKind, MAX_IMAGE_BYTES, Picture,
+    decode_text, tr,
 };
 use nova_documents::{Control, HEAD_BYTES, ReadError, from_text, is_document};
 
@@ -50,6 +51,58 @@ impl Source {
         };
         result.map_err(|error| format!("{name}: {error}"))
     }
+
+    /// 读成参考图。在后台线程上调用。
+    pub fn into_picture(self) -> Result<Picture, String> {
+        match self {
+            Self::File(path) => to_picture(&path),
+            Self::Pasted(image) => {
+                let bytes = match image.format {
+                    ImageFormat::Bmp => bmp_to_png(&image.bytes),
+                    _ => Some(image.bytes),
+                };
+                let failed = tr("粘贴的图片打不开", "The pasted picture cannot be opened");
+                bytes.and_then(picture).ok_or_else(|| failed.into())
+            }
+        }
+    }
+}
+
+/// 参考图的上限，画图接口最多收这么大。
+const MAX_PICTURE_BYTES: u64 = 50 * 1024 * 1024;
+
+/// 读一张图给画图或视频模型用。接口不收的格式转成 PNG。
+pub fn to_picture(path: &Path) -> Result<Picture, String> {
+    let name = file_name(path);
+    let fail = |reason: &str| format!("{name}: {reason}");
+    let size = path.metadata().map_err(|e| fail(&e.to_string()))?.len();
+    if size > MAX_PICTURE_BYTES {
+        return Err(fail(tr(
+            "图片超过 50 MB",
+            "The picture is larger than 50 MB",
+        )));
+    }
+    let bytes = std::fs::read(path).map_err(|e| fail(&e.to_string()))?;
+    picture(bytes).ok_or_else(|| {
+        fail(tr(
+            "打不开，请换成 PNG、JPEG 或 WebP 图片",
+            "Cannot be opened. Use a PNG, JPEG or WebP picture",
+        ))
+    })
+}
+
+fn picture(bytes: Vec<u8>) -> Option<Picture> {
+    let (kind, data) = match ImageKind::detect(&bytes) {
+        Some(kind) if kind != ImageKind::Gif => (kind, bytes),
+        _ => {
+            let image = image::load_from_memory(&bytes).ok()?;
+            let mut png = std::io::Cursor::new(Vec::new());
+            image.write_to(&mut png, image::ImageFormat::Png).ok()?;
+            (ImageKind::Png, png.into_inner())
+        }
+    };
+    let data = data.into();
+    Some(Picture { kind, data })
 }
 
 fn file_name(path: &Path) -> String {

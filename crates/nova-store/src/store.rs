@@ -374,6 +374,18 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
         tx.execute_batch("ALTER TABLE sessions ADD COLUMN parent TEXT; PRAGMA user_version = 7;")?;
         tx.commit()?;
     }
+    if version < 9 {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE works (
+                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL,
+                 prompt TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+                 detail TEXT NOT NULL, root TEXT NOT NULL, task TEXT, file TEXT,
+                 state TEXT NOT NULL, error TEXT, created INTEGER NOT NULL);
+             PRAGMA user_version = 9;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -502,6 +514,7 @@ mod tests {
         migrate(&mut db).unwrap();
         db.execute_batch(
             "DROP TABLE attachments; DROP TABLE agent_entries; DROP TABLE agent_sessions;
+             DROP TABLE works;
              ALTER TABLE messages DROP COLUMN model; DROP TABLE projects;
              ALTER TABLE sessions DROP COLUMN pinned;
              ALTER TABLE sessions DROP COLUMN archived;

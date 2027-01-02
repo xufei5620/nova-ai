@@ -5736,9 +5736,11 @@ name = "nova-providers"
 version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
+ "futures-channel",
  "futures-executor",
  "futures-util",
  "hyper-util",
+ "image",
  "nova-core",
  "reqwest 0.13.6",
  "serde",
@@ -7630,6 +7632,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
+ "mime_guess",
  "native-tls",
  "percent-encoding",
  "pin-project-lite",

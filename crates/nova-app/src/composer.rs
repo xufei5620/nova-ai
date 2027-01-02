@@ -54,12 +54,28 @@ pub fn composer(
         .child(
             div()
                 .flex()
-                .flex_wrap()
-                .items_center()
+                // 右边只有发送按钮时，它留在原位，左边的自己换行。
+                .when(right.len() > 1, |this| this.flex_wrap())
+                .items_end()
                 .justify_between()
                 .gap_1()
-                .child(div().flex().items_center().gap_1().children(left))
-                .child(div().flex().items_center().gap_1().children(right)),
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .children(left),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children(right),
+                ),
         );
     div().w_full().children(place).child(input)
 }

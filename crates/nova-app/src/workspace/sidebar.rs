@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use nova_agents::AgentKind;
 use nova_core::tr;
-use nova_store::{Place, Project, SessionSummary};
+use nova_store::{Place, Project, SessionSummary, WorkKind};
 
 use super::{Page, Workspace, search_label};
 use crate::{account, agent::brand_icon, team, theme::quiet, update};
@@ -991,6 +991,41 @@ impl Workspace {
             .tooltip(tr("新建", "New"))
             .selected(fresh && self.page == Page::Session)
             .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)));
+        let studios = [
+            (
+                WorkKind::Image,
+                "images",
+                Lucide::Image,
+                tr("图片", "Pictures"),
+            ),
+            (
+                WorkKind::Video,
+                "videos",
+                Lucide::Video,
+                tr("视频", "Videos"),
+            ),
+        ]
+        .map(|(kind, id, icon, label)| {
+            let busy = self.works.read(cx).is_running(kind);
+            let button = Button::new(id)
+                .ghost()
+                .tooltip(label)
+                .selected(self.page == Page::Studio(kind))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.show_studio(kind, window, cx)),
+                );
+            if self.sidebar.collapsed {
+                // 按钮自带的“加载中”会让它点不动，这里只换图标。
+                return match busy {
+                    true => button.child(Spinner::new().small()),
+                    false => button.icon(icon),
+                };
+            }
+            button.w_full().child(
+                entry(Icon::new(icon), label)
+                    .children(busy.then(|| div().ml_auto().child(Spinner::new().xsmall()))),
+            )
+        });
         let research = Button::new("research")
             .ghost()
             .tooltip(tr("科研", "Research"))
@@ -1023,6 +1058,7 @@ impl Workspace {
                 )
                 .child(create.icon(Lucide::SquarePen))
                 .children(self.render_bell(cx))
+                .children(studios)
                 .child(research.icon(Lucide::FlaskConical))
                 .children(waiting.map(|id| {
                     Button::new("waiting")
@@ -1172,14 +1208,20 @@ impl Workspace {
                     ),
             )
             .child(
-                create
-                    .w_full()
-                    .child(entry(Icon::new(Lucide::SquarePen), tr("新建", "New"))),
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        create
+                            .w_full()
+                            .child(entry(Icon::new(Lucide::SquarePen), tr("新建", "New"))),
+                    )
+                    .children(studios)
+                    .child(research.w_full().child(entry(
+                        Icon::new(Lucide::FlaskConical),
+                        tr("科研", "Research"),
+                    ))),
             )
-            .child(research.w_full().child(entry(
-                Icon::new(Lucide::FlaskConical),
-                tr("科研", "Research"),
-            )))
             .children(self.sidebar.searching.then(|| {
                 Input::new(&self.search)
                     .id("search")
