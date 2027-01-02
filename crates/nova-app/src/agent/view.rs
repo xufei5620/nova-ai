@@ -2659,7 +2659,7 @@ impl AgentView {
                 Button::new(("login", index))
                     .small()
                     .when(index == 0, |button| button.primary())
-                    .label(method.name.clone())
+                    .label(login_label(&method.name))
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.start_login(target.clone(), cx)),
                     )
@@ -2684,7 +2684,13 @@ impl AgentView {
                 " needs you to sign in. Your browser opens, and work continues afterwards.",
             )
         };
-        let text = format!("{}{}{hint}", self.kind.label(), tr(" ", ""));
+        let mut text = format!("{}{}{hint}", self.kind.label(), tr(" ", ""));
+        if self.last_prompt.is_some() {
+            text.push_str(tr(
+                "刚才发的消息还在，登录后会接着做。",
+                " Your message is kept and continues after you sign in.",
+            ));
+        }
         Some(self.render_card("login", text, actions, cx))
     }
 
@@ -3500,6 +3506,20 @@ impl Render for AgentView {
             }))
             .child(content)
     }
+}
+
+/// 登录方式的名字由各家工具给出，都是英文；认识的换成看得懂的说法。
+fn login_label(name: &str) -> SharedString {
+    match name {
+        "Claude Subscription" => tr("用 Claude 订阅账号登录", "Claude subscription"),
+        "Anthropic Console" => tr(
+            "用 Anthropic 控制台登录（按量付费）",
+            "Anthropic Console (pay as you go)",
+        ),
+        "ChatGPT" => tr("用 ChatGPT 账号登录", "ChatGPT account"),
+        other => return SharedString::from(other.to_string()),
+    }
+    .into()
 }
 
 #[cfg(test)]
