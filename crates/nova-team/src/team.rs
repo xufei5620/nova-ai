@@ -93,6 +93,9 @@ pub struct Run {
     /// 实际用的是哪一家的模型。不能确定时为空。
     pub vendor: Option<String>,
     tries: usize,
+    /// 和别人改了同一处，正在重新合。
+    #[serde(default)]
+    pub clash: bool,
 }
 
 /// 检查的人和动手的人是不是同一家。
@@ -177,6 +180,7 @@ impl Team {
             reply: String::new(),
             vendor: None,
             tries: 0,
+            clash: false,
         });
     }
 
@@ -349,6 +353,7 @@ impl Team {
         if !conflicts.is_empty() {
             let run = &mut self.runs[index];
             let ask = prompt::conflict(conflicts);
+            run.clash = true;
             run.tries += 1;
             if run.tries <= MAX_TRIES {
                 run.status = Status::Running;
@@ -369,6 +374,7 @@ impl Team {
         }
         self.runs[index].status = Status::Done;
         self.runs[index].tries = 0;
+        self.runs[index].clash = false;
         self.verdict = None;
         self.check_if_done(changed);
         self.start_ready()

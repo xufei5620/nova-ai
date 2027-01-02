@@ -1063,6 +1063,13 @@ impl TeamView {
             self.card(cx)
                 .child(head)
                 .child(div().text_sm().text_color(color).child(state))
+                // 不说明的话，第二次批准看起来和第一次一样。
+                .children((active && run.clash).then(|| {
+                    div().text_sm().text_color(muted).child(tr(
+                        "和别人改了同一处，它正在把两边合到一起，可能会再问你一次。",
+                        "Another AI changed the same lines. It is combining both and may ask you again.",
+                    ))
+                }))
                 .children(reply.map(|reply| {
                     div()
                         .text_sm()
