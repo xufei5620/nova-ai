@@ -3,7 +3,7 @@
 use gpui_kit::{
     assets::IconName as Lucide,
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _,
+        ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
         menu::{DropdownMenu as _, PopupMenuItem},
     },
@@ -16,6 +16,33 @@ use nova_store::Place;
 use super::Workspace;
 
 impl Workspace {
+    /// 进入或退出多选。
+    pub(super) fn select_several(&mut self, selecting: bool, cx: &mut Context<Self>) {
+        self.sidebar.selected = selecting.then(Vec::new);
+        cx.notify();
+    }
+
+    /// 不管光标在哪里，Esc 都能退出多选。开着确认框时，Esc 只关掉它。
+    pub(super) fn cancel_selection_on_escape(&self, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            if event.keystroke.key != "escape" || window.has_active_dialog(cx) {
+                return;
+            }
+            let selecting = this.update(cx, |this, cx| {
+                let selecting = this.sidebar.selected.is_some();
+                if selecting {
+                    this.select_several(false, cx);
+                }
+                selecting
+            });
+            if selecting.unwrap_or_default() {
+                cx.stop_propagation();
+            }
+        })
+        .detach();
+    }
+
     /// 改变选中会话的位置，然后退出选择。
     pub(super) fn change_selected(&mut self, change: impl Fn(&mut Place), cx: &mut Context<Self>) {
         for id in self.sidebar.selected.take().unwrap_or_default() {
@@ -73,18 +100,20 @@ impl Workspace {
             .tooltip(tr("删除", "Delete"))
             .disabled(count == 0)
             .on_click(move |_, window, cx| Self::confirm_delete_selected(&this, count, window, cx));
-        let done = Button::new("selected-done")
-            .ghost()
+        let cancel = Button::new("selected-cancel")
+            .outline()
             .small()
-            .icon(IconName::Close)
-            .tooltip(tr("不选了", "Done"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.sidebar.selected = None;
-                cx.notify();
-            }));
+            .label(tr("取消", "Cancel"))
+            .tooltip(tr("退出选择，也可以按 Esc", "Stop selecting, or press Esc"))
+            .on_click(cx.listener(|this, _, _, cx| this.select_several(false, cx)));
+        let title = match count {
+            0 => tr("点对话来选", "Pick chats").to_string(),
+            _ => format!("{} {count}", tr("已选", "Selected")),
+        };
         Some(
             div()
                 .pl_3()
+                .pr_1()
                 .py_1()
                 .flex()
                 .items_center()
@@ -93,15 +122,11 @@ impl Workspace {
                 .border_color(cx.theme().border)
                 .bg(cx.theme().background)
                 .text_sm()
-                .child(
-                    div()
-                        .flex_1()
-                        .child(format!("{} {count}", tr("已选", "Selected"))),
-                )
+                .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(moving)
                 .child(archive)
                 .child(delete)
-                .child(done)
+                .child(div().ml_1().child(cancel))
                 .into_any_element(),
         )
     }
