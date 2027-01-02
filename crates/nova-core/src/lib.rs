@@ -16,6 +16,6 @@ pub use attachment::{
 pub use backend::{Backend, EventSender, EventStream, SessionEvent, event_channel};
 pub use demo::DemoBackend;
 pub use drawing::{Area, Backdrop, Drawing, Picture, Quality, Ratio, Scale, Shape};
-pub use i18n::{Language, set_language, tr};
+pub use i18n::{Language, language, set_language, tr};
 pub use session::{ChatSession, Message, MessageStatus, Role};
 pub use video::{Film, Resolution};
