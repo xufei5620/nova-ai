@@ -84,8 +84,8 @@ impl Store {
                 params![session, index as i64, text, data],
             )?;
             tx.execute(
-                "UPDATE sessions SET updated = (SELECT MAX(updated) + 1 FROM sessions)
-                 WHERE id = ?1",
+                "UPDATE sessions SET updated = (SELECT MAX(updated) + 1 FROM sessions),
+                     used = unixepoch() WHERE id = ?1",
                 params![session],
             )?;
             tx.commit()

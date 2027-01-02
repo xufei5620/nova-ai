@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -10,15 +11,14 @@ use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::{FutureExt as _, StreamExt as _};
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-        WindowExt as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
         button::{Button, ButtonVariant, ButtonVariants as _},
         clipboard::Clipboard,
         diff::{Diff, DiffFile, DiffState},
         input::{InputEvent, Textarea, TextareaState},
         menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
         message_scroller::{MessageScroller, MessageScrollerState},
-        resizable::{h_resizable, resizable_panel},
+        progress::{Progress as ProgressBar, ProgressCircle},
         spinner::Spinner,
         text::{TextView, TextViewState},
     },
@@ -26,10 +26,10 @@ use gpui_kit::{
     *,
 };
 use nova_agents::{
-    AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, ConfigOption, Entry, FieldAnswer,
-    InstallStep, LoginMethod, PermissionRequest, PlanStep, PlanStepStatus, Prompt, QuestionRequest,
-    SessionStart, Setup, SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus,
-    Transcript, TurnEnd, file_patch, open_login, preview_change, relative_path,
+    AgentCommand, AgentEvent, AgentHandle, AgentKind, Approval, ChoiceKind, ConfigOption, Entry,
+    FieldAnswer, LoginMethod, PermissionRequest, Prompt, QuestionRequest, SessionStart, Setup,
+    SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus, Transcript, TurnEnd,
+    file_patch, open_login, preview_change, relative_path,
 };
 use nova_core::{Attachment, AttachmentContent, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
@@ -39,18 +39,24 @@ use super::{
     AgentHost,
     changes::{ChangesEvent, ChangesView},
     commands,
+    downloads::{Download, Downloaded, Downloads},
     labels::{
-        brand_icon, choice_label, extra_label, is_unrestricted, mode_hint, option_label,
-        plan_choice_label, scope_label, tool_icon,
+        brand_icon, choice_label, extra_label, is_unrestricted, mode_hint, plan_choice_label,
+        scope_label, tool_icon,
     },
+    model_picker::{Chosen, ModelPicker},
     question::{Answered, QuestionCard},
     steps,
 };
 use crate::{
     attachments::{ImageCache, Source, from_clipboard},
-    composer::{Worker, composer, send_button, stop_button, worker_picker},
+    composer::{
+        PlaceChoice, Worker, composer, folder_project, place_picker, send_button, stop_button,
+        worker_picker,
+    },
     handoff,
     reply_text::shown,
+    side_panel::{self, Progress, SidePanel, Source as PanelSource, Step, StepState},
 };
 
 /// 两次界面刷新的最小间隔。期间到达的事件合并成一次更新。
@@ -62,25 +68,36 @@ const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 const TITLE_CHARS: usize = 30;
 /// 工具输出在界面里最多显示的行数。
 const OUTPUT_LINES: usize = 200;
-/// 窗口比这窄时，改动和对话不并排，只显示其中一个。
-const SIDE_BY_SIDE: Pixels = px(1000.);
 const NODE_URL: &str = "https://nodejs.org/";
 /// 失败后点“继续”时发出的话。
 fn resume_text() -> &'static str {
     tr("继续", "Continue")
 }
 
-fn placeholder(running: bool) -> &'static str {
+fn placeholder(kind: AgentKind, running: bool, steering: bool) -> SharedString {
+    if running && !steering {
+        return tr(
+            "可以先发下一条，它做完这一轮就看",
+            "Send the next message now. It reads it after this turn",
+        )
+        .into();
+    }
     if running {
         return tr(
             "可以随时补充要求，它会边做边看",
             "Add to your request at any time",
-        );
+        )
+        .into();
     }
-    tr(
-        "说说要做什么，Enter 发送，Shift+Enter 换行",
-        "Say what you need. Enter sends, Shift+Enter adds a line",
+    format!(
+        "{} {} {}",
+        tr("和", "Work with"),
+        kind.label(),
+        tr("一起工作", "")
     )
+    .trim_end()
+    .to_string()
+    .into()
 }
 
 pub enum AgentEventKind {
@@ -90,6 +107,8 @@ pub enum AgentEventKind {
     Record(AgentRecord),
     /// 开始或不再等用户审批、回答。
     Approval,
+    /// 发第一条消息之前换了文件夹。
+    FolderChanged,
     /// 发第一条消息之前，用户改选了普通聊天。
     SwitchToChat {
         text: String,
@@ -116,11 +135,10 @@ pub struct Restored {
 enum SetupState {
     Checking,
     Done(Setup),
-    Installing(InstallStep),
-    Failed(String),
 }
 
 /// 输入框里等着发送的附件。
+#[derive(PartialEq)]
 enum Attached {
     /// 图片，直接交给它看。
     Content(Attachment),
@@ -156,8 +174,18 @@ struct SavedOptions {
     options: Vec<ConfigOption>,
 }
 
-fn options_key(kind: AgentKind) -> String {
-    format!("agent-options-{}", kind.key())
+/// 12345 写成 12k。
+fn short_count(count: u64) -> String {
+    match count {
+        0..1000 => count.to_string(),
+        1000..1_000_000 => format!("{}k", count / 1000),
+        _ => format!("{:.1}M", count as f64 / 1e6),
+    }
+}
+
+fn options_key(kind: AgentKind, demo: bool) -> String {
+    let demo = if demo { "demo-" } else { "" };
+    format!("agent-options-{demo}{}", kind.key())
 }
 
 struct Preview {
@@ -168,7 +196,7 @@ struct Preview {
 }
 
 /// 输入框底部有固定位置的选项类别。其余选项放进“+”菜单。
-const PLACED: [&str; 4] = ["model", "thought_level", "mode", PLAN_SWITCH];
+const PLACED: [&str; 5] = ["model", "thought_level", "speed", "mode", PLAN_SWITCH];
 /// Codex 的计划模式是单独的开关，Claude Code 的是一种权限方式。
 const PLAN_SWITCH: &str = "collaboration_mode";
 
@@ -198,6 +226,10 @@ pub struct AgentView {
     remote: Option<String>,
     baseline: Option<String>,
     setup: SetupState,
+    downloads: Entity<Downloads>,
+    /// 组件还在下载时就点了发送，准备好之后自动发出去。
+    send_when_ready: bool,
+    models: Entity<ModelPicker>,
     log: Transcript,
     /// 与对话里的文字段落对应，滚动到时才创建。
     rendered: Vec<Option<Entity<TextViewState>>>,
@@ -243,10 +275,12 @@ pub struct AgentView {
     plan_open: bool,
     changes: Entity<ChangesView>,
     changes_error: Option<SnapshotError>,
-    show_changes: bool,
+    panel: Entity<SidePanel>,
     input: Entity<TextareaState>,
     /// 输入框里的提示是不是工作期间的那一句。
-    hinted: bool,
+    hinted: (AgentKind, bool, bool),
+    /// 工作途中能不能马上看到补充的话。不能的会等这一轮结束。
+    steering: bool,
     attached: Vec<Attached>,
     attach_error: Option<SharedString>,
     images: ImageCache,
@@ -254,7 +288,7 @@ pub struct AgentView {
     sent_images: HashMap<usize, Vec<Attachment>>,
     window: AnyWindowHandle,
     scroller: Entity<MessageScrollerState>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 5],
 }
 
 impl AgentView {
@@ -271,15 +305,28 @@ impl AgentView {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
                 .submit_on_enter(true)
-                .placeholder(placeholder(false))
+                .placeholder(placeholder(AgentKind::Claude, false, true))
         });
         let changes = cx.new(ChangesView::new);
+        let downloads = Downloads::shared(&host, &store, cx);
+        let models = cx.new(|cx| ModelPicker::new(AgentKind::Claude, cx));
         let subscriptions = [
+            cx.observe(&downloads, |_, _, cx| cx.notify()),
+            cx.subscribe(&downloads, |this, _, Downloaded(kind), cx| {
+                if this.kind == *kind {
+                    this.check(true, cx);
+                }
+            }),
+            cx.subscribe(&models, |this, _, chosen: &Chosen, cx| {
+                this.set_option(chosen.category, chosen.value.clone(), cx)
+            }),
             cx.subscribe_in(&input, window, |this, _, event, window, cx| {
                 match event {
                     InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                     // 打开旧任务时不急着连，开始写字才连，发送时就不用等。
                     InputEvent::Change => {
+                        // 又在改了，等用户重新点发送。
+                        this.send_when_ready = false;
                         this.warm_up(cx);
                         cx.notify();
                     }
@@ -310,6 +357,26 @@ impl AgentView {
             ),
         };
         let count = entries.len();
+        let (this, main) = (cx.weak_entity(), cx.weak_entity());
+        let source = PanelSource {
+            recap: Some(Rc::new(move |cx| {
+                let main = main.upgrade();
+                main.map(|main| main.read(cx).recap(handoff::recap))
+                    .unwrap_or_default()
+            })),
+            progress: Some(Rc::new(move |cx| {
+                let this = this.upgrade();
+                this.map(|this| this.read(cx).progress())
+                    .unwrap_or_default()
+            })),
+            changes: Some(changes.clone()),
+            folder: cwd.clone(),
+            pickable: false,
+        };
+        let panel = cx.new(|cx| {
+            let (id, store) = (id.clone(), store.clone());
+            SidePanel::new(id, store, source, !fresh, window, cx)
+        });
         let mut this = Self {
             id,
             store,
@@ -320,6 +387,9 @@ impl AgentView {
             remote,
             baseline,
             setup: SetupState::Checking,
+            downloads,
+            send_when_ready: false,
+            models,
             log: Transcript::with_entries(entries),
             rendered: vec![None; count],
             expanded: HashSet::new(),
@@ -353,9 +423,10 @@ impl AgentView {
             plan_open: false,
             changes,
             changes_error: None,
-            show_changes: false,
+            panel,
             input,
-            hinted: false,
+            hinted: (AgentKind::Claude, false, true),
+            steering: true,
             attached: Vec::new(),
             attach_error: None,
             images: ImageCache::default(),
@@ -379,9 +450,15 @@ impl AgentView {
 
     pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
-            input.set_placeholder(placeholder(self.running), window, cx)
+            input.set_placeholder(
+                placeholder(self.kind, self.running, self.steering),
+                window,
+                cx,
+            )
         });
         self.changes.update(cx, |_, cx| cx.notify());
+        self.panel
+            .update(cx, |panel, cx| panel.language_changed(window, cx));
         let count = self.log.entries().len();
         self.scroller
             .update(cx, |scroller, cx| scroller.remeasure_items(0..count, cx));
@@ -412,6 +489,7 @@ impl AgentView {
         !self.input.read(cx).value().trim().is_empty()
             || !self.attached.is_empty()
             || self.changes.read(cx).has_comments()
+            || self.panel.read(cx).has_unsaved(cx)
     }
 
     /// 正在执行，或者在等用户审批。
@@ -442,7 +520,7 @@ impl AgentView {
     fn check(&mut self, connect: bool, cx: &mut Context<Self>) {
         self.setup = SetupState::Checking;
         let (host, kind) = (self.host.clone(), self.kind);
-        let saved = self.store.setting(&options_key(kind));
+        let saved = self.store.setting(&options_key(kind, self.host.is_demo()));
         cx.spawn(async move |this, cx| {
             let setup = cx.background_spawn(async move { host.check(kind) }).await;
             let saved = saved.await.ok().and_then(Result::ok).flatten();
@@ -456,6 +534,7 @@ impl AgentView {
                 if connect {
                     this.connect(cx);
                 }
+                this.send_waiting(cx);
                 cx.notify();
             });
         })
@@ -487,8 +566,8 @@ impl AgentView {
     /// 记下选过的模型和思考强度，以及现在有哪些选项。
     fn save_options(&mut self) {
         let mut chosen = self.saved.chosen.clone();
-        // 其他选项可能更费额度或放宽权限，只在这个任务里有效。
-        let kept = ["model", "thought_level"];
+        // 其他选项可能放宽权限，或者在界面上不显眼，只在这个任务里有效。
+        let kept = ["model", "thought_level", "speed"];
         for (key, value) in &self.chosen {
             if kept.contains(&key.as_str()) {
                 chosen.retain(|(known, _)| known != key);
@@ -502,44 +581,31 @@ impl AgentView {
         if saved != self.saved
             && let Ok(text) = serde_json::to_string(&saved)
         {
-            drop(self.store.set_setting(&options_key(self.kind), text));
+            drop(
+                self.store
+                    .set_setting(&options_key(self.kind, self.host.is_demo()), text),
+            );
             self.saved = saved;
         }
     }
 
-    fn install(&mut self, reuse: bool, cx: &mut Context<Self>) {
-        self.setup = SetupState::Installing(InstallStep::Connector);
-        let (host, kind) = (self.host.clone(), self.kind);
-        let (progress, mut steps) = futures_channel::mpsc::unbounded();
-        let result = cx.background_spawn(async move {
-            host.install(kind, reuse, &|step| {
-                let _ = progress.unbounded_send(step);
-            })
-        });
-        cx.spawn(async move |this, cx| {
-            // 装完或失败时发送端关闭，循环结束。
-            while let Some(step) = steps.next().await {
-                let _ = this.update(cx, |this, cx| {
-                    if this.kind == kind {
-                        this.setup = SetupState::Installing(step);
-                        cx.notify();
-                    }
-                });
-            }
-            let result = result.await;
-            let _ = this.update(cx, |this, cx| {
-                if this.kind != kind {
-                    return;
-                }
-                match result {
-                    Ok(()) => this.check(true, cx),
-                    Err(error) => this.setup = SetupState::Failed(error),
-                }
-                cx.notify();
+    #[cfg(test)]
+    fn is_checking(&self) -> bool {
+        matches!(self.setup, SetupState::Checking)
+    }
+
+    /// 下载组件期间点的发送，现在可以发了。
+    fn send_waiting(&mut self, cx: &mut Context<Self>) {
+        if !self.send_when_ready || self.command().is_none() {
+            return;
+        }
+        self.send_when_ready = false;
+        let (this, window) = (cx.weak_entity(), self.window);
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.send(window, cx));
             });
-        })
-        .detach();
-        cx.notify();
+        });
     }
 
     fn command(&self) -> Option<&AgentCommand> {
@@ -583,6 +649,8 @@ impl AgentView {
         self.options.clear();
         self.chosen.clear();
         self.saved = SavedOptions::default();
+        self.commands.clear();
+        self.usage = None;
         self.kind = kind;
         self.check(true, cx);
     }
@@ -618,7 +686,20 @@ impl AgentView {
         }
     }
 
+    fn choose_place(&mut self, place: PlaceChoice, cx: &mut Context<Self>) {
+        match place {
+            PlaceChoice::Project(project) => self.set_folder(project.key.into(), cx),
+            PlaceChoice::PickFolder => self.pick_folder(cx),
+            PlaceChoice::Nowhere => {}
+        }
+    }
+
     fn hand_off_text(&self, cx: &App) -> String {
+        let next = self.input.read(cx).value();
+        self.recap(|requests, reply, files| handoff::text(requests, reply, files, next.trim()))
+    }
+
+    fn recap(&self, write: impl FnOnce(&[&str], &str, &[String]) -> String) -> String {
         let entries = self.log.entries();
         let requests: Vec<_> = entries
             .iter()
@@ -645,8 +726,7 @@ impl AgentView {
                 }
             }
         }
-        let next = self.input.read(cx).value();
-        handoff::text(&requests, reply.unwrap_or_default(), &files, next.trim())
+        write(&requests, reply.unwrap_or_default(), &files)
     }
 
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
@@ -671,7 +751,13 @@ impl AgentView {
             return;
         }
         self.disconnect();
-        self.cwd = Some(path);
+        if !self.recent.contains(&path) {
+            self.recent.insert(0, path.clone());
+        }
+        self.cwd = Some(path.clone());
+        self.panel
+            .update(cx, |panel, cx| panel.set_folder(Some(path), cx));
+        cx.emit(AgentEventKind::FolderChanged);
         self.connect(cx);
         cx.notify();
     }
@@ -791,6 +877,8 @@ impl AgentView {
             let _ = this.update(cx, |this, cx| {
                 for result in results {
                     match result {
+                        // 同一个文件拖两次只留一份。
+                        Ok(item) if this.attached.contains(&item) => {}
                         Ok(item) => this.attached.push(item),
                         Err(error) => this.attach_error = Some(error.into()),
                     }
@@ -804,6 +892,10 @@ impl AgentView {
     // ---- 一轮对话 ----
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.command().is_none() {
+            self.send_later(cx);
+            return;
+        }
         let mut prompt = Prompt::from(self.input.read(cx).value().trim().to_string());
         for item in &self.attached {
             match item {
@@ -819,9 +911,35 @@ impl AgentView {
         }
     }
 
+    /// 还不能用时点了发送：需要的话开始下载，准备好了再发。
+    fn send_later(&mut self, cx: &mut Context<Self>) {
+        if self.cwd.is_none() || !self.has_draft(cx) {
+            return;
+        }
+        if let SetupState::Done(setup) = &self.setup {
+            let Setup::NeedsInstall { reuse, .. } = setup else {
+                return;
+            };
+            let (kind, reuse) = (self.kind, *reuse);
+            self.downloads
+                .update(cx, |downloads, cx| downloads.start(kind, reuse, cx));
+        }
+        self.send_when_ready = true;
+        cx.notify();
+    }
+
     /// 工作期间也能发，算中途补充。
     fn can_submit(&self) -> bool {
         self.cwd.is_some() && self.command().is_some() && self.login.is_none()
+    }
+
+    /// 组件没准备好时也能点，见 [`Self::send_later`]。
+    fn can_send(&self) -> bool {
+        let waiting = match &self.setup {
+            SetupState::Checking => true,
+            SetupState::Done(setup) => matches!(setup, Setup::NeedsInstall { .. }),
+        };
+        self.can_submit() || (self.cwd.is_some() && waiting && !self.send_when_ready)
     }
 
     pub fn submit(&mut self, text: String, cx: &mut Context<Self>) -> bool {
@@ -851,6 +969,7 @@ impl AgentView {
         if first {
             drop(self.store.create_session(summary.clone()));
             self.save_record(cx);
+            self.panel.update(cx, |panel, cx| panel.keep(cx));
         }
         self.failed = false;
         let images: Vec<_> = prompt
@@ -1016,7 +1135,9 @@ impl AgentView {
                 id,
                 options,
                 context_lost,
+                steering,
             } => {
+                self.steering = steering;
                 self.options = options;
                 self.save_options();
                 self.broken = false;
@@ -1255,6 +1376,7 @@ impl AgentView {
     }
 
     fn refresh_changes(&mut self, cx: &mut Context<Self>) {
+        self.panel.update(cx, |panel, cx| panel.refresh(cx));
         let Some(error) = &self.changes_error else {
             self.changes.update(cx, |changes, cx| changes.refresh(cx));
             return;
@@ -1297,7 +1419,6 @@ impl AgentView {
                     });
                 }
             }
-            ChangesEvent::Close => self.show_changes = false,
         }
         cx.notify();
     }
@@ -1521,14 +1642,14 @@ impl AgentView {
         window.open_alert_dialog(cx, move |alert, _, _| {
             let (this, value) = (this.clone(), value.clone());
             alert
-                .title(tr("完全放行？", "Give full access?"))
+                .title(tr("开启完全访问？", "Turn on full access?"))
                 .description(tr(
-                    "它可以不经询问修改和删除电脑上的任何文件、运行任何命令、访问网络。只对当前这次连接有效。",
-                    "It can change or delete any file on this computer, run any command and use the network without asking. This lasts only for the current connection.",
+                    "开启后它不再问你，就能修改和删除电脑上的任何文件（不只是这个项目）、运行任何命令、访问网络。万一出错，可能丢失文件或泄露内容。只在这个对话里有效，断开重连后要重新开启。",
+                    "It will change or delete any file on this computer (not only this project), run any command and use the network without asking. A mistake could lose files or leak data. This applies only to this chat and ends when it reconnects.",
                 ))
                 .show_cancel(true)
                 .cancel_text(tr("取消", "Cancel"))
-                .ok_text(tr("完全放行", "Give full access"))
+                .ok_text(tr("开启完全访问", "Turn on full access"))
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, _, cx| {
                     let _ = this.update(cx, |this, cx| {
@@ -1548,7 +1669,6 @@ impl AgentView {
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let count = self.changes.read(cx).file_count(cx);
         let folder = self.cwd.clone().map(|cwd| {
             Button::new("open-folder")
                 .ghost()
@@ -1578,87 +1698,62 @@ impl AgentView {
             )
             .children(folder)
             .child(div().flex_1())
-            .child(
-                Button::new("toggle-changes")
-                    .ghost()
-                    .small()
-                    .label(format!("{} ({count})", tr("改动", "Changes")))
-                    .selected(self.show_changes)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_changes = !this.show_changes;
-                        if this.show_changes {
-                            this.refresh_changes(cx);
-                        }
-                        cx.notify();
-                    })),
-            )
+            .children(side_panel::toggle_button(&self.panel, cx))
     }
 
-    /// 权限、模型或思考强度的选择按钮。
-    fn render_option(&self, category: &'static str, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let option = self
-            .options
-            .iter()
-            .find(|o| o.category == category)?
-            .clone();
+    /// 权限的选择按钮。模型和思考强度见 [`ModelPicker`]。
+    fn render_mode(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let option = self.options.iter().find(|o| o.category == "mode")?.clone();
         if option.choices.is_empty() {
             return None;
         }
-        let current = option
-            .choices
-            .iter()
-            .find(|choice| choice.value == option.current)
-            .map_or_else(
-                || option.current.clone(),
-                |c| choice_label(self.kind, &option, c),
-            );
-        let is_mode = category == "mode";
         let kind = self.kind;
-        let risky = is_mode && is_unrestricted(kind, &option.current);
+        let chosen = option.choices.iter().find(|c| c.value == option.current);
+        let current = chosen.map_or_else(
+            || option.current.clone(),
+            |choice| choice_label(kind, &option, choice),
+        );
+        let risky = is_unrestricted(kind, &option.current);
         let this = cx.weak_entity();
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             // 计划模式在“+”菜单里开关。
-            let choices = option
-                .choices
-                .iter()
-                .filter(|c| !is_mode || c.value != "plan");
-            let menu = menu.scrollable(true).max_h(px(420.));
+            let choices = option.choices.iter().filter(|c| c.value != "plan");
             choices.fold(menu, |menu, choice| {
                 let (this, value) = (this.clone(), choice.value.clone());
                 let label = choice_label(kind, &option, choice);
-                let hint = if is_mode {
-                    mode_hint(kind, choice)
-                } else {
-                    choice.description.clone()
-                };
-                let item = commands::menu_item(label, hint);
+                let item = commands::menu_item(label, mode_hint(kind, choice));
                 menu.item(item.checked(choice.value == option.current).on_click(
                     move |_, window, cx| {
-                        if is_mode && is_unrestricted(kind, &value) {
+                        if is_unrestricted(kind, &value) {
                             Self::confirm_unrestricted(&this, value.clone(), window, cx);
                             return;
                         }
-                        let _ = this
-                            .update(cx, |this, cx| this.set_option(category, value.clone(), cx));
+                        let _ =
+                            this.update(cx, |this, cx| this.set_option("mode", value.clone(), cx));
                     },
                 ))
             })
         };
-        let button = Button::new(SharedString::from(format!("option-{category}")))
-            .ghost()
-            .small()
-            .label(current)
-            .tooltip(option_label(category))
-            .when(risky, |button| button.danger())
-            .dropdown_caret(true);
-        let anchor = if is_mode {
-            Anchor::BottomLeft
-        } else {
-            Anchor::BottomRight
-        };
         Some(
-            button
-                .dropdown_menu_with_anchor(anchor, menu)
+            Button::new("option-mode")
+                .ghost()
+                .small()
+                .label(current)
+                .tooltip(if risky {
+                    tr(
+                        "完全访问：它不会再问你，能改动电脑上的任何文件",
+                        "Full access: it never asks and can change any file",
+                    )
+                } else {
+                    tr("权限", "Permissions")
+                })
+                // 一直醒目，免得忘了自己开着。
+                .when(risky, |button| {
+                    let icon = gpui_kit::assets::IconName::ShieldAlert;
+                    button.danger().icon(Icon::new(icon))
+                })
+                .dropdown_caret(true)
+                .dropdown_menu_with_anchor(Anchor::BottomLeft, menu)
                 .into_any_element(),
         )
     }
@@ -1671,7 +1766,7 @@ impl AgentView {
             let _ = this.update(cx, |this, cx| this.choose_worker(worker, window, cx));
         });
         left.push(picker.into_any_element());
-        left.extend(self.render_option("mode", cx));
+        left.extend(self.render_mode(cx));
         // Claude Code 的计划模式已经显示在权限按钮上。
         if self
             .plan_switch()
@@ -1687,9 +1782,10 @@ impl AgentView {
                     .into_any_element(),
             );
         }
-        let mut right: Vec<_> = self.render_usage(cx).into_iter().collect();
-        right.extend(self.render_option("model", cx));
-        right.extend(self.render_option("thought_level", cx));
+        let mut right = vec![
+            self.render_usage(cx),
+            self.models.clone().into_any_element(),
+        ];
         let empty = self.input.read(cx).value().trim().is_empty() && self.attached.is_empty();
         if self.running {
             right.push(
@@ -1701,12 +1797,24 @@ impl AgentView {
         if !self.running || !empty {
             right.push(
                 send_button("send-agent")
-                    .disabled(empty || !self.can_submit())
+                    .disabled(empty || !self.can_send())
                     .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
                     .into_any_element(),
             );
         }
         let attached = self.render_attached(cx);
+        let place = (!self.started()).then(|| {
+            let recent = self.recent.clone();
+            let this = cx.weak_entity();
+            place_picker(
+                self.cwd.as_deref().map(folder_project),
+                false,
+                move |_| recent.iter().map(|path| folder_project(path)).collect(),
+                move |place, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.choose_place(place, cx));
+                },
+            )
+        });
         let view = cx.entity();
         let input = Textarea::new(&self.input)
             .appearance(false)
@@ -1729,7 +1837,7 @@ impl AgentView {
             .flex_col()
             .gap_2()
             .children(self.render_suggestions(cx))
-            .child(composer(attached, input, left, right, cx))
+            .child(composer(place, attached, input, left, right, cx))
     }
 
     /// “+”菜单。只列出它现在真能用的。
@@ -1902,27 +2010,42 @@ impl AgentView {
         )
     }
 
-    /// 对话占了多少，快满时提醒。
-    fn render_usage(&self, cx: &App) -> Option<AnyElement> {
-        let (used, size) = self.usage?;
-        let percent = (used * 100 / size).min(100);
-        // 平时不需要关心。
-        if percent < 50 {
-            return None;
-        }
+    /// 上下文用了多少，一直显示。快满时换成提醒的颜色。
+    fn render_usage(&self, cx: &App) -> AnyElement {
+        let percent = self
+            .usage
+            .map_or(0, |(used, size)| (used * 100 / size).min(100));
+        let tip = match self.usage {
+            Some((used, size)) => format!(
+                "{} {percent}% · {} / {}",
+                tr("上下文已用", "Context used"),
+                short_count(used),
+                short_count(size)
+            ),
+            None => tr(
+                "上下文：发出消息后显示用了多少",
+                "Context: shows how much is used once you send a message",
+            )
+            .into(),
+        };
         let color = if percent >= 80 {
             cx.theme().warning
         } else {
             cx.theme().muted_foreground
         };
-        Some(
-            div()
-                .id("context-usage")
-                .text_xs()
-                .text_color(color)
-                .child(format!("{} {percent}%", tr("对话长度", "Context")))
-                .into_any_element(),
-        )
+        Button::new("context-usage")
+            .ghost()
+            .small()
+            .child(
+                ProgressCircle::new("context-ring")
+                    .value(percent as f32)
+                    .color(color),
+            )
+            .when(percent >= 80, |button| {
+                button.child(div().text_color(color).child(format!("{percent}%")))
+            })
+            .tooltip(tip)
+            .into_any_element()
     }
 
     fn render_attached(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1982,91 +2105,48 @@ impl AgentView {
             .child(div().min_w_0().truncate().child(SharedString::from(name)))
     }
 
-    /// 发第一条消息之前：选文件夹。
-    fn render_start(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let recent = self
-            .recent
-            .iter()
-            .filter(|path| self.cwd.as_ref() != Some(*path))
-            .take(5)
-            .enumerate()
-            .map(|(index, path)| {
-                let target = path.clone();
-                Button::new(("recent", index))
-                    .ghost()
-                    .small()
-                    .icon(IconName::Folder)
-                    .label(path.to_string_lossy().into_owned())
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.set_folder(target.clone(), cx)),
-                    )
-            })
-            .collect::<Vec<_>>();
-        let heading = |text: &'static str, cx: &App| {
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(text)
+    /// 发第一条消息之前显示的。在哪个文件夹里做，就在输入框上面选。
+    fn render_start(&self, cx: &App) -> AnyElement {
+        let mode = self.options.iter().find(|o| o.category == "mode");
+        let asks = mode.is_none_or(|mode| self.kind.approval(&mode.current) == Some(Approval::Ask));
+        let note = if self.cwd.is_some() {
+            if asks {
+                tr(
+                    "它在下面选的文件夹里工作。修改文件、运行命令前都会先问你，改动可以撤销。",
+                    "It works in the folder below. It asks before changing files or running commands, and edits can be undone.",
+                )
+            } else {
+                tr(
+                    "它在下面选的文件夹里工作，有些操作不会先问你。改动可以撤销。",
+                    "It works in the folder below and will do some things without asking. Edits can be undone.",
+                )
+            }
+        } else {
+            tr(
+                "先在下面选一个文件夹，它会在里面工作。请只选你信任的文件夹。",
+                "Choose a folder below for it to work in. Pick only folders you trust.",
+            )
         };
         div()
-            .id("agent-start")
-            .size_full()
-            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .px_4()
+            .child(brand_icon(self.kind).size_8())
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(760.))
-                    .mx_auto()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_lg()
-                            .child(brand_icon(self.kind))
-                            .child(format!(
-                                "{}{}",
-                                self.kind.label(),
-                                tr(" 会在你选的文件夹里干活", " works in the folder you choose")
-                            )),
-                    )
-                    .child(heading(tr("工作文件夹", "Working folder"), cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .children(self.cwd.as_ref().map(|path| {
-                                div().child(SharedString::from(path.to_string_lossy().into_owned()))
-                            }))
-                            .child(
-                                Button::new("pick-folder")
-                                    .icon(IconName::FolderOpen)
-                                    .label(if self.cwd.is_some() {
-                                        tr("更换", "Change")
-                                    } else {
-                                        tr("选择文件夹", "Choose a folder")
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.pick_folder(cx))),
-                            ),
-                    )
-                    .when(!recent.is_empty(), |this| {
-                        this.child(heading(tr("最近用过", "Recent"), cx))
-                            .child(div().flex().flex_col().items_start().children(recent))
-                    })
-                    .child(heading(
-                        tr(
-                            "默认每次修改文件、运行命令前都会问你，改错了也能撤销。它用你的身份运行，请只选信任的文件夹。",
-                            "By default it asks before every file change and command, and you can undo its edits. It runs as you, so choose only folders you trust.",
-                        ),
-                        cx,
-                    )),
+                    .text_2xl()
+                    .child(tr("我们来做点什么？", "What shall we build?")),
             )
+            .child(
+                div()
+                    .text_sm()
+                    .text_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(note),
+            )
+            .into_any_element()
     }
 
     /// 不能直接使用时的说明和下一步。
@@ -2077,31 +2157,15 @@ impl AgentView {
                 .label(tr("重新检查", "Check again"))
                 .on_click(cx.listener(|this, _, _, cx| this.check(true, cx)))
         };
+        if let Some(download) = self.downloads.read(cx).state(self.kind).cloned() {
+            return Some(self.render_download(&download, cx));
+        }
         let (text, actions): (String, Vec<AnyElement>) = match &self.setup {
             SetupState::Done(Setup::Ready(_)) => return None,
             SetupState::Checking => (
                 tr("正在检查运行环境…", "Checking your setup…").into(),
                 vec![Spinner::new().small().into_any_element()],
             ),
-            SetupState::Installing(step) => (
-                match step {
-                    InstallStep::Runtime(percent) => format!(
-                        "{} {percent}%",
-                        tr(
-                            "第 1 步，共 2 步：正在下载运行环境",
-                            "Step 1 of 2: downloading the runtime"
-                        )
-                    ),
-                    InstallStep::Connector => format!(
-                        "{} {}{}",
-                        tr("正在下载", "Downloading"),
-                        self.kind.label(),
-                        tr(" 的组件，可能需要几分钟…", ". This can take a few minutes…")
-                    ),
-                },
-                vec![Spinner::new().small().into_any_element()],
-            ),
-            SetupState::Failed(error) => (error.clone(), vec![recheck(cx).into_any_element()]),
             SetupState::Done(Setup::NodeMissing) => {
                 let text = tr(
                     "需要先安装 Node.js 22 或更新的版本，装好后点“重新检查”。",
@@ -2124,24 +2188,104 @@ impl AgentView {
                     "{} {} {} {size} MB{}",
                     tr("第一次用", "The first time you use"),
                     self.kind.label(),
+                    tr("要先准备组件，大约占", "it needs its components, about"),
                     tr(
-                        "要先下载它的组件，大约占",
-                        "it needs to download its components, about"
-                    ),
-                    tr(
-                        "。点一下就行，不用自己装别的东西。",
-                        ". One click is enough; nothing else to install."
+                        "。不用自己装别的东西，写好要求直接发送也可以。",
+                        ". Nothing else to install, and you can also just send your message."
                     ),
                 );
                 let install = Button::new("install-agent")
                     .primary()
                     .small()
-                    .label(tr("下载并开始使用", "Download and start"))
-                    .on_click(cx.listener(move |this, _, _, cx| this.install(reuse, cx)));
+                    .label(tr("现在准备", "Get it ready"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let kind = this.kind;
+                        this.downloads
+                            .update(cx, |downloads, cx| downloads.start(kind, reuse, cx));
+                    }));
                 (text, vec![install.into_any_element()])
             }
         };
         Some(self.render_card("setup", text, actions, cx))
+    }
+
+    fn render_download(&self, download: &Download, cx: &mut Context<Self>) -> AnyElement {
+        let kind = self.kind;
+        if let Download::Failed(error) = download {
+            let retry = Button::new("retry-download")
+                .primary()
+                .small()
+                .label(tr("再试一次", "Try again"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let reuse = matches!(
+                        this.setup,
+                        SetupState::Done(Setup::NeedsInstall { reuse: true, .. })
+                    );
+                    this.downloads
+                        .update(cx, |downloads, cx| downloads.start(kind, reuse, cx));
+                }));
+            return self.render_card("setup", error.clone(), vec![retry.into_any_element()], cx);
+        }
+        let percent = download.percent();
+        let text = match download {
+            Download::Waiting => format!(
+                "{}{}",
+                kind.label(),
+                tr(" 在排队，前一个准备好就轮到它", " is next in line")
+            ),
+            _ => format!(
+                "{} {} {percent}%",
+                tr("正在准备", "Getting ready:"),
+                kind.label()
+            ),
+        };
+        let note = if self.send_when_ready {
+            tr(
+                "准备好后自动发送你写的内容。",
+                "Your message will be sent when it is ready.",
+            )
+        } else {
+            tr(
+                "可以先写要求，也可以去别的对话，不影响下载。",
+                "Write your request now or switch chats; this keeps going.",
+            )
+        };
+        let cancel = Button::new("cancel-download")
+            .ghost()
+            .small()
+            .label(tr("取消", "Cancel"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.send_when_ready = false;
+                this.downloads
+                    .update(cx, |downloads, cx| downloads.cancel(kind, cx));
+                this.check(true, cx);
+            }));
+        let bar = ProgressBar::new("download").value(f32::from(percent));
+        div()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(text)
+                    .child(cancel),
+            )
+            .child(bar)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(note),
+            )
+            .into_any_element()
     }
 
     fn render_login(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2518,9 +2662,7 @@ impl AgentView {
         for index in group.filter(|_| open) {
             rows.extend(match &self.log.entries()[index] {
                 Entry::Tool(tool) => Some(self.render_tool(index, tool, cx).into_any_element()),
-                Entry::Plan { steps } => {
-                    Some(Self::render_plan_steps(steps, cx).into_any_element())
-                }
+                Entry::Plan { steps } => Some(side_panel::plan_steps(steps, cx).into_any_element()),
                 _ => self.render_thought(index, only_thoughts, cx),
             });
         }
@@ -2558,7 +2700,7 @@ impl AgentView {
             .small()
             .label(path)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.show_changes = true;
+                this.panel.update(cx, |panel, cx| panel.open_changes(cx));
                 this.changes
                     .update(cx, |changes, cx| changes.show_file(&target, cx));
                 cx.notify();
@@ -2602,39 +2744,10 @@ impl AgentView {
         )
     }
 
-    fn render_plan_steps(plan: &[PlanStep], cx: &App) -> Div {
-        let muted = cx.theme().muted_foreground;
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .text_sm()
-            .children(plan.iter().map(|step| {
-                let icon = match step.status {
-                    PlanStepStatus::Completed => IconName::CircleCheck,
-                    PlanStepStatus::InProgress => IconName::LoaderCircle,
-                    PlanStepStatus::Pending => IconName::Minus,
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(step.status == PlanStepStatus::Completed, |this| {
-                        this.text_color(muted)
-                    })
-                    .child(Icon::new(icon).small())
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(SharedString::from(step.content.clone())),
-                    )
-            }))
-    }
-
     /// 工作期间一直显示的计划进度。
     fn render_plan(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.running {
+        // 右侧栏里已经有完整的进度，不用写两遍。
+        if !self.running || self.panel.read(cx).shows_progress() {
             return None;
         }
         let turn = &self.log.entries()[self.log.turn_start()..];
@@ -2690,7 +2803,7 @@ impl AgentView {
                             .id("plan-steps")
                             .max_h(px(200.))
                             .overflow_y_scroll()
-                            .child(Self::render_plan_steps(plan, cx)),
+                            .child(side_panel::plan_steps(plan, cx)),
                     )
                 })
                 .into_any_element(),
@@ -2791,6 +2904,54 @@ impl AgentView {
             })
     }
 
+    /// 给右侧栏的进度。只用通用的对话记录，所以各家都有。
+    fn progress(&self) -> Progress {
+        let turn = &self.log.entries()[self.log.turn_start()..];
+        let cwd = self.cwd.as_deref().unwrap_or(Path::new(""));
+        let waiting = self.needs_approval();
+        let took = self.took.map(|took| steps::duration(took.as_secs()));
+        let status = if waiting {
+            tr("等你决定后继续", "Waiting for your decision").into()
+        } else if self.running {
+            steps::activity(turn, cwd)
+        } else if self.failed {
+            tr("出错停下了", "Stopped by an error").into()
+        } else {
+            took.map(|took| format!("{} {took}", tr("这一轮结束了，用时", "Finished in")))
+                .unwrap_or_default()
+        };
+        let plan = turn.iter().rev().find_map(|entry| match entry {
+            Entry::Plan { steps } => Some(steps.clone()),
+            _ => None,
+        });
+        let step = |tool: &ToolCall| {
+            let waiting = self.permissions.iter().any(|r| r.tool.id == tool.id);
+            let state = match tool.status {
+                _ if waiting => StepState::Waiting,
+                ToolStatus::Completed => StepState::Done,
+                ToolStatus::Failed => StepState::Failed,
+                _ => StepState::Running,
+            };
+            Step {
+                icon: tool_icon(tool.kind),
+                title: steps::describe(tool, cwd, state == StepState::Running),
+                state,
+            }
+        };
+        let tools = turn.iter().filter_map(|entry| match entry {
+            Entry::Tool(tool) => Some(step(tool)),
+            _ => None,
+        });
+        Progress {
+            status,
+            running: self.running,
+            waiting,
+            failed: self.failed,
+            plan: plan.unwrap_or_default(),
+            steps: tools.collect(),
+        }
+    }
+
     /// 正在做什么、用了多久；做完后是这一轮的结果。
     fn render_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let muted = cx.theme().muted_foreground;
@@ -2835,7 +2996,7 @@ impl AgentView {
                 .disabled(!self.can_submit())
                 .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
         });
-        let review = (count > 0 && !self.show_changes).then(|| {
+        let review = (count > 0 && !self.panel.read(cx).shows_changes()).then(|| {
             let (added, removed) = self.changes.read(cx).line_count(cx);
             Button::new("review-changes")
                 .small()
@@ -2845,8 +3006,7 @@ impl AgentView {
                     tr("个文件", "files")
                 ))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.show_changes = true;
-                    this.refresh_changes(cx);
+                    this.panel.update(cx, |panel, cx| panel.open_changes(cx));
                     cx.notify();
                 }))
         });
@@ -2861,7 +3021,8 @@ impl AgentView {
 
     fn render_conversation(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity();
-        let body = if self.started() {
+        let fresh = !self.started();
+        let body = (!fresh).then(|| {
             MessageScroller::new("agent-log", self.scroller.clone(), move |index, _, cx| {
                 view.update(cx, |this, cx| this.render_entry(index, cx))
             })
@@ -2869,10 +3030,7 @@ impl AgentView {
             // 间距由每一项自己留，合进步骤组的项才能不占地方。
             .with_row_style(StyleRefinement::default().pb_0())
             .size_full()
-            .into_any_element()
-        } else {
-            self.render_start(cx).into_any_element()
-        };
+        });
         let question = self.question.as_ref().map(|(card, _)| card.clone());
         let cards: Vec<_> = [
             self.render_setup(cx),
@@ -2887,7 +3045,11 @@ impl AgentView {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(div().flex_1().min_h_0().child(body))
+            // 新对话把输入框放在中间，开始之后才到底部。
+            .when(fresh, |this| {
+                this.justify_center().child(self.render_start(cx))
+            })
+            .children(body.map(|body| div().flex_1().min_h_0().child(body)))
             .child(
                 div()
                     .w_full()
@@ -2910,21 +3072,28 @@ impl AgentView {
 impl Render for AgentView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.prepare_question(window, cx);
-        if self.hinted != self.running {
-            self.hinted = self.running;
+        let hint = (self.kind, self.running, self.steering);
+        if self.hinted != hint {
+            self.hinted = hint;
             self.input.update(cx, |input, cx| {
-                input.set_placeholder(placeholder(self.running), window, cx)
+                input.set_placeholder(
+                    placeholder(self.kind, self.running, self.steering),
+                    window,
+                    cx,
+                )
             });
         }
-        let wide = window.viewport_size().width >= SIDE_BY_SIDE;
-        let content = match (self.show_changes, wide) {
-            (false, _) => self.render_conversation(cx),
-            (true, false) => self.changes.clone().into_any_element(),
-            (true, true) => h_resizable("agent-panels")
-                .child(resizable_panel().child(self.render_conversation(cx)))
-                .child(resizable_panel().size(px(480.)).child(self.changes.clone()))
-                .into_any_element(),
-        };
+        self.models.update(cx, |models, cx| {
+            models.sync(self.kind, &self.options, window, cx)
+        });
+        let conversation = div()
+            .size_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .children(self.started().then(|| self.render_toolbar(cx)))
+            .child(div().flex_1().min_h_0().child(self.render_conversation(cx)));
+        let content = side_panel::layout(conversation, &self.panel, window, cx);
         div()
             .size_full()
             .flex()
@@ -2936,8 +3105,7 @@ impl Render for AgentView {
                 let paths = files.paths().iter().cloned();
                 this.attach(paths.map(Source::File).collect(), cx)
             }))
-            .child(self.render_toolbar(cx))
-            .child(div().flex_1().min_h_0().child(content))
+            .child(content)
     }
 }
 
@@ -2946,7 +3114,10 @@ mod tests {
     use std::{
         fs,
         path::{Path, PathBuf},
-        sync::{Arc, Mutex},
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
         time::Duration,
     };
 
@@ -2963,7 +3134,9 @@ mod tests {
     use nova_store::Store;
     use tokio::sync::mpsc;
 
-    use super::{AgentEventKind, AgentHost, AgentView, Attached, FRAME, Source, Worker};
+    use super::{
+        AgentEventKind, AgentHost, AgentView, Attached, FRAME, Source, Worker, placeholder,
+    };
 
     type Connection = (
         mpsc::UnboundedReceiver<AgentRequest>,
@@ -2975,10 +3148,18 @@ mod tests {
     struct FakeHost {
         snapshots: PathBuf,
         connections: Mutex<Vec<Connection>>,
+        /// 组件还没下载。
+        missing: AtomicBool,
     }
 
     impl AgentHost for FakeHost {
         fn check(&self, _: AgentKind) -> Setup {
+            if self.missing.load(Ordering::Relaxed) {
+                return Setup::NeedsInstall {
+                    reuse: false,
+                    node: false,
+                };
+            }
             Setup::Ready(AgentCommand {
                 program: PathBuf::new(),
                 args: Vec::new(),
@@ -2986,7 +3167,13 @@ mod tests {
             })
         }
 
-        fn install(&self, _: AgentKind, _: bool, _: &dyn Fn(InstallStep)) -> Result<(), String> {
+        fn install(
+            &self,
+            _: AgentKind,
+            _: bool,
+            _: &dyn Fn(InstallStep) -> bool,
+        ) -> Result<(), String> {
+            self.missing.store(false, Ordering::Relaxed);
             Ok(())
         }
 
@@ -3030,6 +3217,7 @@ mod tests {
             let host = Arc::new(FakeHost {
                 snapshots: root.join("snapshots"),
                 connections: Mutex::default(),
+                missing: AtomicBool::new(false),
             });
             let mut view = None;
             let (agent_host, recent) = (host.clone(), vec![dir.clone()]);
@@ -3102,6 +3290,7 @@ mod tests {
             id: "remote".into(),
             options: Vec::new(),
             context_lost: false,
+            steering: true,
         }
     }
 
@@ -3183,7 +3372,7 @@ mod tests {
         });
 
         // 接受之后从新的起点对比，再发消息时不重新记录起点。
-        f.click("toggle-changes", cx);
+        f.click("toggle-panel", cx);
         f.click("accept-all", cx);
         f.wait(cx, |f, cx| {
             f.view
@@ -3298,6 +3487,41 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn sends_by_itself_once_downloaded(cx: &mut TestAppContext) {
+        let f = Fixture::new("download", cx);
+        f.host.missing.store(true, Ordering::Relaxed);
+        f.view.update(cx, |view, cx| view.check(true, cx));
+        f.wait(cx, |f, cx| {
+            let command = |view: &AgentView, _: &_| view.command().is_none();
+            f.view.read_with(cx, command) && f.view.read_with(cx, |view, _| !view.is_checking())
+        });
+        cx.update_window(f.window.into(), |_, window, cx| {
+            f.view.update(cx, |view, cx| {
+                view.set_draft("你好".into(), Vec::new(), window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        f.click("send-agent", cx);
+        assert!(matches!(f.request(cx), AgentRequest::Prompt(p) if p.text == "你好"));
+        assert!(!f.host.missing.load(Ordering::Relaxed));
+    }
+
+    #[gpui_kit::test]
+    fn says_when_an_addition_has_to_wait(cx: &mut TestAppContext) {
+        let f = Fixture::new("waits", cx);
+        let mut event = ready();
+        if let AgentEvent::Ready { steering, .. } = &mut event {
+            *steering = false;
+        }
+        f.emit(event, cx);
+        f.submit("开始", cx);
+        f.view.read_with(cx, |view, _| {
+            assert!(placeholder(view.kind, view.running, view.steering).contains("这一轮"));
+        });
+    }
+
+    #[gpui_kit::test]
     fn continues_after_a_failure_halfway(cx: &mut TestAppContext) {
         let f = Fixture::new("retry", cx);
         f.emit(ready(), cx);
@@ -3346,6 +3570,7 @@ mod tests {
                 id: "remote".into(),
                 options,
                 context_lost: false,
+                steering: true,
             },
             cx,
         );
@@ -3393,8 +3618,11 @@ mod tests {
         f.emit(AgentEvent::Tool(edit), cx);
         f.emit(AgentEvent::TurnEnded(TurnEnd::Done), cx);
         f.click("group-1-0", cx);
-        f.view.read_with(cx, |view, _| {
-            assert!(view.show_changes);
+        f.view.read_with(cx, |view, cx| {
+            assert!(view.panel.read(cx).shows_changes());
+            let progress = view.progress();
+            assert!(progress.plan.is_empty() && !progress.running);
+            assert_eq!(progress.steps.len(), 2, "没有计划的也有步骤");
             assert!(view.took.is_some());
         });
     }
@@ -3436,6 +3664,7 @@ mod tests {
                     option("collaboration_mode", "default", &["default", "plan"]),
                 ],
                 context_lost: false,
+                steering: true,
             },
             cx,
         );

@@ -4,13 +4,16 @@
 mod attachment;
 mod backend;
 mod demo;
+mod drawing;
 mod i18n;
 mod session;
 
 pub use attachment::{
-    Attachment, AttachmentContent, AttachmentError, ImageKind, MAX_IMAGE_BYTES, MAX_TEXT_BYTES,
+    Attachment, AttachmentContent, AttachmentError, ImageKind, MAX_GENERATED_BYTES,
+    MAX_IMAGE_BYTES, MAX_TEXT_BYTES,
 };
 pub use backend::{Backend, EventSender, EventStream, SessionEvent, event_channel};
 pub use demo::DemoBackend;
+pub use drawing::Shape;
 pub use i18n::{Language, set_language, tr};
 pub use session::{ChatSession, Message, MessageStatus, Role};

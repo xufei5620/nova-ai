@@ -18,8 +18,16 @@ use crate::{
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// 一个密钥可以使用的模型，新的在前。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelList {
+    pub chat: Vec<String>,
+    /// 可以按描述画图的。
+    pub images: Vec<String>,
+}
+
 #[derive(Deserialize)]
-struct ModelList {
+struct Response {
     data: Vec<Model>,
 }
 
@@ -36,13 +44,13 @@ struct Model {
     supported_endpoint_types: Option<Vec<String>>,
 }
 
-/// 向接口查询模型，去掉不能聊天的，新的在前。可以在任何线程上等待。
+/// 向接口查询可以聊天和画图的模型，新的在前。可以在任何线程上等待。
 pub async fn list_models(
     protocol: Protocol,
     base_url: &str,
     api_key: &str,
     direct: bool,
-) -> Result<Vec<String>, RequestError> {
+) -> Result<ModelList, RequestError> {
     let path = match protocol {
         Protocol::OpenAi => "/models",
         Protocol::Anthropic => "/models?limit=1000",
@@ -79,8 +87,8 @@ pub async fn list_models(
                     Ok(body) => body,
                     Err(error) => return Err(route.explain(error).await),
                 };
-                let list: ModelList = serde_json::from_slice(&body).map_err(|_| unreadable())?;
-                Ok(chat_models(list.data, official_openai, official_anthropic))
+                let list: Response = serde_json::from_slice(&body).map_err(|_| unreadable())?;
+                Ok(sort_out(list.data, official_openai, official_anthropic))
             }
         }
     };
@@ -91,14 +99,25 @@ pub async fn list_models(
 }
 
 /// `sorted` 表示接口给的顺序已经是从新到旧。
-fn chat_models(mut models: Vec<Model>, official_openai: bool, sorted: bool) -> Vec<String> {
+fn sort_out(mut models: Vec<Model>, official_openai: bool, sorted: bool) -> ModelList {
     if !sorted {
         sort_newest_first(&mut models);
     }
     let all: HashSet<String> = models.iter().map(|model| model.id.clone()).collect();
+    // 带日期的固定版本和不带日期的是同一个模型，只留后者。
     let mut seen = HashSet::new();
-    models
+    models.retain(|model| {
+        without_date(&model.id).is_none_or(|base| !all.contains(base))
+            && seen.insert(model.id.clone())
+    });
+    let images: Vec<String> = models
+        .iter()
+        .filter(|model| draws(model))
+        .map(|model| model.id.clone())
+        .collect();
+    let chat = models
         .into_iter()
+        .filter(|model| !images.contains(&model.id))
         .filter(|model| match &model.output_modalities {
             Some(output) => output.iter().any(|kind| kind == "text"),
             None => true,
@@ -112,10 +131,38 @@ fn chat_models(mut models: Vec<Model>, official_openai: bool, sorted: bool) -> V
         })
         .map(|model| model.id)
         .filter(|id| can_chat(id, official_openai))
-        // 带日期的固定版本和不带日期的是同一个模型，只留后者。
-        .filter(|id| without_date(id).is_none_or(|base| !all.contains(base)))
-        .filter(|id| seen.insert(id.clone()))
-        .collect()
+        .collect();
+    ModelList { chat, images }
+}
+
+/// 能不能按描述画图。接口注明了就按注明的，没有就看名称。
+fn draws(model: &Model) -> bool {
+    /// 名称里单独成词时，说明它是画图模型。
+    const WORDS: [&str; 6] = ["banana", "dalle", "flux", "image", "imagen", "seedream"];
+    /// 名称里有这些词的要先给一张图，或者处理的是别的东西。
+    const NOT: [&str; 6] = ["edit", "edits", "embedding", "live", "video", "vision"];
+    if let Some(output) = &model.output_modalities {
+        // 既写字又画图的走聊天接口，这里不算。
+        return output.iter().any(|kind| kind == "image") && output.len() == 1;
+    }
+    let id = model.id.to_lowercase();
+    let openai = id.contains("dall-e") || id.contains("gpt-image");
+    let kinds = model.supported_endpoint_types.as_deref().unwrap_or(&[]);
+    if kinds.iter().any(|kind| kind == "image-generation") {
+        return true;
+    }
+    // 只注明了别的接口，说明它要用别的办法画图。OpenAI 自家的只有画图接口。
+    if !kinds.is_empty() && !openai {
+        return false;
+    }
+    if id.starts_with("ft:") {
+        return false;
+    }
+    let has = |list: &[&str]| {
+        id.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| list.contains(&word))
+    };
+    (openai || has(&WORDS)) && !has(&NOT)
 }
 
 /// 中转站标注的、不能聊天的接口类型。
@@ -268,6 +315,46 @@ mod tests {
         }
     }
 
+    fn images(ids: &[&str]) -> ModelList {
+        ModelList {
+            chat: Vec::new(),
+            images: ids.iter().map(|id| id.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn finds_models_that_draw() {
+        let list = [
+            "gpt-image-2.5-flare",
+            "gpt-image-2.6-flare-2026-11-01",
+            "gpt-image-2.6-flare",
+            "dall-e-3",
+            "gemini-3-pro-image",
+            "flux-1.1-pro",
+            "doubao-seedream-4-0",
+            "qwen-image-edit",
+            "image-embedding-1",
+            "sora-2",
+            "gpt-6.2-sol",
+        ];
+        let list = list.iter().map(|id| model(id, 1.)).collect();
+        let found = sort_out(list, false, false);
+        assert_eq!(found.chat, ["gpt-6.2-sol"]);
+        let mut names = found.images;
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "dall-e-3",
+                "doubao-seedream-4-0",
+                "flux-1.1-pro",
+                "gemini-3-pro-image",
+                "gpt-image-2.5-flare",
+                "gpt-image-2.6-flare",
+            ]
+        );
+    }
+
     #[test]
     fn keeps_only_chat_models_newest_first() {
         let list = [
@@ -290,7 +377,7 @@ mod tests {
                 .zip(1u8..)
                 .map(|(id, n)| model(id, n.into()))
                 .collect();
-            chat_models(list, official, false)
+            sort_out(list, official, false).chat
         };
         assert_eq!(
             models(true),
@@ -307,7 +394,7 @@ mod tests {
         );
         let mut drawing = model("draws", 1.);
         drawing.output_modalities = Some(vec!["image".into()]);
-        assert!(chat_models(vec![drawing], false, false).is_empty());
+        assert!(sort_out(vec![drawing], false, false) == images(&["draws"]));
     }
 
     /// 中转站给所有模型填同一个时间，顺序也是乱的。
@@ -315,7 +402,7 @@ mod tests {
     fn sorts_by_version_when_times_are_useless() {
         let sorted = |ids: &[&str]| {
             let list = ids.iter().map(|id| model(id, 1626777600.)).collect();
-            chat_models(list, false, false)
+            sort_out(list, false, false).chat
         };
         assert_eq!(
             sorted(&[
@@ -369,7 +456,7 @@ mod tests {
         );
         let mut drawing = model("some-painter", 1.);
         drawing.supported_endpoint_types = Some(vec!["image-generation".into(), "openai".into()]);
-        assert!(chat_models(vec![drawing], false, false).is_empty());
+        assert!(sort_out(vec![drawing], false, false) == images(&["some-painter"]));
     }
 
     #[test]
@@ -378,10 +465,10 @@ mod tests {
         let (url, requests) = serve_once("200 OK", body);
         assert_eq!(
             block_on(list_models(Protocol::Anthropic, &url, "test-key", false)),
-            Ok(vec![
-                "claude-opus-5-6".into(),
-                "claude-haiku-4-5-20251001".into()
-            ])
+            Ok(ModelList {
+                chat: vec!["claude-opus-5-6".into(), "claude-haiku-4-5-20251001".into()],
+                images: Vec::new()
+            })
         );
         let request = requests.recv().unwrap().to_lowercase();
         assert!(

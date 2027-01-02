@@ -125,7 +125,7 @@ fn folder(root: &Path) -> PathBuf {
 }
 
 /// 下载、校验并解压。`progress` 收到完成的百分比。
-pub(crate) fn download(root: &Path, progress: &dyn Fn(u8)) -> Result<(), String> {
+pub(crate) fn download(root: &Path, progress: &dyn Fn(u8) -> bool) -> Result<(), String> {
     let (name, expected) =
         ARCHIVE.ok_or_else(|| tr("没有找到 Node.js", "Node.js was not found"))?;
     let failed = |error: &dyn std::fmt::Display| {
@@ -172,7 +172,7 @@ pub(crate) fn download(root: &Path, progress: &dyn Fn(u8)) -> Result<(), String>
 fn fetch(
     url: &str,
     path: &Path,
-    progress: &dyn Fn(u8),
+    progress: &dyn Fn(u8) -> bool,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let client = reqwest::blocking::Client::builder()
         .https_only(true)
@@ -195,7 +195,9 @@ fn fetch(
         let percent = (done * 100 / total).min(100) as u8;
         if percent != shown {
             shown = percent;
-            progress(percent);
+            if !progress(percent) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+            }
         }
     }
     Ok(hash
@@ -312,7 +314,7 @@ mod tests {
     fn downloads_a_working_node() {
         let root = env::temp_dir().join(format!("nova-download-{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
-        download(&root, &|_| {}).unwrap();
+        download(&root, &|_| true).unwrap();
         let node = Node::bundled(&root).unwrap();
         assert!(node.npm().is_some());
         let output = Command::new(&node.program).arg("-v").output().unwrap();
