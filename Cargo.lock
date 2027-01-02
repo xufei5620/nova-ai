@@ -5662,11 +5662,15 @@ dependencies = [
  "gpui-webview",
  "ignore",
  "image",
+ "jiff 1.2.0",
  "nova-agents",
  "nova-core",
  "nova-documents",
+ "nova-harness",
  "nova-providers",
+ "nova-research",
  "nova-store",
+ "nova-team",
  "nova-tools",
  "nova-update",
  "raw-window-handle",
@@ -5706,6 +5710,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-harness"
+version = "0.3.0"
+dependencies = [
+ "nova-core",
+ "nova-providers",
+ "pdf_oxide",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
+]
+
+[[package]]
 name = "nova-ocr"
 version = "0.3.0"
 dependencies = [
@@ -5733,6 +5749,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-research"
+version = "0.3.0"
+dependencies = [
+ "nova-core",
+ "nova-harness",
+ "regex",
+]
+
+[[package]]
 name = "nova-store"
 version = "0.3.0"
 dependencies = [
@@ -5741,6 +5766,16 @@ dependencies = [
  "keyring",
  "nova-core",
  "rusqlite",
+]
+
+[[package]]
+name = "nova-team"
+version = "0.3.0"
+dependencies = [
+ "nova-agents",
+ "nova-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

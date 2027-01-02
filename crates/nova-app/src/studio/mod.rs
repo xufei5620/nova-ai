@@ -814,7 +814,12 @@ impl Studio {
                         ),
                     }),
             )
-            .child(grid().children(cards))
+            .child(
+                // 补几个看不见的空位，最后一行就靠左对齐。
+                grid()
+                    .children(cards)
+                    .children((0..6).map(|_| div().w(px(CARD)))),
+            )
     }
 
     fn render_mine(&self, cx: &mut Context<Self>) -> Div {
@@ -936,7 +941,7 @@ impl Studio {
                 let hint = interrupted.unwrap_or_else(|| hint.into());
                 tile.child(
                     centre()
-                        .children(waiting.then(|| Spinner::new()))
+                        .children(waiting.then(Spinner::new))
                         .child(label)
                         .children(progress.map(|done| {
                             Progress::new(id("progress"))

@@ -131,6 +131,15 @@ impl ProviderConfig {
         Some(url)
     }
 
+    pub(crate) fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    /// 聊天接口的完整地址。
+    pub(crate) fn chat_endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
     pub(crate) fn api_key(&self) -> &str {
         &self.api_key
     }

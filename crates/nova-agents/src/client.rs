@@ -16,13 +16,14 @@ use tokio::{
 };
 
 use crate::{
-    AgentCommand, AgentEvent, AgentKind, ConfigOption, FieldAnswer, Prompt, QuestionField, TurnEnd,
+    AgentCommand, AgentEvent, AgentKind, ConfigOption, FieldAnswer, Gateway, Prompt, QuestionField,
+    TurnEnd,
     adapt::Adapter,
     failure::{explain, missing_key},
     process,
     protocol::{
-        AUTH_REQUIRED, config_options, initialize_params, login_methods, permission_request,
-        question_reply, question_request, session_update,
+        AUTH_REQUIRED, NO_MODEL, config_options, initialize_params, login_methods,
+        permission_request, question_reply, question_request, session_update,
     },
 };
 
@@ -31,6 +32,7 @@ const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// 关闭输入后，等适配器自己退出的时间。
 const EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_LINES: usize = 8;
+const TITLE_CHARS: usize = 60;
 
 /// 界面发给智能体的操作。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,17 +111,22 @@ pub struct SessionStart {
     /// 希望使用的选项：类别和值，按顺序设置。没有这个值时用智能体的默认值。
     /// 权限方式不在里面时是逐项审批。
     pub options: Vec<(String, String)>,
+    /// 有它时模型请求都发给它，否则用智能体自己登录的账号。
+    pub gateway: Option<Gateway>,
 }
 
 /// 启动适配器并打开会话。
 pub fn connect(
     kind: AgentKind,
-    command: AgentCommand,
+    mut command: AgentCommand,
     cwd: PathBuf,
     start: SessionStart,
 ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
     let (handle, inbox) = AgentHandle::channel();
     let (events, stream) = unbounded();
+    if start.gateway.is_some() {
+        command.env.extend(kind.gateway_env());
+    }
     process::runtime().spawn(async move {
         let reason = match run(kind, &command, &cwd, start, inbox, &events).await {
             Ok(()) => return,
@@ -130,9 +137,17 @@ pub fn connect(
     (handle, stream)
 }
 
+fn key_rejected() -> &'static str {
+    tr(
+        "Nova 账号没有被接受，请点左下角退出后重新登录。",
+        "Your Nova account was not accepted. Sign out at the bottom left, then sign in again.",
+    )
+}
+
 /// 已发出、等待回复的请求。
 enum Pending {
     Initialize,
+    Gateway,
     NewSession {
         context_lost: bool,
     },
@@ -158,6 +173,7 @@ struct Client<'a> {
     adapter: Adapter,
     cwd: &'a Path,
     resume: Option<String>,
+    gateway: Option<Gateway>,
     wanted: VecDeque<(String, String)>,
     events: &'a UnboundedSender<AgentEvent>,
     /// 写给适配器的消息，由主循环逐条发出。
@@ -167,6 +183,8 @@ struct Client<'a> {
     initialized: Value,
     session: Option<String>,
     ready: bool,
+    /// 新会话还没有标题。
+    untitled: bool,
     queued: VecDeque<Prompt>,
     /// 等用户审批或回答时补充的话。这时交出去，对方会拖到整轮结束才看，所以等答完再交。
     held: Vec<Prompt>,
@@ -198,6 +216,7 @@ async fn run(
         adapter: Adapter::new(kind, cwd).with_arguments(&command.args),
         cwd,
         resume: start.resume,
+        gateway: start.gateway,
         wanted: start.options.into(),
         events,
         outbox: VecDeque::new(),
@@ -206,6 +225,7 @@ async fn run(
         initialized: Value::Null,
         session: None,
         ready: false,
+        untitled: false,
         queued: VecDeque::new(),
         held: Vec::new(),
         prompting: false,
@@ -452,6 +472,14 @@ impl Client<'_> {
             }
             self.prompting = true;
             self.emit(AgentEvent::TurnStarted);
+            // 没有标题时 Codex 会另开一个会话来起名：要多花一次额度，而且那个会话
+            // 不听 `gateway_env` 里的设置，会把密钥临时写进用户文件夹。
+            let untitled = std::mem::take(&mut self.untitled);
+            if untitled && self.kind == AgentKind::Codex && self.gateway.is_some() {
+                let title: String = prompt.text.chars().take(TITLE_CHARS).collect();
+                let params = json!({"sessionId": self.session, "title": title});
+                self.request("session/set_title", params, Pending::Extra);
+            }
             let images = &self.initialized["agentCapabilities"]["promptCapabilities"]["image"];
             let prompt = if *images == false {
                 prompt.images_as_files()
@@ -460,6 +488,22 @@ impl Client<'_> {
             };
             let params = json!({"sessionId": self.session, "prompt": prompt.blocks()});
             self.request("session/prompt", params, Pending::Prompt);
+        }
+    }
+
+    fn open_session(&mut self) {
+        let capabilities = &self.initialized["agentCapabilities"]["sessionCapabilities"];
+        let can_resume = !capabilities["resume"].is_null();
+        match &self.resume {
+            Some(id) if can_resume && self.adapter.remembers(id) => {
+                let params = json!({"sessionId": id, "cwd": self.cwd, "mcpServers": []});
+                let params = self.adapter.session(params);
+                self.request("session/resume", params, Pending::Resume);
+            }
+            resume => {
+                let context_lost = resume.is_some();
+                self.new_session(context_lost);
+            }
         }
     }
 
@@ -557,21 +601,42 @@ impl Client<'_> {
         match (pending, error) {
             (Pending::Initialize, None) => {
                 self.initialized = result;
-                let capabilities = &self.initialized["agentCapabilities"]["sessionCapabilities"];
-                let can_resume = !capabilities["resume"].is_null();
-                match &self.resume {
-                    Some(id) if can_resume && self.adapter.remembers(id) => {
-                        let params = json!({"sessionId": id, "cwd": self.cwd, "mcpServers": []});
-                        let params = self.adapter.session(params);
-                        self.request("session/resume", params, Pending::Resume);
-                    }
-                    resume => {
-                        let context_lost = resume.is_some();
-                        self.new_session(context_lost);
+                let offered = !self.initialized["agentCapabilities"]["providers"].is_null();
+                let Some(gateway) = &self.gateway else {
+                    self.open_session();
+                    return Ok(());
+                };
+                match self.kind.gateway_params(gateway).filter(|_| offered) {
+                    Some(params) => self.request("providers/set", params, Pending::Gateway),
+                    // 不支持时不能照常继续，否则会悄悄用掉用户自己的账号。
+                    None => {
+                        return Err(tr(
+                            "这个版本的连接组件不能使用 Nova 账号",
+                            "This connector version cannot use your Nova account",
+                        )
+                        .into());
                     }
                 }
             }
-            (Pending::NewSession { .. } | Pending::Resume | Pending::Prompt, Some(_)) if auth => {
+            (Pending::Gateway, None) => self.open_session(),
+            (Pending::NewSession { .. } | Pending::Resume, Some(_))
+                if auth && self.gateway.is_some() =>
+            {
+                return Err(key_rejected().into());
+            }
+            (Pending::NewSession { .. } | Pending::Resume, Some(error))
+                if error["code"] == NO_MODEL && self.gateway.is_some() =>
+            {
+                return Err(format!(
+                    "{} {} {}",
+                    tr("Nova 账号里没有", "Your Nova account has no model that"),
+                    self.kind.label(),
+                    tr("能用的模型", "can use")
+                ));
+            }
+            (Pending::NewSession { .. } | Pending::Resume | Pending::Prompt, Some(_))
+                if auth && self.gateway.is_none() =>
+            {
                 self.prompting = false;
                 self.ready = false;
                 self.queued.clear();
@@ -586,6 +651,7 @@ impl Client<'_> {
                     )
                     .into());
                 }
+                self.untitled = true;
                 self.ask_first(result, context_lost);
             }
             (Pending::Resume, None) => {
@@ -627,7 +693,11 @@ impl Client<'_> {
                 self.questions.clear();
                 let end = match &error {
                     Some(error) => {
-                        self.emit(AgentEvent::Error(explain(error)));
+                        let text = match auth {
+                            true => key_rejected().into(),
+                            false => explain(error),
+                        };
+                        self.emit(AgentEvent::Error(text));
                         TurnEnd::Failed
                     }
                     None => TurnEnd::parse(&result),
@@ -652,7 +722,7 @@ impl Client<'_> {
             (Pending::SetOption | Pending::Login, Some(error)) => {
                 self.emit(AgentEvent::Error(explain(&error)));
             }
-            (Pending::Initialize | Pending::NewSession { .. }, Some(error)) => {
+            (Pending::Initialize | Pending::Gateway | Pending::NewSession { .. }, Some(error)) => {
                 return Err(explain(&error));
             }
         }

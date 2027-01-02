@@ -1,6 +1,8 @@
 //! 模型接口：OpenAI 兼容的 Chat Completions、Images 和 Videos，以及 Anthropic 的 Messages。
 
+mod account;
 mod anthropic;
+mod complete;
 mod files;
 mod http;
 mod images;
@@ -11,6 +13,11 @@ mod sse;
 mod table;
 mod videos;
 
+pub use account::{
+    AccountClient, AccountError, AccountInfo, AccountState, Balance, Download, InboxItem, Level,
+    Link, NoDownload, NovaKey,
+};
+pub use complete::{Completion, Usage, complete};
 pub use http::{ConfigError, HttpBackend, Protocol, ProviderConfig};
 pub use images::{DrawingOptions, draw, draw_with};
 pub use models::{ModelList, list_models};

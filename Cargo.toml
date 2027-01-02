@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/nova-agents", "crates/nova-core", "crates/nova-documents", "crates/nova-ocr", "crates/nova-providers", "crates/nova-store", "crates/nova-tools", "crates/nova-update", "crates/nova-app"]
+members = ["crates/nova-agents", "crates/nova-core", "crates/nova-documents", "crates/nova-harness", "crates/nova-ocr", "crates/nova-providers", "crates/nova-research", "crates/nova-store", "crates/nova-team", "crates/nova-tools", "crates/nova-update", "crates/nova-app"]
 
 [workspace.package]
 version = "0.3.0"
@@ -13,9 +13,12 @@ gpui-kit = "=1.2.0"
 nova-agents = { path = "crates/nova-agents" }
 nova-core = { path = "crates/nova-core" }
 nova-documents = { path = "crates/nova-documents" }
+nova-harness = { path = "crates/nova-harness" }
 nova-ocr = { path = "crates/nova-ocr" }
 nova-providers = { path = "crates/nova-providers" }
+nova-research = { path = "crates/nova-research" }
 nova-store = { path = "crates/nova-store" }
+nova-team = { path = "crates/nova-team" }
 nova-tools = { path = "crates/nova-tools" }
 nova-update = { path = "crates/nova-update" }
 

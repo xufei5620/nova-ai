@@ -170,7 +170,8 @@ fn request_body(model: &str, film: &Film) -> Value {
     } else {
         (Resolution::P720, options.reference_seconds)
     };
-    let (width, height) = film.resolution.min(resolution).pixels(film.ratio);
+    let resolution = film.resolution.min(resolution);
+    let (width, height) = resolution.pixels(film.ratio);
     let mut body = json!({
         "model": model,
         "prompt": film.prompt,
@@ -184,6 +185,11 @@ fn request_body(model: &str, film: &Film) -> Value {
     } else {
         if let Some(first) = &film.first {
             body["input_reference"] = picture_url(first).into();
+            // 有首帧时画面跟着它的比例，再指定尺寸会把它拉变形。
+            if options.sound {
+                body.as_object_mut().map(|body| body.remove("size"));
+                extra.insert("resolution".into(), resolution.label().into());
+            }
         }
         if let Some(last) = film.last.as_ref().filter(|_| options.last) {
             extra.insert("last_frame".into(), json!({ "url": picture_url(last) }));
@@ -445,17 +451,20 @@ mod tests {
         assert_eq!(
             body,
             json!({ "model": "grok-imagine-video-1.5", "prompt": "猫", "seconds": "15",
-                "size": "1080x1920", "input_reference": url,
-                "metadata": { "last_frame": { "url": url }, "generate_audio": false } })
+                "input_reference": url, "metadata": { "resolution": "1080p",
+                "last_frame": { "url": url }, "generate_audio": false } })
         );
         let body = request_body("grok-imagine-video", &film);
-        assert_eq!(body["size"], "720x1280");
-        assert_eq!(body["metadata"], json!({ "generate_audio": false }));
+        assert_eq!(
+            body["metadata"],
+            json!({ "resolution": "720p", "generate_audio": false })
+        );
 
         film.references = vec![picture(); 9];
         let body = request_body("grok-imagine-video", &film);
         assert_eq!(body["seconds"], "10");
         assert!(body["input_reference"].is_null());
+        assert_eq!(body["size"], "720x1280");
         let references = body["metadata"]["reference_images"].as_array().unwrap();
         assert_eq!(references.len(), 7);
 
