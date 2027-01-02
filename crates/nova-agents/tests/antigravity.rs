@@ -162,6 +162,7 @@ impl Bench {
     fn open(&self, mode: &str) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
         let start = SessionStart {
             resume: None,
+            gateway: None,
             options: vec![("mode".into(), mode.into())],
         };
         connect(KIND, self.command.clone(), self.work.clone(), start)
