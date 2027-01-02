@@ -2,8 +2,8 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use gpui_kit::component::{Icon, IconName};
 use nova_agents::{AgentKind, Gateway};
-use nova_core::{Backend, EventStream, Message, SessionEvent, Shape, event_channel, tr};
-use nova_providers::{DrawingOptions, HttpBackend, ModelList, Protocol, ProviderConfig, draw};
+use nova_core::{Backend, Drawing, EventStream, Message, SessionEvent, event_channel, tr};
+use nova_providers::{DrawingOptions, HttpBackend, ModelList, Protocol, ProviderConfig, draw_with};
 
 use crate::{account, brand::Brand};
 
@@ -197,11 +197,16 @@ impl Backend for ModelBackend {
             .any(|(provider, names)| names.iter().any(|name| label(*provider, name) == model))
     }
 
-    fn draw(&self, prompt: &str, shape: Shape) -> Option<EventStream> {
+    fn can_rework(&self) -> bool {
+        let model = self.models.borrow().drawing();
+        model.is_some_and(|(_, model)| DrawingOptions::of(&model).pictures > 0)
+    }
+
+    fn draw(&self, drawing: Drawing) -> Option<EventStream> {
         let models = self.models.borrow();
         let (provider, model) = models.drawing()?;
         let config = models.ready.get(&provider)?.with_model(&model);
-        Some(draw(config, prompt, shape))
+        Some(draw_with(config, drawing))
     }
 
     fn title(&self, history: &[Message]) -> Option<EventStream> {

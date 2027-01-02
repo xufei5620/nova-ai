@@ -1,6 +1,6 @@
 use futures_channel::mpsc;
 
-use crate::{Attachment, Message, Note, Shape};
+use crate::{Attachment, Drawing, Message, Note};
 
 /// 后端在一次回复中发出的事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,8 +54,13 @@ pub trait Backend: 'static {
         self.drawing_model().as_deref() == Some(model)
     }
 
-    /// 按描述画图。没有能画图的模型时返回 `None`。
-    fn draw(&self, _prompt: &str, _shape: Shape) -> Option<EventStream> {
+    /// 画图的模型能不能照着给的图片改。
+    fn can_rework(&self) -> bool {
+        false
+    }
+
+    /// 按要求画图或改图。没有能画图的模型时返回 `None`。
+    fn draw(&self, _drawing: Drawing) -> Option<EventStream> {
         None
     }
 }
