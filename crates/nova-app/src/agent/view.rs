@@ -27,9 +27,9 @@ use gpui_kit::{
 };
 use nova_agents::{
     AgentCommand, AgentEvent, AgentHandle, AgentKind, Approval, ChoiceKind, ConfigOption, Entry,
-    FieldAnswer, Gateway, LoginMethod, PermissionRequest, Prompt, QuestionRequest, SessionStart,
-    Setup, SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus, Transcript,
-    TurnEnd, file_patch, open_login, preview_change, relative_path,
+    FieldAnswer, Gateway, History, LoginMethod, PermissionRequest, Prompt, QuestionRequest,
+    SessionStart, Setup, SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus,
+    Transcript, Turn, TurnEnd, file_patch, open_login, preview_change, relative_path,
 };
 use nova_core::{Attachment, AttachmentContent, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
@@ -37,6 +37,9 @@ use nova_team::EditRule;
 use serde::{Deserialize, Serialize};
 
 use crate::model::SharedModels;
+
+mod undo;
+pub(super) use undo::exceptions;
 
 use super::{
     AgentHost,
@@ -296,6 +299,12 @@ pub struct AgentView {
     plan_open: bool,
     changes: Entity<ChangesView>,
     changes_error: Option<SnapshotError>,
+    /// 每一轮的改动，用来撤回。选定文件夹并开始之后才有。
+    history: Option<Arc<History>>,
+    /// `history` 里的各轮，显示用。
+    turns: Vec<Turn>,
+    undoing: bool,
+    undo_error: Option<SharedString>,
     panel: Entity<SidePanel>,
     input: Entity<TextareaState>,
     /// 输入框里的提示是不是工作期间的那一句。
@@ -464,6 +473,10 @@ impl AgentView {
             plan_open: false,
             changes,
             changes_error: None,
+            history: None,
+            turns: Vec::new(),
+            undoing: false,
+            undo_error: None,
             panel,
             input,
             hinted: (AgentKind::Claude, false, true),
@@ -484,7 +497,11 @@ impl AgentView {
             _subscriptions: subscriptions,
         };
         this.check(fresh, cx);
-        this.track_changes(cx);
+        if this.baseline.is_some() {
+            this.open_history(cx);
+            // 上次可能没做完就退出了。
+            this.end_round(cx);
+        }
         this
     }
 
@@ -649,6 +666,7 @@ impl AgentView {
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.disconnect();
         self.prepare = None;
+        self.history = None;
         self.running = false;
         let store = self.host.snapshots().join(&self.id);
         cx.background_spawn(async move {
@@ -1222,28 +1240,18 @@ impl AgentView {
         self.last_prompt = Some(prompt.clone());
         self.drop_stale_connection();
         self.connect(cx);
-        // 动手之前先记下文件夹的内容，审阅时才有对比的起点。
-        let snapshot = self
-            .baseline
-            .is_none()
-            .then(|| self.snapshot())
-            .flatten()
-            .map(|snapshot| cx.background_spawn(async move { snapshot.take() }));
+        // 命令后面不能加别的字，留到下一条再说。
+        let plain = !prompt.text.starts_with(['/', '$']);
+        let recorded = self.begin_round(plain, cx);
         self.prepare = Some(cx.spawn(async move |this, cx| {
-            let taken = match snapshot {
-                Some(task) => Some(task.await),
-                None => None,
-            };
+            let note = recorded.await;
             let _ = this.update(cx, |this, cx| {
-                match taken {
-                    Some(Ok(tree)) => {
-                        this.changes_error = None;
-                        this.baseline = Some(tree);
-                        this.save_record(cx);
-                        this.track_changes(cx);
+                let mut prompt = prompt;
+                if let Some(note) = note {
+                    prompt.text.push_str(&note);
+                    if let Some(last) = &mut this.last_prompt {
+                        last.text.push_str(&note);
                     }
-                    Some(Err(error)) => this.changes_error = Some(error),
-                    None => {}
                 }
                 match &this.agent {
                     Some(agent) => {
@@ -1374,6 +1382,8 @@ impl AgentView {
                 self.idle = None;
                 self.prompted = true;
                 if !self.running {
+                    // 它自己接着做，没有新的消息。
+                    self.begin_round(false, cx).detach();
                     self.set_running(true, cx);
                 }
             }
@@ -1467,7 +1477,7 @@ impl AgentView {
             self.notice(note.into(), false, cx);
         }
         self.save(cx);
-        self.refresh_changes(cx);
+        self.end_round(cx);
         self.rest(cx);
         cx.emit(AgentEventKind::Finished(end));
         cx.notify();
@@ -1577,15 +1587,6 @@ impl AgentView {
         Some(self.host.snapshot(&self.id, cwd))
     }
 
-    fn track_changes(&mut self, cx: &mut Context<Self>) {
-        let (Some(snapshot), Some(baseline)) = (self.snapshot(), self.baseline.clone()) else {
-            return;
-        };
-        self.changes.update(cx, |changes, cx| {
-            changes.track(Arc::new(snapshot), baseline, cx)
-        });
-    }
-
     fn refresh_changes(&mut self, cx: &mut Context<Self>) {
         self.panel.update(cx, |panel, cx| panel.refresh(cx));
         let Some(error) = &self.changes_error else {
@@ -1617,6 +1618,7 @@ impl AgentView {
         cx: &mut Context<Self>,
     ) {
         match event {
+            ChangesEvent::Undone => self.history_changed(cx),
             ChangesEvent::Accepted(baseline) => {
                 self.baseline = Some(baseline.clone());
                 self.save_record(cx);
@@ -2335,12 +2337,12 @@ impl AgentView {
         let note = if self.cwd.is_some() {
             if asks {
                 tr(
-                    "它在下面选的文件夹里工作。修改文件、运行命令前都会先问你，改动可以撤销。",
+                    "它在下面选的文件夹里工作。修改文件、运行命令前都会先问你，改动可以撤回。",
                     "It works in the folder below. It asks before changing files or running commands, and edits can be undone.",
                 )
             } else {
                 tr(
-                    "它在下面选的文件夹里工作，有些操作不会先问你。改动可以撤销。",
+                    "它在下面选的文件夹里工作，有些操作不会先问你。改动可以撤回。",
                     "It works in the folder below and will do some things without asking. Edits can be undone.",
                 )
             }
@@ -2704,6 +2706,15 @@ impl AgentView {
         }
         self.remeasure(index, cx);
         cx.notify();
+    }
+
+    /// 一轮的最后一项下面写明改了几个文件，可以撤回。
+    fn render_item(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let entry = self.render_entry(index, cx);
+        match self.render_round(index, cx) {
+            Some(round) => div().child(entry).child(round).into_any_element(),
+            None => entry,
+        }
     }
 
     fn render_entry(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
@@ -3261,7 +3272,7 @@ impl AgentView {
         let fresh = !self.started();
         let body = (!fresh).then(|| {
             MessageScroller::new("agent-log", self.scroller.clone(), move |index, _, cx| {
-                view.update(cx, |this, cx| this.render_entry(index, cx))
+                view.update(cx, |this, cx| this.render_item(index, cx))
             })
             .with_jump_button_label(tr("回到最新", "Jump to latest"))
             // 间距由每一项自己留，合进步骤组的项才能不占地方。
@@ -3362,6 +3373,7 @@ mod tests {
     };
 
     use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
+    use gpui_kit::component::WindowExt as _;
     use gpui_kit::{
         AppContext as _, Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _,
     };
@@ -3678,6 +3690,60 @@ mod tests {
             baseline,
             f.view.read_with(cx, |view, _| view.baseline.clone())
         );
+    }
+
+    /// 一轮结束后能撤回，用户后来改的留下，撤回了也能找回来。
+    #[gpui_kit::test]
+    fn undoes_a_round_and_brings_it_back(cx: &mut TestAppContext) {
+        let f = Fixture::new("undo", cx);
+        let (path, other) = (f.dir.join("a.txt"), f.dir.join("我的.txt"));
+        fs::write(&path, "old\n").unwrap();
+        f.emit(ready(), cx);
+        for text in ["one\n", "two\n"] {
+            f.submit("改", cx);
+            f.request(cx);
+            fs::write(&path, text).unwrap();
+            f.emit(AgentEvent::TurnEnded(TurnEnd::Done), cx);
+            f.wait(cx, |f, cx| {
+                f.view.read_with(cx, |view, _| {
+                    view.turns
+                        .last()
+                        .is_some_and(|turn| turn.files == ["a.txt"])
+                })
+            });
+        }
+        fs::write(&other, "我\n").unwrap();
+        let read = || fs::read_to_string(&path).unwrap();
+        let click = |id: (&'static str, usize), expected: &str, cx: &mut TestAppContext| {
+            f.click(id, cx);
+            f.wait(cx, |f, cx| {
+                cx.update_window(f.window.into(), |_, window, cx| {
+                    if window.has_active_dialog(cx) {
+                        window.render_frame(cx);
+                        window.click("ok", cx);
+                    }
+                })
+                .unwrap();
+                f.view.read_with(cx, |view, _| !view.undoing) && read() == expected
+            });
+        };
+        click(("undo-round", 1), "one\n", cx);
+        click(("redo-round", 1), "two\n", cx);
+        // 从第一轮撤回，第二轮也一起。
+        click(("undo-round", 0), "old\n", cx);
+        f.view.read_with(cx, |view, _| {
+            assert!(view.turns.iter().all(|t| t.undone.is_some()))
+        });
+        assert_eq!(fs::read_to_string(&other).unwrap(), "我\n");
+
+        // 开始干活以后就不能点了。
+        f.submit("再来", cx);
+        let AgentRequest::Prompt(prompt) = f.request(cx) else {
+            panic!("应该收到消息");
+        };
+        assert!(prompt.text.starts_with("再来") && prompt.text.contains("a.txt"));
+        f.click(("redo-round", 0usize), cx);
+        assert_eq!(read(), "old\n");
     }
 
     #[gpui_kit::test]
