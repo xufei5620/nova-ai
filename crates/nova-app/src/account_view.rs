@@ -101,8 +101,11 @@ impl AccountView {
         ];
         for input in inputs {
             cx.subscribe_in(input, window, |this, _, event, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    this.submit(window, cx);
+                match event {
+                    InputEvent::PressEnter { .. } => this.submit(window, cx),
+                    // 开始改了，旧的错误就不再挂着。
+                    InputEvent::Change if this.error.take().is_some() => cx.notify(),
+                    _ => {}
                 }
             })
             .detach();
