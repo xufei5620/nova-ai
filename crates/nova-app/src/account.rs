@@ -18,6 +18,7 @@ use crate::{
 };
 
 /// 账号服务的根地址，编译时用环境变量填入，代码里不写具体地址。没填时没有账号功能。
+/// 换过域名时，把以前的地址用空格隔开写在后面，旧版本里的登录就能接着用。
 const SERVICE_URL: Option<&str> = option_env!("NOVA_SERVICE_URL");
 
 const POLL: Duration = Duration::from_secs(60);
@@ -55,6 +56,8 @@ enum State {
 pub struct Account {
     /// 根地址，不带 `/v1`。
     root: String,
+    /// 同一个服务以前用过的地址。
+    former: Vec<String>,
     store: Store,
     models: SharedModels,
     state: State,
@@ -77,15 +80,16 @@ impl Global for Shared {}
 
 /// 没有编译进服务地址时什么都不做，[`get`] 返回 `None`，界面上也没有账号和消息。
 pub fn init(store: Store, models: SharedModels, cx: &mut App) {
-    if let Some(root) = SERVICE_URL.map(service_root).filter(|url| !url.is_empty()) {
-        init_at(root, store, models, cx);
+    if let Some((root, former)) = service_roots(SERVICE_URL.unwrap_or_default()) {
+        init_at(root, former, store, models, cx);
     }
 }
 
-fn init_at(root: &str, store: Store, models: SharedModels, cx: &mut App) {
+fn init_at(root: String, former: Vec<String>, store: Store, models: SharedModels, cx: &mut App) {
     let account = cx.new(|cx| {
         let this = Account {
-            root: root.into(),
+            root,
+            former,
             store,
             models,
             state: State::Loading,
@@ -104,7 +108,7 @@ fn init_at(root: &str, store: Store, models: SharedModels, cx: &mut App) {
 
 /// 这个版本带不带账号功能。
 pub fn is_offered() -> bool {
-    SERVICE_URL.is_some_and(|url| !service_root(url).is_empty())
+    service_roots(SERVICE_URL.unwrap_or_default()).is_some()
 }
 
 pub fn get(cx: &App) -> Option<Entity<Account>> {
@@ -117,9 +121,41 @@ fn service_root(url: &str) -> &str {
     url.strip_suffix("/v1").unwrap_or(url).trim_end_matches('/')
 }
 
+/// 现在的地址和以前的地址。
+fn service_roots(urls: &str) -> Option<(String, Vec<String>)> {
+    let mut roots = urls
+        .split_whitespace()
+        .map(|url| service_root(url).to_string())
+        .filter(|root| !root.is_empty());
+    Some((roots.next()?, roots.collect()))
+}
+
 /// 登录存放的名字，和服务地址绑定。
 fn login_entry(root: &str) -> String {
     format!("account:{root}")
+}
+
+/// 读出存着的登录。只有以前的地址下有时，搬到现在的地址下；没搬成就留着，下次再搬。
+fn saved_login(
+    root: &str,
+    former: &[String],
+    load: impl Fn(&str) -> Option<String>,
+    save: impl Fn(&str, &str) -> bool,
+    delete: impl Fn(&str),
+) -> Option<Login> {
+    let entry = login_entry(root);
+    if let Some(saved) = load(&entry) {
+        return serde_json::from_str(&saved).ok();
+    }
+    former.iter().find_map(|old| {
+        let old = login_entry(old);
+        let saved = load(&old)?;
+        let login = serde_json::from_str(&saved).ok()?;
+        if save(&entry, &saved) {
+            delete(&old);
+        }
+        Some(login)
+    })
 }
 
 pub fn money(balance: &Balance) -> String {
@@ -133,14 +169,20 @@ pub fn money(balance: &Balance) -> String {
 
 impl Account {
     fn load(&self, cx: &mut Context<Self>) {
-        let (store, entry) = (self.store.clone(), login_entry(&self.root));
+        let store = self.store.clone();
+        let (root, former) = (self.root.clone(), self.former.clone());
         cx.spawn(async move |this, cx| {
             let model = read(&store, &model_key(Provider::Nova)).await;
             let direct = read(&store, &direct_key(Provider::Nova)).await;
             let login = cx
                 .background_spawn(async move {
-                    let saved = load_api_key(&entry).ok().flatten()?;
-                    serde_json::from_str(&saved).ok()
+                    saved_login(
+                        &root,
+                        &former,
+                        |entry| load_api_key(entry).ok().flatten(),
+                        |entry, login| save_api_key(entry, login).is_ok(),
+                        |entry| drop(delete_api_key(entry)),
+                    )
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -297,9 +339,15 @@ impl Account {
 
     /// 清掉这台电脑上的登录。
     fn forget(&mut self, reason: Option<SharedString>, cx: &mut Context<Self>) {
-        let entry = login_entry(&self.root);
+        // 以前地址下的也删掉，不然下次打开又会登录回来。
+        let entries: Vec<_> = std::iter::once(&self.root)
+            .chain(&self.former)
+            .map(|root| login_entry(root))
+            .collect();
         cx.background_spawn(async move {
-            let _ = delete_api_key(&entry);
+            for entry in entries {
+                let _ = delete_api_key(&entry);
+            }
         })
         .detach();
         {
@@ -538,6 +586,8 @@ impl Account {
 #[cfg(test)]
 pub mod tests {
     use std::{
+        cell::RefCell,
+        collections::HashMap,
         io::{BufRead as _, BufReader, Read as _, Write as _},
         net::TcpListener,
         sync::{Arc, Mutex},
@@ -548,7 +598,7 @@ pub mod tests {
     use nova_providers::Balance;
     use nova_store::Store;
 
-    use super::{Account, get, init_at, money, service_root};
+    use super::{Account, get, init_at, money, saved_login, service_root, service_roots};
     use crate::model::{Provider, SharedModels};
 
     /// 假的账号服务，记下收到的请求。会话被它作废后，所有请求都说登录已失效。
@@ -657,7 +707,7 @@ pub mod tests {
         cx: &mut TestAppContext,
     ) -> gpui_kit::Entity<Account> {
         cx.executor().allow_parking();
-        cx.update(|cx| init_at(&service.root, store, models, cx));
+        cx.update(|cx| init_at(service.root.clone(), Vec::new(), store, models, cx));
         let account = cx.update(|cx| get(cx).unwrap());
         wait(cx, |cx| account.read_with(cx, |a, _| !a.is_loading()));
         account
@@ -726,6 +776,46 @@ pub mod tests {
         account.update(cx, |a, cx| a.poll(cx));
         wait(cx, |cx| account.read_with(cx, |a, _| a.email().is_none()));
         assert!(models.borrow().service.is_none());
+    }
+
+    #[test]
+    fn a_new_address_keeps_the_login() {
+        let (root, former) =
+            service_roots(" https://new.invalid/v1 https://old.invalid/ https://older.invalid")
+                .unwrap();
+        assert_eq!(root, "https://new.invalid");
+        assert_eq!(former, ["https://old.invalid", "https://older.invalid"]);
+        assert!(service_roots(" ").is_none());
+
+        let login = r#"{"email":"a@b.invalid","token":"t","key":{"id":"k","key":"s"}}"#;
+        let saved = RefCell::new(HashMap::from([(
+            "account:https://older.invalid".to_string(),
+            login.to_string(),
+        )]));
+        let read = |can_save: bool| {
+            saved_login(
+                &root,
+                &former,
+                |entry| saved.borrow().get(entry).cloned(),
+                |entry, login| {
+                    if can_save {
+                        saved.borrow_mut().insert(entry.into(), login.into());
+                    }
+                    can_save
+                },
+                |entry| drop(saved.borrow_mut().remove(entry)),
+            )
+            .map(|login| login.token)
+        };
+        // 存不上时旧的还在，这次也能用。
+        assert_eq!(read(false).as_deref(), Some("t"));
+        assert!(saved.borrow().contains_key("account:https://older.invalid"));
+        assert_eq!(read(true).as_deref(), Some("t"));
+        assert_eq!(
+            saved.borrow().keys().collect::<Vec<_>>(),
+            ["account:https://new.invalid"]
+        );
+        assert_eq!(read(true).as_deref(), Some("t"));
     }
 
     #[test]
