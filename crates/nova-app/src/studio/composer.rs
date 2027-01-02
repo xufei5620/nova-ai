@@ -130,6 +130,10 @@ impl Studio {
             .bg(cx.theme().muted)
             .text_sm()
             .child(match self.kind {
+                _ if self.models.borrow().ready.is_empty() => tr(
+                    "还没有设置模型。先填好 API 密钥就能开始，也可以先看看模板。",
+                    "No model is set up yet. Add an API key to start, or browse the templates first.",
+                ),
                 WorkKind::Image => tr(
                     "已设置的接口里没有能画图的模型，可以先看看模板。",
                     "None of your services has a model that can draw. You can still browse the templates.",

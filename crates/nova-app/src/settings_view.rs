@@ -6,7 +6,8 @@ use std::{
 use gpui_kit::{
     component::{
         ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
+        WindowExt as _,
+        button::{Button, ButtonVariant, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
         select::{SearchableVec, Select, SelectEvent, SelectState},
@@ -16,7 +17,7 @@ use gpui_kit::{
 };
 use nova_core::tr;
 use nova_providers::{ModelList, ProviderConfig, RequestError, list_models};
-use nova_store::{Store, load_api_key, save_api_key};
+use nova_store::{Store, delete_api_key, load_api_key, save_api_key};
 
 use crate::{
     account,
@@ -127,8 +128,14 @@ pub fn direct_warning() -> &'static str {
     )
 }
 
-fn key_placeholder() -> &'static str {
-    tr("已保存过的可以留空", "Leave blank to keep the saved key")
+fn key_placeholder(saved: bool) -> &'static str {
+    match saved {
+        true => tr(
+            "已经存好，留空就继续用它",
+            "Saved. Leave blank to keep using it",
+        ),
+        false => tr("把密钥粘贴到这里", "Paste your key here"),
+    }
 }
 
 fn key_unreadable(error: impl std::fmt::Display) -> String {
@@ -218,7 +225,7 @@ impl SettingsView {
             api_key: cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder(key_placeholder())
+                    .placeholder(key_placeholder(false))
             }),
             model_select: cx.new(|cx| {
                 SelectState::new(SearchableVec::new(Vec::new()), None, window, cx).searchable(true)
@@ -346,14 +353,14 @@ impl SettingsView {
 
     fn show_models(&mut self, models: ModelList, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.read(cx).value();
-        // 还没保存过时，表单里是预填的模型。这个密钥不能用它就让用户自己选。
-        if !models.chat.is_empty()
+        // 还没保存过时，表单里是预填的模型。这个密钥不能用它就先选最新的，用户可以再换。
+        if let Some(newest) = models.chat.first()
             && !self.saved.contains_key(&self.provider)
             && !self.manual
             && !models.chat.iter().any(|m| *m == *model)
         {
             self.model
-                .update(cx, |input, cx| input.set_value("", window, cx));
+                .update(cx, |input, cx| input.set_value(newest.clone(), window, cx));
         }
         let items: Vec<SharedString> = models.chat.iter().map(Into::into).collect();
         self.model_select.update(cx, |select, cx| {
@@ -511,6 +518,7 @@ impl SettingsView {
         ] {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
         }
+        self.label_key_field(window, cx);
         self.manual = false;
         self.lookup = None;
         let known = self.models.borrow().available.get(&provider).cloned();
@@ -531,11 +539,15 @@ impl SettingsView {
         cx.notify();
     }
 
+    fn label_key_field(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = key_placeholder(self.has_key());
+        self.api_key
+            .update(cx, |input, cx| input.set_placeholder(text, window, cx));
+    }
+
     fn apply_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.language.apply(cx);
-        self.api_key.update(cx, |input, cx| {
-            input.set_placeholder(key_placeholder(), window, cx)
-        });
+        self.label_key_field(window, cx);
         cx.emit(SettingsEvent::LanguageChanged);
     }
 
@@ -619,6 +631,93 @@ impl SettingsView {
                 .set_setting(DRAWING, format!("{}/{model}", provider.key())),
         );
         self.models.borrow_mut().drawing_choice = Some((provider, model.into()));
+    }
+
+    /// 表单里的提供商已经存了密钥，正在使用。
+    fn has_key(&self) -> bool {
+        self.saved.contains_key(&self.provider)
+            && self.models.borrow().ready.contains_key(&self.provider)
+    }
+
+    fn ask_remove_key(this: &WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+        let Ok(provider) = this.read_with(cx, |this, _| this.provider) else {
+            return;
+        };
+        let this = this.clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title(format!(
+                    "{}“{}”{}",
+                    tr("删除", "Remove the key for "),
+                    provider.label(),
+                    tr("的密钥？", "?")
+                ))
+                .description(tr(
+                    "会从这台电脑上删掉，对话记录不受影响。想再用时重新填一次密钥。",
+                    "It is removed from this computer. Your chats are kept. Enter the key again to use it later.",
+                ))
+                .show_cancel(true)
+                .cancel_text(tr("取消", "Cancel"))
+                .ok_text(tr("删除", "Remove"))
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.remove_key(provider, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn remove_key(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self.saved.get(&provider).map(|saved| saved.url.clone()) else {
+            return;
+        };
+        (self.saving, self.error) = (true, None);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let key_url = url.clone();
+            let result = cx
+                .background_spawn(async move { delete_api_key(&key_url) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match result {
+                    Ok(()) => this.forget_key(provider, &url, window, cx),
+                    Err(error) => {
+                        let text = tr("密钥没有删掉", "The key was not removed");
+                        this.error = Some(format!("{text}: {error}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 密钥删掉之后：不再用它，正在用的换成另一个配置好的。
+    fn forget_key(
+        &mut self,
+        provider: Provider,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = {
+            let mut models = self.models.borrow_mut();
+            // 密钥跟着地址走，填了同一个地址的提供商也用不了了。
+            for (provider, _) in self.saved.iter().filter(|(_, saved)| saved.url == url) {
+                models.ready.remove(provider);
+                models.available.remove(provider);
+            }
+            let lost = !models.ready.contains_key(&models.active);
+            models.ready.keys().next().copied().filter(|_| lost)
+        };
+        if let Some(next) = next {
+            self.models.borrow_mut().active = next;
+            drop(self.store.set_setting(PROVIDER, next.key().into()));
+        }
+        self.show_provider(provider, window, cx);
+        cx.emit(SettingsEvent::ModelsListed);
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1001,7 +1100,7 @@ impl SettingsView {
                     .map(|error| div().text_sm().text_color(cx.theme().danger).child(error)),
             )
             .child(
-                div().child(
+                div().flex().gap_2().child(
                     Button::new("save-settings")
                         .primary()
                         .label(if self.saving {
@@ -1011,7 +1110,17 @@ impl SettingsView {
                         })
                         .disabled(self.saving)
                         .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                ),
+                )
+                .when(self.has_key(), |this| {
+                    let view = cx.entity().downgrade();
+                    this.child(
+                        Button::new("remove-key")
+                            .ghost()
+                            .label(tr("删除密钥", "Remove key"))
+                            .disabled(self.saving)
+                            .on_click(move |_, window, cx| Self::ask_remove_key(&view, window, cx)),
+                    )
+                }),
             )
             .child(heading(tr("外观", "Appearance")))
             .child(
@@ -1154,7 +1263,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 view.update(cx, |view, cx| {
                     view.base_url
-                        .update(cx, |input, cx| input.set_value(url, window, cx));
+                        .update(cx, |input, cx| input.set_value(url.clone(), window, cx));
                     view.api_key
                         .update(cx, |input, cx| input.set_value("test-key", window, cx));
                     view.look_up(TYPING_PAUSE, window, cx);
@@ -1172,8 +1281,36 @@ mod tests {
         }
         view.read_with(cx, |view, cx| {
             assert!(matches!(&view.listing, Listing::Ready(m) if m.chat == ["model-a", "model-b"]));
-            assert_eq!(view.model.read(cx).value(), "");
+            assert_eq!(view.model.read(cx).value(), "model-a");
             assert!(view.models.borrow().available.is_empty(), "还没有保存");
         });
+        // 删掉密钥后：同一个地址的都不能用了，换成另一个配置好的。
+        window
+            .update(cx, |_, window, cx| {
+                view.update(cx, |view, cx| {
+                    let add = [
+                        (Provider::DeepSeek, url.as_str()),
+                        (Provider::Custom, url.as_str()),
+                        (Provider::OpenAi, "https://other.example"),
+                    ];
+                    for (provider, url) in add {
+                        let config =
+                            super::ProviderConfig::new(provider.protocol(), url, "m", "test-key")
+                                .unwrap();
+                        view.models.borrow_mut().ready.insert(provider, config);
+                        let (url, model) = (url.to_string(), "m".to_string());
+                        view.saved.insert(provider, super::Saved { url, model });
+                    }
+                    view.models.borrow_mut().active = Provider::DeepSeek;
+                    view.provider = Provider::DeepSeek;
+                    assert!(view.has_key());
+                    view.forget_key(Provider::DeepSeek, &url, window, cx);
+                    assert!(!view.has_key());
+                    let models = view.models.borrow();
+                    assert_eq!(models.active, Provider::OpenAi);
+                    assert!(models.ready.keys().eq([&Provider::OpenAi]));
+                })
+            })
+            .unwrap();
     }
 }

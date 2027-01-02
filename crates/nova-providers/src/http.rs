@@ -46,7 +46,7 @@ impl fmt::Display for ConfigError {
                 "接口地址要用 https，只有本机地址可以用 http",
                 "The API address must use https; http is only for this computer",
             ),
-            Self::EmptyModel => tr("请填写模型名称", "Enter a model name"),
+            Self::EmptyModel => tr("请先选一个模型", "Choose a model first"),
             Self::EmptyKey => tr("请填写 API 密钥", "Enter an API key"),
         })
     }
