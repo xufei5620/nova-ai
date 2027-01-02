@@ -2,7 +2,7 @@
 
 use std::{ops::Range, path::Path};
 
-use nova_agents::{Entry, PlanStep, PlanStepStatus, ToolCall, ToolKind, ToolStatus, relative_path};
+use nova_agents::{Entry, PlanStep, PlanStepStatus, ToolCall, ToolKind, relative_path};
 use nova_core::tr;
 
 /// 说明里最多显示的字数，命令和搜索内容可能很长。
@@ -160,7 +160,7 @@ pub fn summary(entries: &[Entry]) -> String {
     let mut counts = [0usize; 6];
     for entry in entries {
         if let Entry::Tool(tool) = entry
-            && matches!(tool.status, ToolStatus::Completed | ToolStatus::Failed)
+            && tool.is_finished()
         {
             let index = match tool.kind {
                 ToolKind::Read => 0,

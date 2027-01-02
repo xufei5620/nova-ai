@@ -895,7 +895,9 @@ impl Render for ResearchView {
                     .flex()
                     .flex_col()
                     .gap_4()
+                    .w_full()
                     .max_w(px(760.))
+                    .mx_auto()
                     .children(back)
                     .child(body),
             )
