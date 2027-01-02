@@ -5,7 +5,7 @@ use std::{
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Selectable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         select::{SearchableVec, Select, SelectEvent, SelectState},
@@ -14,7 +14,7 @@ use gpui_kit::{
     *,
 };
 use nova_core::tr;
-use nova_providers::{ConfigError, ProviderConfig, RequestError, list_models};
+use nova_providers::{ConfigError, ModelList, ProviderConfig, RequestError, list_models};
 use nova_store::{Store, load_api_key, save_api_key};
 
 use crate::{
@@ -22,9 +22,12 @@ use crate::{
     language::LanguageChoice,
     model::{Provider, SharedModels},
     theme::ThemeChoice,
+    tools_view::ToolsView,
 };
 
 const PROVIDER: &str = "provider";
+/// 画图用的提供商和模型，中间用 `/` 隔开。
+const DRAWING: &str = "drawing";
 const THEME: &str = "theme";
 const LANGUAGE: &str = "language";
 const HOTKEY: &str = "hotkey";
@@ -46,7 +49,7 @@ enum Listing {
     /// 还没有密钥可以用来查询。
     Idle,
     Loading,
-    Ready(Vec<String>),
+    Ready(ModelList),
     Failed(RequestError),
 }
 
@@ -61,7 +64,19 @@ struct Saved {
     model: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    General,
+    Tools,
+}
+
+/// 窗口比这窄时，页面的切换放到上面，把宽度留给内容。
+const WIDE: Pixels = px(1000.);
+
 pub struct SettingsView {
+    page: Page,
+    /// 一直留着，离开设置后下载也继续。
+    tools: Entity<ToolsView>,
     store: Store,
     models: SharedModels,
     /// 表单正在编辑的提供商，不一定是正在使用的。
@@ -118,6 +133,57 @@ async fn read(store: &Store, key: &str) -> Option<String> {
 }
 
 impl SettingsView {
+    /// 正在装 AI 工具，这时不要自动重启。
+    pub fn is_installing(&self, cx: &App) -> bool {
+        self.tools.read(cx).is_busy()
+    }
+
+    fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        if page == Page::Tools {
+            self.tools.update(cx, |tools, cx| tools.refresh(cx));
+        }
+        cx.notify();
+    }
+
+    fn pages(&self, wide: bool, cx: &mut Context<Self>) -> Div {
+        let pages = [
+            (
+                Page::General,
+                IconName::Settings,
+                tr("常规和模型", "General"),
+            ),
+            (
+                Page::Tools,
+                IconName::LayoutDashboard,
+                tr("AI 工具", "AI tools"),
+            ),
+        ];
+        div()
+            .flex()
+            .gap_1()
+            .map(|this| match wide {
+                true => this.flex_col().w(px(150.)).flex_none().pt_8().pl_4(),
+                false => this.pt_4().px_8(),
+            })
+            .children(pages.map(|(page, icon, label)| {
+                Button::new(("settings-page", page as usize))
+                    .ghost()
+                    .justify_start()
+                    .selected(self.page == page)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(icon).small())
+                            .child(label),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_page(page, cx)))
+            }))
+    }
+
     pub fn new(
         store: Store,
         models: SharedModels,
@@ -125,7 +191,12 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let provider = Provider::default();
+        let folder = crate::data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("nova-ai"))
+            .join("tools");
         let mut this = Self {
+            page: Page::General,
+            tools: cx.new(|cx| ToolsView::new(folder, cx)),
             store,
             models,
             provider,
@@ -255,23 +326,23 @@ impl SettingsView {
         }));
     }
 
-    fn set_available(&self, provider: Provider, models: Vec<String>, cx: &mut Context<Self>) {
+    fn set_available(&self, provider: Provider, models: ModelList, cx: &mut Context<Self>) {
         self.models.borrow_mut().available.insert(provider, models);
         cx.emit(SettingsEvent::ModelsListed);
     }
 
-    fn show_models(&mut self, models: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_models(&mut self, models: ModelList, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.model.read(cx).value();
         // 还没保存过时，表单里是预填的模型。这个密钥不能用它就让用户自己选。
-        if !models.is_empty()
+        if !models.chat.is_empty()
             && !self.saved.contains_key(&self.provider)
             && !self.manual
-            && !models.iter().any(|m| *m == *model)
+            && !models.chat.iter().any(|m| *m == *model)
         {
             self.model
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
-        let items: Vec<SharedString> = models.iter().map(Into::into).collect();
+        let items: Vec<SharedString> = models.chat.iter().map(Into::into).collect();
         self.model_select.update(cx, |select, cx| {
             select.set_items(SearchableVec::new(items), window, cx)
         });
@@ -332,6 +403,10 @@ impl SettingsView {
                 saved.insert(provider, Saved { url, model });
                 active = Some(provider);
             }
+            let drawing = read(&store, DRAWING).await;
+            let drawing = drawing.as_deref().and_then(|choice| choice.split_once('/'));
+            let drawing = drawing
+                .and_then(|(key, model)| Some((Provider::from_key(key)?, model.to_string())));
             let to_load = saved.clone();
             let keys = cx
                 .background_spawn(async move {
@@ -346,6 +421,7 @@ impl SettingsView {
                 {
                     let mut models = this.models.borrow_mut();
                     models.active = active;
+                    models.drawing_choice = drawing;
                     for (provider, key) in keys {
                         let Saved { url, model } = &saved[&provider];
                         match key {
@@ -512,6 +588,15 @@ impl SettingsView {
         self.activate(provider, window, cx);
     }
 
+    /// 换一个画图用的模型。
+    pub fn choose_drawing(&self, provider: Provider, model: &str) {
+        drop(
+            self.store
+                .set_setting(DRAWING, format!("{}/{model}", provider.key())),
+        );
+        self.models.borrow_mut().drawing_choice = Some((provider, model.into()));
+    }
+
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let provider = self.provider;
         let url = self.form_url(cx);
@@ -620,7 +705,7 @@ impl SettingsView {
         let label = tr("模型", "Model");
         let model = self.model.read(cx).value();
         let models = match &self.listing {
-            Listing::Ready(models) if !models.is_empty() => Some(models),
+            Listing::Ready(models) if !models.chat.is_empty() => Some(&models.chat),
             _ => None,
         };
         let mut warn = false;
@@ -659,12 +744,14 @@ impl SettingsView {
                 )
                 .into()
             }
-            Listing::Ready(models) if models.is_empty() => tr(
+            Listing::Ready(models) if models.chat.is_empty() => tr(
                 "没有找到可以聊天的模型，可以手动填写。",
                 "No chat models found. Type a name instead.",
             )
             .into(),
-            Listing::Ready(models) if !model.is_empty() && !models.iter().any(|m| *m == *model) => {
+            Listing::Ready(models)
+                if !model.is_empty() && !models.chat.iter().any(|m| *m == *model) =>
+            {
                 warn = true;
                 format!(
                     "{model} {}",
@@ -678,7 +765,7 @@ impl SettingsView {
             Listing::Ready(models) => format!(
                 "{}: {}",
                 tr("这个密钥可以使用的聊天模型", "Chat models this key can use"),
-                models.len()
+                models.chat.len()
             )
             .into(),
         };
@@ -744,7 +831,31 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wide = window.viewport_size().width >= WIDE;
+        let content = match self.page {
+            Page::General => self.general(cx).into_any_element(),
+            Page::Tools => self.tools.clone().into_any_element(),
+        };
+        // 每页各记各的滚动位置。
+        let scroll = div()
+            .id(("settings-scroll", self.page as usize))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(content);
+        div()
+            .size_full()
+            .flex()
+            .when(!wide, |this| this.flex_col())
+            .child(self.pages(wide, cx))
+            .child(scroll)
+    }
+}
+
+impl SettingsView {
+    fn general(&self, cx: &mut Context<Self>) -> Div {
         let field = |label: &'static str, input: Input| {
             div()
                 .flex()
@@ -755,7 +866,7 @@ impl Render for SettingsView {
         };
         let heading = |text: &'static str| div().text_xl().child(text);
         let choices = || div().flex().flex_wrap().gap_2();
-        let content = div()
+        div()
             .p_8()
             .flex()
             .flex_col()
@@ -867,12 +978,7 @@ impl Render for SettingsView {
                         )
                     }),
             )
-            .children(crate::update::get(cx));
-        div()
-            .id("settings-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .child(content)
+            .children(crate::update::get(cx))
     }
 }
 
@@ -965,7 +1071,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         view.read_with(cx, |view, cx| {
-            assert!(matches!(&view.listing, Listing::Ready(m) if m == &["model-a", "model-b"]));
+            assert!(matches!(&view.listing, Listing::Ready(m) if m.chat == ["model-a", "model-b"]));
             assert_eq!(view.model.read(cx).value(), "");
             assert!(view.models.borrow().available.is_empty(), "还没有保存");
         });

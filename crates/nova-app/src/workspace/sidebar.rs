@@ -10,7 +10,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         dialog::{DialogAction, DialogFooter},
         input::{Input, InputState},
-        menu::{DropdownMenu as _, PopupMenuItem},
+        menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
         spinner::Spinner,
     },
     prelude::*,
@@ -20,12 +20,20 @@ use nova_agents::AgentKind;
 use nova_core::tr;
 use nova_store::{Place, Project, SessionSummary};
 
-use super::{Workspace, search_label};
+use super::{Page, Workspace, search_label};
 use crate::{agent::brand_icon, theme::quiet, update};
 
 /// 每个项目先显示这么多条，其余点“显示全部”。
 const SHOWN_IN_PROJECT: usize = 5;
+const SHOWN_IN_RECENT: usize = 10;
 pub(super) const COLLAPSED: &str = "sidebar.collapsed";
+pub(super) const CLOSED: &str = "sidebar.closed";
+pub(super) const SORT: &str = "sidebar.sort";
+pub(super) const BY_NAME: &str = "name";
+/// 各个分区在 [`Sidebar::closed`] 里的名字，不会和项目重名。
+const PINNED: &str = "@pinned";
+const PROJECTS: &str = "@projects";
+const RECENT: &str = "@recent";
 
 /// 侧边栏的状态。会话本身在 [`Workspace`] 里。
 #[derive(Default)]
@@ -34,10 +42,71 @@ pub(super) struct Sidebar {
     /// 用户建的或改过名字的项目。
     pub projects: Vec<Project>,
     pub collapsed: bool,
+    /// 收起的项目和分区。
+    pub closed: Vec<String>,
+    /// 按名称排列，否则最近用过的在前。
+    pub by_name: bool,
+    /// 正在选择多个会话时，已经选中的。
+    pub selected: Option<Vec<String>>,
     searching: bool,
-    closed_projects: Vec<String>,
-    full_projects: Vec<String>,
+    /// 显示全部会话的项目和分区。
+    full: Vec<String>,
     show_archived: bool,
+}
+
+/// 正在拖动的会话，拖的时候显示它的标题。
+#[derive(Clone)]
+struct DraggedSession {
+    id: String,
+    title: SharedString,
+}
+
+impl Render for DraggedSession {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(220.))
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().popover)
+            .text_sm()
+            .truncate()
+            .child(self.title.clone())
+    }
+}
+
+/// 从 1970 年起的秒数。
+pub(super) fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs() as i64)
+}
+
+/// 多久以前，写得尽量短。
+fn ago(seconds: i64) -> String {
+    let (count, (zh, en)) = elapsed(seconds);
+    match count {
+        0 => tr(zh, en).into(),
+        _ => format!("{count}{}", tr(zh, en)),
+    }
+}
+
+/// 数量和中英文单位。不到一分钟时数量是 0。
+fn elapsed(seconds: i64) -> (i64, (&'static str, &'static str)) {
+    const MINUTE: i64 = 60;
+    const HOUR: i64 = 60 * MINUTE;
+    const DAY: i64 = 24 * HOUR;
+    match seconds {
+        ..MINUTE => (0, ("刚刚", "now")),
+        MINUTE..HOUR => (seconds / MINUTE, (" 分钟", "m")),
+        HOUR..DAY => (seconds / HOUR, (" 小时", "h")),
+        _ if seconds < 7 * DAY => (seconds / DAY, (" 天", "d")),
+        _ if seconds < 30 * DAY => (seconds / (7 * DAY), (" 周", "w")),
+        _ if seconds < 365 * DAY => (seconds / (30 * DAY), (" 个月", "mo")),
+        _ => (seconds / (365 * DAY), (" 年", "y")),
+    }
 }
 
 /// 一组会话，按最近使用排列。
@@ -105,7 +174,63 @@ impl Workspace {
                 sections.projects.push((project.clone(), Vec::new()));
             }
         }
+        if self.sidebar.by_name {
+            let titles: HashMap<_, _> = self
+                .sessions
+                .iter()
+                .map(|session| (session.id.as_str(), session.title.to_lowercase()))
+                .collect();
+            let lists = [
+                &mut sections.pinned,
+                &mut sections.recent,
+                &mut sections.archived,
+            ];
+            let inside = sections.projects.iter_mut().map(|(_, ids)| ids);
+            for ids in lists.into_iter().chain(inside) {
+                ids.sort_by_key(|id| titles.get(id.as_str()));
+            }
+            sections
+                .projects
+                .sort_by_key(|(project, _)| project.name.to_lowercase());
+        }
         sections
+    }
+
+    /// 全部项目，包括空的。
+    pub fn project_choices(&self, cx: &App) -> Vec<Project> {
+        let projects = self.sections(cx).projects.into_iter();
+        projects.map(|(project, _)| project).collect()
+    }
+
+    /// 收起或展开一个项目或分区，下次打开时还是这样。
+    fn toggle_closed(&mut self, key: &str, cx: &mut Context<Self>) {
+        flip(&mut self.sidebar.closed, key);
+        self.save_closed(cx);
+    }
+
+    fn save_closed(&self, cx: &mut Context<Self>) {
+        drop(
+            self.store
+                .set_setting(CLOSED, self.sidebar.closed.join("\n")),
+        );
+        cx.notify();
+    }
+
+    pub(super) fn set_by_name(&mut self, by_name: bool, cx: &mut Context<Self>) {
+        self.sidebar.by_name = by_name;
+        let value = if by_name { BY_NAME } else { "recent" };
+        drop(self.store.set_setting(SORT, value.into()));
+        cx.notify();
+    }
+
+    /// 拖到项目或“最近”里。置顶和归档的也会真的挪过去。
+    fn drop_into(&mut self, id: &str, project: String, cx: &mut Context<Self>) {
+        let change = |place: &mut Place| {
+            place.project = Some(project);
+            place.pinned = false;
+            place.archived = false;
+        };
+        self.change_place(id, change, cx);
     }
 
     /// 改变会话在侧边栏里的位置并保存。
@@ -117,8 +242,21 @@ impl Workspace {
     ) {
         let mut place = self.place(id);
         change(&mut place);
-        drop(self.store.set_place(id, place.clone()));
+        let saved = self.store.set_place(id, place.clone());
         self.sidebar.places.insert(id.into(), place);
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(error)) = saved.await {
+                let _ = this.update(cx, |this, cx| {
+                    let title = tr(
+                        "侧边栏的改动没有保存成功",
+                        "The sidebar change was not saved",
+                    );
+                    this.notice = Some(format!("{title}: {error}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -251,7 +389,62 @@ impl Workspace {
                 .get(id)
                 .is_some_and(|chat| chat.read(cx).is_running());
         let open = id.to_string();
+        let title = SharedString::from(session.title.clone());
+        let group = SharedString::from(format!("row-{id}"));
+        let selected = self.sidebar.selected.as_ref();
+        let marked = selected.map(|ids| ids.iter().any(|known| known == id));
+        let mark = marked.map(|marked| {
+            Icon::new(match marked {
+                true => Lucide::CircleCheck,
+                false => Lucide::Circle,
+            })
+            .small()
+        });
+        let used = self.place(id).used.map(|used| ago(now() - used));
+        let status = if waiting {
+            let text = div().text_color(cx.theme().warning);
+            Some(text.child(tr("待批准", "Waiting")).into_any_element())
+        } else if running {
+            Some(Spinner::new().xsmall().into_any_element())
+        } else {
+            let text = used.map(|used| div().text_color(cx.theme().muted_foreground).child(used));
+            text.map(IntoElement::into_any_element)
+        };
+        // 平时右边是状态和时间，鼠标放上去换成“…”。
+        let status = div().flex_none().text_xs().children(status);
+        let status = match marked {
+            Some(_) => status,
+            None => status.group_hover(group.clone(), |style| style.opacity(0.)),
+        };
+        let menu = marked.is_none().then(|| {
+            div()
+                .absolute()
+                .right_0()
+                .top_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .opacity(0.)
+                .group_hover(group.clone(), |style| style.opacity(1.))
+                .child(
+                    Button::new(SharedString::from(format!("menu-{id}")))
+                        .ghost()
+                        .small()
+                        // 键盘用 Shift+F10 打开同一个菜单。
+                        .tab_stop(false)
+                        .icon(IconName::Ellipsis)
+                        .tooltip(tr("更多操作", "More"))
+                        .dropdown_menu(self.session_menu(session, cx)),
+                )
+        });
+        let dragged = DraggedSession {
+            id: id.into(),
+            title: title.clone(),
+        };
         let row = div()
+            .id(group.clone())
+            .group(group)
+            .relative()
             .flex()
             .items_center()
             .child(
@@ -260,54 +453,55 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .justify_start()
-                    .selected(!self.show_settings && id == self.active)
+                    .selected(self.page == Page::Session && id == self.active)
+                    // 名字太长显示不全时，停一下能看到全名。
+                    .when(title.chars().count() > 12, |this| {
+                        this.tooltip(title.clone())
+                    })
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .items_center()
                             .gap_2()
+                            .children(mark)
                             .children(icon)
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(SharedString::from(session.title.clone())),
-                            )
-                            .children((running && !waiting).then(|| Spinner::new().xsmall()))
-                            .children(waiting.then(|| {
-                                div()
-                                    .flex_none()
-                                    .text_xs()
-                                    .text_color(cx.theme().warning)
-                                    .child(tr("待批准", "Waiting"))
-                            })),
+                            .child(div().flex_1().min_w_0().truncate().child(title))
+                            .child(status),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_session(open.clone(), window, cx)
+                        match &mut this.sidebar.selected {
+                            Some(ids) => {
+                                flip(ids, &open);
+                                cx.notify();
+                            }
+                            None => this.open_session(open.clone(), window, cx),
+                        }
                     })),
             )
-            .child(self.session_menu(session, cx));
-        Some(row.into_any_element())
+            .children(menu);
+        if marked.is_some() {
+            return Some(row.into_any_element());
+        }
+        let row = row.on_drag(dragged, |dragged, _, _, cx| cx.new(|_| dragged.clone()));
+        Some(
+            row.context_menu(self.session_menu(session, cx))
+                .into_any_element(),
+        )
     }
 
-    fn session_menu(&self, session: &SessionSummary, cx: &mut Context<Self>) -> impl IntoElement {
+    /// 一个会话的菜单，“…”和鼠标右键共用。
+    fn session_menu(
+        &self,
+        session: &SessionSummary,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let (this, session) = (cx.weak_entity(), session.clone());
         let place = self.place(&session.id);
         let current = self.project_of(&session.id);
-        let projects: Vec<Project> = self
-            .sections(cx)
-            .projects
-            .into_iter()
-            .map(|(project, _)| project)
-            .collect();
-        Button::new(SharedString::from(format!("menu-{}", session.id)))
-            .ghost()
-            .small()
-            .icon(IconName::Ellipsis)
-            .tooltip(tr("更多操作", "More"))
-            .dropdown_menu(move |menu, window, cx| {
+        let projects = self.project_choices(cx);
+        {
+            move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
                 let id = session.id.clone();
                 // 菜单项：改变位置。
                 let change = |label: &'static str, icon: Lucide, change: fn(&mut Place)| {
@@ -336,6 +530,7 @@ impl Workspace {
                 };
                 let (rename, to_rename) = (this.clone(), session.clone());
                 let (delete, to_delete) = (this.clone(), session.clone());
+                let (select, to_select) = (this.clone(), session.id.clone());
                 let (moving, projects, current) = (this.clone(), projects.clone(), current.clone());
                 menu.item(pin)
                     .item(
@@ -390,6 +585,17 @@ impl Workspace {
                         },
                     )
                     .item(archive)
+                    .item(
+                        PopupMenuItem::new(tr("选择多个…", "Select several…"))
+                            .icon(Icon::new(Lucide::ListChecks))
+                            .on_click(move |_, _, cx| {
+                                let first = vec![to_select.clone()];
+                                let _ = select.update(cx, |this, cx| {
+                                    this.sidebar.selected = Some(first);
+                                    cx.notify();
+                                });
+                            }),
+                    )
                     .separator()
                     .item(
                         PopupMenuItem::new(tr("删除", "Delete"))
@@ -398,13 +604,117 @@ impl Workspace {
                                 Self::open_delete_dialog(&delete, &to_delete, window, cx)
                             }),
                     )
-            })
+            }
+        }
     }
 
     fn render_sessions(&self, ids: &[String], cx: &mut Context<Self>) -> Vec<AnyElement> {
         ids.iter()
             .filter_map(|id| self.render_session(id, cx))
             .collect()
+    }
+
+    /// 先显示前 `limit` 条，其余点“显示全部”。
+    fn render_some(
+        &self,
+        key: &str,
+        ids: &[String],
+        limit: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let full = self.sidebar.full.iter().any(|known| known == key);
+        let shown = if full {
+            ids.len()
+        } else {
+            ids.len().min(limit)
+        };
+        let mut rows = self.render_sessions(&ids[..shown], cx);
+        if ids.len() > limit {
+            let label = match full {
+                true => tr("收起", "Show less").to_string(),
+                false => format!("{} ({})", tr("显示全部", "Show all"), ids.len()),
+            };
+            let key = key.to_string();
+            rows.push(
+                div()
+                    .child(
+                        Button::new(SharedString::from(format!("all-{key}")))
+                            .ghost()
+                            .small()
+                            .text_color(cx.theme().muted_foreground)
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                flip(&mut this.sidebar.full, &key);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    /// 分区的标题，整行都能点，箭头一直显示是收起还是展开。
+    fn heading(&self, key: &'static str, title: &'static str, cx: &mut Context<Self>) -> Button {
+        let open = !self.sidebar.closed.iter().any(|known| known == key);
+        section(key, title.into(), open, cx)
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_closed(key, cx)))
+    }
+
+    /// 排序、全部收起和选择多个。
+    fn organize_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (this, by_name) = (cx.weak_entity(), self.sidebar.by_name);
+        let keys: Vec<_> = self
+            .project_choices(cx)
+            .into_iter()
+            .map(|p| p.key)
+            .collect();
+        let all_closed = keys.iter().all(|key| self.sidebar.closed.contains(key));
+        let selecting = self.sidebar.selected.is_some();
+        Button::new("organize")
+            .ghost()
+            .xsmall()
+            .icon(Lucide::ListFilter)
+            .tooltip(tr("排序和整理", "Sort and organize"))
+            .dropdown_menu(move |menu, _, _| {
+                let sort = |label: &'static str, value: bool| {
+                    let this = this.clone();
+                    PopupMenuItem::new(label)
+                        .checked(by_name == value)
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.set_by_name(value, cx));
+                        })
+                };
+                let (fold, select, keys) = (this.clone(), this.clone(), keys.clone());
+                menu.item(sort(tr("最近用过的在前", "Recently used first"), false))
+                    .item(sort(tr("按名称", "By name"), true))
+                    .separator()
+                    .when(!keys.is_empty(), |menu| {
+                        let label = match all_closed {
+                            true => tr("展开全部项目", "Expand all projects"),
+                            false => tr("收起全部项目", "Collapse all projects"),
+                        };
+                        menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            let _ = fold.update(cx, |this, cx| {
+                                this.sidebar.closed.retain(|key| !keys.contains(key));
+                                if !all_closed {
+                                    this.sidebar.closed.extend(keys.iter().cloned());
+                                }
+                                this.save_closed(cx);
+                            });
+                        }))
+                    })
+                    .item({
+                        let label = match selecting {
+                            true => tr("退出选择", "Stop selecting"),
+                            false => tr("选择多个…", "Select several…"),
+                        };
+                        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            let _ =
+                                select.update(cx, |this, cx| this.select_several(!selecting, cx));
+                        })
+                    })
+            })
     }
 
     fn render_project(
@@ -414,19 +724,23 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = project.key.clone();
-        let open = !self.sidebar.closed_projects.contains(&key);
-        let full = self.sidebar.full_projects.contains(&key) || ids.len() <= SHOWN_IN_PROJECT;
-        let shown = if full { ids.len() } else { SHOWN_IN_PROJECT };
-        let rows = open.then(|| self.render_sessions(&ids[..shown], cx));
+        let open = !self.sidebar.closed.contains(&key);
+        let rows = open.then(|| self.render_some(&key, ids, SHOWN_IN_PROJECT, cx));
         let id = |name: &str| SharedString::from(format!("{name}-{key}"));
-        let (toggle, more, create) = (key.clone(), key.clone(), key.clone());
+        let (toggle, create, into) = (key.clone(), key.clone(), key.clone());
+        let group = id("project-row");
         let (this, menu_project) = (cx.weak_entity(), project.clone());
-        let muted = cx.theme().muted_foreground;
         div()
             .flex()
             .flex_col()
+            .rounded_md()
+            .drag_over::<DraggedSession>(|style, _, _, cx| style.bg(cx.theme().accent))
+            .on_drop(cx.listener(move |this, dragged: &DraggedSession, _, cx| {
+                this.drop_into(&dragged.id, into.clone(), cx)
+            }))
             .child(
                 div()
+                    .group(group.clone())
                     .flex()
                     .items_center()
                     .child(
@@ -451,54 +765,68 @@ impl Workspace {
                                     )
                                     .child(
                                         div()
-                                            .flex_1()
                                             .min_w_0()
                                             .truncate()
                                             .child(SharedString::from(project.name.clone())),
-                                    ),
+                                    )
+                                    .child(chevron(open).text_color(cx.theme().muted_foreground)),
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                flip(&mut this.sidebar.closed_projects, &toggle);
-                                cx.notify();
-                            })),
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_closed(&toggle, cx)),
+                            ),
                     )
                     .child(
-                        Button::new(id("project-menu"))
-                            .ghost()
-                            .small()
-                            .icon(IconName::Ellipsis)
-                            .tooltip(tr("更多操作", "More"))
-                            .dropdown_menu(move |menu, _, _| {
-                                let (rename, remove) = (this.clone(), this.clone());
-                                let project = menu_project.clone();
-                                let key = project.key.clone();
-                                menu.item(PopupMenuItem::new(tr("重命名", "Rename")).on_click(
-                                    move |_, window, cx| {
-                                        let (this, key) = (rename.clone(), project.key.clone());
-                                        let title = tr("重命名项目", "Rename project");
-                                        let name = project.name.clone();
-                                        Self::ask_name(title, name, window, cx, move |name, cx| {
-                                            let key = key.clone();
-                                            let _ = this.update(cx, |this, cx| {
-                                                this.save_project(Project { key, name }, cx)
-                                            });
-                                        })
-                                    },
-                                ))
-                                .item(
-                                    PopupMenuItem::new(tr(
-                                        "移除项目（保留对话）",
-                                        "Remove project, keep chats",
-                                    ))
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            let _ = remove.update(cx, |this, cx| {
-                                                this.remove_project(&key, cx)
-                                            });
-                                        },
-                                    ),
-                                )
-                            }),
+                        div()
+                            .opacity(0.)
+                            .group_hover(group, |style| style.opacity(1.))
+                            .child(
+                                Button::new(id("project-menu"))
+                                    .ghost()
+                                    .small()
+                                    .icon(IconName::Ellipsis)
+                                    .tooltip(tr("更多操作", "More"))
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let (rename, remove) = (this.clone(), this.clone());
+                                        let project = menu_project.clone();
+                                        let key = project.key.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(tr("重命名", "Rename")).on_click(
+                                                move |_, window, cx| {
+                                                    let (this, key) =
+                                                        (rename.clone(), project.key.clone());
+                                                    let title = tr("重命名项目", "Rename project");
+                                                    let name = project.name.clone();
+                                                    Self::ask_name(
+                                                        title,
+                                                        name,
+                                                        window,
+                                                        cx,
+                                                        move |name, cx| {
+                                                            let key = key.clone();
+                                                            let _ = this.update(cx, |this, cx| {
+                                                                this.save_project(
+                                                                    Project { key, name },
+                                                                    cx,
+                                                                )
+                                                            });
+                                                        },
+                                                    )
+                                                },
+                                            ),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(tr(
+                                                "移除项目（保留对话）",
+                                                "Remove project, keep chats",
+                                            ))
+                                            .on_click(move |_, _, cx| {
+                                                let _ = remove.update(cx, |this, cx| {
+                                                    this.remove_project(&key, cx)
+                                                });
+                                            }),
+                                        )
+                                    }),
+                            ),
                     )
                     .child(
                         Button::new(id("project-new"))
@@ -512,19 +840,6 @@ impl Workspace {
                     ),
             )
             .children(rows.map(|rows| div().pl_4().flex().flex_col().children(rows)))
-            .children((open && !full).then(|| {
-                div().pl_4().child(
-                    Button::new(id("project-all"))
-                        .ghost()
-                        .small()
-                        .text_color(muted)
-                        .label(format!("{} ({})", tr("显示全部", "Show all"), ids.len()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            flip(&mut this.sidebar.full_projects, &more);
-                            cx.notify();
-                        })),
-                )
-            }))
             .into_any_element()
     }
 
@@ -562,7 +877,7 @@ impl Workspace {
                         .icon(Icon::new(IconName::Settings))
                         .on_click(move |_, _, cx| {
                             let _ = this.update(cx, |this, cx| {
-                                this.show_settings = true;
+                                this.page = Page::Settings;
                                 cx.notify();
                             });
                         }),
@@ -575,7 +890,7 @@ impl Workspace {
         let create = Button::new("new-chat")
             .ghost()
             .tooltip(tr("新建", "New"))
-            .selected(fresh && !self.show_settings)
+            .selected(fresh && self.page == Page::Session)
             .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)));
         let frame = div()
             .flex_none()
@@ -633,68 +948,84 @@ impl Workspace {
             list.extend(self.render_sessions(&ids, cx));
         } else {
             let sections = self.sections(cx);
-            for (title, ids) in [
-                (tr("等你处理", "Waiting for you"), &sections.waiting),
-                (tr("置顶", "Pinned"), &sections.pinned),
-            ] {
-                if !ids.is_empty() {
-                    list.push(heading(title).into_any_element());
-                    list.extend(self.render_sessions(ids, cx));
+            if !sections.waiting.is_empty() {
+                list.push(heading(tr("等你处理", "Waiting for you")).into_any_element());
+                list.extend(self.render_sessions(&sections.waiting, cx));
+            }
+            let open = |key: &str| !self.sidebar.closed.iter().any(|known| known == key);
+            if !sections.pinned.is_empty() {
+                let title = self.heading(PINNED, tr("置顶", "Pinned"), cx);
+                list.push(title.into_any_element());
+                if open(PINNED) {
+                    list.extend(self.render_sessions(&sections.pinned, cx));
                 }
             }
             let this = cx.weak_entity();
             list.push(
                 div()
                     .flex()
-                    .items_end()
-                    .child(heading(tr("项目", "Projects")).flex_1())
+                    .items_center()
+                    .mt_2()
                     .child(
-                        Button::new("new-project")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .tooltip(tr("新建项目", "New project"))
-                            .on_click(move |_, window, cx| {
-                                Self::ask_new_project(&this, None, window, cx)
-                            }),
+                        self.heading(PROJECTS, tr("项目", "Projects"), cx)
+                            .mt_0()
+                            .flex_1(),
+                    )
+                    .child(
+                        div().flex().child(self.organize_menu(cx)).child(
+                            Button::new("new-project")
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Plus)
+                                .tooltip(tr("新建项目", "New project"))
+                                .on_click(move |_, window, cx| {
+                                    Self::ask_new_project(&this, None, window, cx)
+                                }),
+                        ),
                     )
                     .into_any_element(),
             );
-            if sections.projects.is_empty() {
-                let none = div().px_3().text_sm().text_color(muted);
-                list.push(
-                    none.child(tr("还没有项目", "No projects"))
-                        .into_any_element(),
-                );
-            }
-            for (project, ids) in &sections.projects {
-                list.push(self.render_project(project, ids, cx));
+            if open(PROJECTS) {
+                if sections.projects.is_empty() {
+                    let none = div().px_3().text_sm().text_color(muted);
+                    list.push(
+                        none.child(tr("还没有项目", "No projects"))
+                            .into_any_element(),
+                    );
+                }
+                for (project, ids) in &sections.projects {
+                    list.push(self.render_project(project, ids, cx));
+                }
             }
             if !sections.recent.is_empty() {
-                list.push(heading(tr("最近", "Recent")).into_any_element());
-                list.extend(self.render_sessions(&sections.recent, cx));
+                let title = self.heading(RECENT, tr("最近", "Recent"), cx);
+                let rows = open(RECENT)
+                    .then(|| self.render_some(RECENT, &sections.recent, SHOWN_IN_RECENT, cx));
+                list.push(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .rounded_md()
+                        .drag_over::<DraggedSession>(|style, _, _, cx| style.bg(cx.theme().accent))
+                        .on_drop(cx.listener(|this, dragged: &DraggedSession, _, cx| {
+                            this.drop_into(&dragged.id, String::new(), cx)
+                        }))
+                        .child(title)
+                        .children(rows.into_iter().flatten())
+                        .into_any_element(),
+                );
             }
             if !sections.archived.is_empty() {
                 let open = self.sidebar.show_archived;
-                let label = tr("已归档", "Archived");
-                list.push(
-                    Button::new("archived")
-                        .ghost()
-                        .small()
-                        .mt_2()
-                        .justify_start()
-                        .icon(if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .label(format!("{label} ({})", sections.archived.len()))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar.show_archived = !this.sidebar.show_archived;
-                            cx.notify();
-                        }))
-                        .into_any_element(),
-                );
+                let count = sections.archived.len();
+                let title = format!("{} ({count})", tr("已归档", "Archived"));
+                let archived = section("archived", title.into(), open, cx).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.sidebar.show_archived = !this.sidebar.show_archived;
+                        cx.notify();
+                    },
+                ));
+                list.push(archived.into_any_element());
                 if open {
                     list.extend(self.render_sessions(&sections.archived, cx));
                 }
@@ -751,6 +1082,7 @@ impl Workspace {
                     .flex_col()
                     .children(list),
             )
+            .children(self.render_selection(cx))
             .child(
                 div()
                     .flex()
@@ -762,6 +1094,41 @@ impl Workspace {
             )
             .into_any_element()
     }
+}
+
+/// 能收起的分区标题，占满一行。
+fn section(key: &'static str, title: SharedString, open: bool, cx: &App) -> Button {
+    Button::new(key)
+        .ghost()
+        .small()
+        .mt_2()
+        .w_full()
+        .justify_start()
+        .text_color(cx.theme().muted_foreground)
+        .tooltip(match open {
+            true => tr("收起", "Collapse"),
+            false => tr("展开", "Expand"),
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .font_medium()
+                .child(title)
+                .child(chevron(open)),
+        )
+}
+
+/// 朝下是展开，朝右是收起。
+fn chevron(open: bool) -> Icon {
+    let icon = match open {
+        true => IconName::ChevronDown,
+        false => IconName::ChevronRight,
+    };
+    Icon::new(icon).small().flex_none()
 }
 
 /// 没有登录时的默认头像。
@@ -794,5 +1161,29 @@ fn flip(keys: &mut Vec<String>, key: &str) {
     match keys.iter().position(|known| known == key) {
         Some(index) => drop(keys.remove(index)),
         None => keys.push(key.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elapsed;
+
+    // 界面语言是全局的，别的测试会改它，所以这里不经过翻译。
+    #[test]
+    fn shortens_times() {
+        let hour = 60 * 60;
+        for (seconds, count, unit) in [
+            (-5, 0, "刚刚"),
+            (59, 0, "刚刚"),
+            (60, 1, " 分钟"),
+            (hour, 1, " 小时"),
+            (47 * hour, 1, " 天"),
+            (8 * 24 * hour, 1, " 周"),
+            (29 * 24 * hour, 4, " 周"),
+            (400 * 24 * hour, 1, " 年"),
+        ] {
+            let (n, (zh, _)) = elapsed(seconds);
+            assert_eq!((n, zh), (count, unit));
+        }
     }
 }

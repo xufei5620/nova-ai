@@ -14,14 +14,14 @@ pub fn choice_label(kind: AgentKind, option: &ConfigOption, choice: &ConfigChoic
     let value = choice.value.as_str();
     let known = match option.category.as_str() {
         "thought_level" => match value {
-            "none" | "off" => Some(tr("不思考", "None")),
+            "none" | "off" | "disabled" => Some(tr("不思考", "None")),
             "minimal" => Some(tr("极低", "Minimal")),
             "low" => Some(tr("低", "Low")),
             "medium" => Some(tr("中", "Medium")),
             "high" => Some(tr("高", "High")),
             "xhigh" => Some(tr("很高", "Extra high")),
             "max" => Some(tr("最高", "Max")),
-            "default" => Some(tr("默认", "Default")),
+            "default" | "enabled" => Some(tr("默认", "Default")),
             _ => None,
         },
         "model" if value == "default" => Some(tr("默认模型", "Default model")),
@@ -33,12 +33,12 @@ pub fn choice_label(kind: AgentKind, option: &ConfigOption, choice: &ConfigChoic
             return format!("GPT-{}", choice.name);
         }
         "mode" if value == "plan" => Some(tr("计划模式", "Plan mode")),
-        "mode" if value == "workspace-write" => Some(tr("文件夹内不用问", "Free in this folder")),
+        "mode" if value == "workspace-write" => Some(tr("工作区访问", "Workspace access")),
         "mode" => kind.approval(value).map(|approval| match approval {
-            Approval::Ask => tr("每次问我", "Ask every time"),
-            Approval::Edits => tr("改文件不用问", "Edit without asking"),
-            Approval::Judged => tr("由它自行判断", "Let it decide"),
-            Approval::Everything => tr("全部自动（危险）", "Full access (dangerous)"),
+            Approval::Ask => tr("请求批准", "Ask for approval"),
+            Approval::Edits => tr("自动接受编辑", "Accept edits"),
+            Approval::Judged => tr("自动审核", "Auto review"),
+            Approval::Everything => tr("完全访问", "Full access"),
         }),
         "speed" => match value {
             "off" => Some(tr("标准", "Standard")),
@@ -63,14 +63,6 @@ pub fn extra_label(option: &ConfigOption) -> String {
     }
 }
 
-pub fn option_label(category: &str) -> &'static str {
-    match category {
-        "mode" => tr("权限", "Permissions"),
-        "model" => tr("模型", "Model"),
-        _ => tr("思考强度", "Effort"),
-    }
-}
-
 pub fn tool_icon(kind: ToolKind) -> IconName {
     match kind {
         ToolKind::Read => IconName::File,
@@ -92,6 +84,9 @@ pub fn brand_icon(kind: AgentKind) -> Icon {
         AgentKind::Codex => Brand::OpenAi,
         AgentKind::Grok => Brand::Grok,
         AgentKind::DeepSeek => Brand::DeepSeek,
+        AgentKind::WorkBuddy => Brand::WorkBuddy,
+        // 还没有拿到官方的标志文件，先用普通图标，不自己画一个。
+        AgentKind::Antigravity => return Icon::new(IconName::Bot),
     }
     .icon()
 }
@@ -111,7 +106,10 @@ pub fn mode_hint(kind: AgentKind, choice: &ConfigChoice) -> String {
             "觉得安全就直接做，有风险才问你",
             "Acts on its own and asks when something looks risky",
         ),
-        Some(Approval::Everything) => tr("什么都不问", "Never asks"),
+        Some(Approval::Everything) => tr(
+            "不再问你，电脑上的文件都能改，有风险",
+            "Never asks and can change any file on this computer (risky)",
+        ),
         None if choice.value == "workspace-write" => tr(
             "在这个文件夹里直接做，超出范围才问你",
             "Works freely in this folder and asks before going outside it",
@@ -121,14 +119,76 @@ pub fn mode_hint(kind: AgentKind, choice: &ConfigChoice) -> String {
     format!("{hint} · {}", choice.name)
 }
 
+/// 思考强度的一句话说明。
+pub fn effort_hint(value: &str) -> &'static str {
+    match value {
+        "none" | "off" => tr("直接回答，不思考", "Answers without thinking"),
+        "minimal" | "low" => tr("回答快，适合简单的事", "Quick, for simple work"),
+        "medium" => tr("速度和质量兼顾，适合日常", "Balanced, for everyday work"),
+        "high" => tr("想得更仔细，适合复杂的事", "More careful, for complex work"),
+        "xhigh" => tr("想得很深，花的时间更长", "Deep thinking that takes longer"),
+        "max" => tr(
+            "想得最深，额度消耗更快",
+            "Deepest thinking, uses more quota",
+        ),
+        "ultra" => tr(
+            "想得最深，还会自动分工，额度消耗最快",
+            "Deepest thinking plus delegation, uses the most quota",
+        ),
+        "default" => tr("由模型自己决定", "Let the model decide"),
+        _ => "",
+    }
+}
+
+pub fn speed_hint(value: &str) -> &'static str {
+    match value {
+        "off" => tr("标准速度，正常消耗额度", "Default speed, normal usage"),
+        "fast" => tr("约 1.5 倍速度，额度消耗更快", "1.5x speed, increased usage"),
+        "ultrafast" => tr("最快，额度消耗最快", "Fastest, highest usage"),
+        _ => "",
+    }
+}
+
+/// 模型的说明。认得的换成中文，不认得的用它自己的。
+pub fn model_hint(description: &str) -> String {
+    let text = description.to_lowercase();
+    let has = |part: &str| text.contains(part);
+    let known = if has("most capable") {
+        tr("能力最强", "")
+    } else if has("toughest") {
+        tr("适合最难的任务", "")
+    } else if has("complex work and everyday") {
+        tr("复杂工作和日常都适合", "")
+    } else if has("previous generation") {
+        tr("上一代模型", "")
+    } else if has("legacy") {
+        tr("较早的模型", "")
+    } else if has("go-to model") {
+        tr("速度快，日常首选", "")
+    } else if has("visual understanding") {
+        tr("省额度，擅长看图和操作电脑", "")
+    } else if has("affordable") || has("simpler tasks") {
+        tr("省额度，适合简单任务", "")
+    } else if has("fastest") {
+        tr("回答最快", "")
+    } else {
+        ""
+    };
+    if known.is_empty() {
+        description.into()
+    } else {
+        known.into()
+    }
+}
+
 /// 审批按钮的文字。`name` 是对方给的原文。
 pub fn plan_choice_label(name: &str, kind: ChoiceKind) -> &'static str {
     match kind {
         ChoiceKind::AllowAlways if name.contains("auto mode") => {
-            tr("开始做，由它自行判断", "Start, and let it decide")
+            tr("开始做，自动审核", "Start with auto review")
         }
-        ChoiceKind::AllowAlways => tr("开始做，自动接受文件修改", "Start, and accept file edits"),
-        ChoiceKind::AllowOnce => tr("开始做，每一步都问我", "Start, and ask me every time"),
+        ChoiceKind::AllowAlways => tr("开始做，自动接受编辑", "Start, and accept edits"),
+        ChoiceKind::AllowOnce => tr("开始做，逐项请求批准", "Start, and ask for approval"),
         _ => tr("先不做，继续改计划", "Not yet, keep planning"),
     }
 }

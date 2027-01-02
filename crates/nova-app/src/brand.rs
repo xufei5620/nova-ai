@@ -11,6 +11,8 @@ pub enum Brand {
     Claude,
     /// 用于 Grok Build。
     Grok,
+    /// 用于 WorkBuddy，取自它的命令行程序 CodeBuddy Code。
+    WorkBuddy,
 }
 
 impl Brand {
@@ -24,6 +26,10 @@ impl Brand {
             Self::OpenAi => (include_bytes!("../assets/brands/openai.svg"), None),
             Self::Anthropic => (include_bytes!("../assets/brands/anthropic.svg"), None),
             Self::Grok => (include_bytes!("../assets/brands/grok.svg"), None),
+            Self::WorkBuddy => (
+                include_bytes!("../assets/brands/codebuddy.svg"),
+                Some(0x00BC90),
+            ),
             Self::Claude => (
                 include_bytes!("../assets/brands/claude.svg"),
                 Some(0xD97757),
