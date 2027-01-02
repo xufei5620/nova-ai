@@ -80,6 +80,24 @@ pub struct AccountInfo {
     pub state: AccountState,
     pub linked_username: Option<String>,
     pub balance: Option<Balance>,
+    #[serde(default)]
+    pub can_top_up: bool,
+}
+
+/// 怎么充值。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TopUps {
+    /// 关联的账号要在浏览器里打开的充值页，这时没有金额可选。
+    pub page: Option<String>,
+    pub amounts: Vec<TopUp>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct TopUp {
+    /// 下单时用的数。
+    pub amount: i64,
+    /// 会到账多少。
+    pub credit: Balance,
 }
 
 /// 关联已有账号的结果。
@@ -284,6 +302,23 @@ impl AccountClient {
             .call(Method::POST, "/api/account/link/verify", Some(body))
             .await?;
         Ok(())
+    }
+
+    pub async fn top_ups(&self) -> Result<TopUps> {
+        self.call(Method::GET, "/api/account/topup", None).await
+    }
+
+    /// 下单，返回付款页的网址。
+    pub async fn top_up(&self, amount: i64) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Reply {
+            url: String,
+        }
+        let body = json!({"amount": amount});
+        let reply: Reply = self
+            .call(Method::POST, "/api/account/topup", Some(body))
+            .await?;
+        Ok(reply.url)
     }
 
     pub async fn invites(&self) -> Result<Invites> {

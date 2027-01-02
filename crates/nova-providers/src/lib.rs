@@ -16,7 +16,7 @@ mod videos;
 
 pub use account::{
     AccountClient, AccountError, AccountInfo, AccountState, Balance, Download, InboxItem,
-    InviteOffer, Invites, Level, Link, NoDownload, NovaKey,
+    InviteOffer, Invites, Level, Link, NoDownload, NovaKey, TopUp, TopUps,
 };
 pub use complete::{Completion, Usage, complete};
 pub use extras::{Answer, Extras, Tool, Tools, reply};

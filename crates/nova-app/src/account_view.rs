@@ -13,7 +13,7 @@ use gpui_kit::{
     *,
 };
 use nova_core::tr;
-use nova_providers::{AccountError, AccountState, Balance, Invites, Link};
+use nova_providers::{AccountError, AccountState, Balance, Invites, Link, TopUp};
 
 use crate::{
     account::{Account, money},
@@ -37,6 +37,14 @@ enum Linking {
     },
 }
 
+/// 充值进行到哪一步。
+enum Paying {
+    Closed,
+    Choosing(Vec<TopUp>),
+    /// 网页已经在浏览器里打开。
+    Opened,
+}
+
 pub struct AccountView {
     account: Entity<Account>,
     email: Entity<InputState>,
@@ -51,6 +59,7 @@ pub struct AccountView {
     /// 验证码发到了哪个邮箱。
     sent_to: Option<String>,
     linking: Linking,
+    paying: Paying,
     /// 刚注册，主动问一次有没有以前的账号。
     welcome: bool,
     error: Option<AccountError>,
@@ -78,6 +87,7 @@ impl AccountView {
             invited: false,
             sent_to: None,
             linking: Linking::Closed,
+            paying: Paying::Closed,
             welcome: false,
             error: None,
             busy: None,
@@ -121,6 +131,7 @@ impl AccountView {
         }
         (self.sent_to, self.linking, self.welcome) = (None, Linking::Closed, false);
         (self.inviting, self.invited) = (false, false);
+        self.paying = Paying::Closed;
         (self.error, self.busy) = (None, None);
         cx.notify();
     }
@@ -269,6 +280,30 @@ impl AccountView {
                 });
             }
         }
+    }
+
+    /// 关联的账号直接打开原来的充值页，其他账号先选金额。
+    fn start_paying(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let work = self.account.read(cx).top_ups();
+        self.wait(work, window, cx, |this, top_ups, _, cx| {
+            match top_ups.page {
+                Some(url) => this.open_payment(&url, cx),
+                None => this.paying = Paying::Choosing(top_ups.amounts),
+            }
+        });
+    }
+
+    fn pay(&mut self, amount: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let work = self.account.read(cx).top_up(amount);
+        self.wait(work, window, cx, |this, url, _, cx| {
+            this.open_payment(&url, cx)
+        });
+    }
+
+    fn open_payment(&mut self, url: &str, cx: &mut Context<Self>) {
+        self.account
+            .update(cx, |account, cx| account.open_payment(url, cx));
+        self.paying = Paying::Opened;
     }
 
     // ---- 界面 ----
@@ -421,12 +456,56 @@ impl AccountView {
         )
     }
 
+    fn render_paying(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.busy.is_some();
+        let about = |text| {
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+        };
+        let column = div().flex().flex_col().items_start().gap_2();
+        let again = |label| {
+            Button::new("top-up")
+                .label(label)
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, window, cx| this.start_paying(window, cx)))
+        };
+        match &self.paying {
+            Paying::Closed => column.child(again(tr("充值", "Add credit"))),
+            Paying::Choosing(amounts) => column
+                .child(about(tr(
+                    "选一个金额，再到浏览器里用支付宝等方式付款。实际要付多少，付款页上会写清楚。",
+                    "Choose an amount, then pay in your browser, for example with Alipay. The payment page shows exactly what you pay.",
+                )))
+                .child(div().flex().flex_wrap().gap_2().children(
+                    amounts.iter().map(|choice| {
+                        let amount = choice.amount;
+                        Button::new(("top-up-amount", amount.unsigned_abs() as usize))
+                            .label(money(&choice.credit))
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pay(amount, window, cx)
+                            }))
+                    }),
+                )),
+            Paying::Opened => column
+                .child(about(tr(
+                    "已经在浏览器里打开。付完款回到这里就行，余额一般一分钟内更新。",
+                    "Opened in your browser. Come back here after paying. Your balance usually updates within a minute.",
+                )))
+                .child(again(tr("再充一次", "Add more"))),
+        }
+    }
+
     fn render_signed_in(&self, email: String, cx: &mut Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let account = self.account.read(cx);
         let info = account.info();
         let state = info.map(|info| info.state);
         let linked = info.and_then(|info| info.linked_username.clone());
+        let can_top_up =
+            info.is_some_and(|info| info.can_top_up) && matches!(self.linking, Linking::Closed);
         let balance: SharedString = match (state, account.balance()) {
             (_, Some(balance)) => balance.into(),
             (Some(AccountState::Preparing), _) => {
@@ -455,6 +534,7 @@ impl AccountView {
             .child(div().text_xl().child(title))
             .child(row(tr("邮箱", "Email"), email.into()))
             .child(row(tr("余额", "Balance"), balance))
+            .children(can_top_up.then(|| self.render_paying(cx)))
             .children(
                 linked
                     .clone()
@@ -708,7 +788,18 @@ impl Render for AccountView {
 pub mod tests {
     use gpui_kit::{App, Entity, Window};
 
-    use super::AccountView;
+    use super::{AccountView, Paying};
+
+    /// 金额出来以后点第一个。
+    pub fn pay_first(view: &Entity<AccountView>, window: &mut Window, cx: &mut App) -> bool {
+        view.update(cx, |view, cx| {
+            let Paying::Choosing(amounts) = &view.paying else {
+                return false;
+            };
+            view.pay(amounts[0].amount, window, cx);
+            true
+        })
+    }
 
     pub fn fill_invite(view: &Entity<AccountView>, code: &str, window: &mut Window, cx: &mut App) {
         let input = view.read(cx).invite.clone();
