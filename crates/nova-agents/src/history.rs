@@ -30,10 +30,13 @@ pub struct Turn {
     /// 整轮撤回时，是哪一次撤回。
     pub undone: Option<usize>,
     /// 撤回时因为用户后来改过而没有动的文件。
+    #[serde(default)]
     pub kept: Vec<String>,
     /// 撤回时恢复不了的文件。
+    #[serde(default)]
     pub lost: Vec<String>,
     /// 已经撤回的文件，和是哪一次撤回。也可能是在改动里单独撤回的。
+    #[serde(default)]
     pub reverted: BTreeMap<String, usize>,
 }
 
@@ -46,6 +49,7 @@ struct Undo {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct State {
     turns: Vec<Turn>,
     undos: Vec<Undo>,
