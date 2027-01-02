@@ -1,7 +1,12 @@
 use std::io::{Cursor, Write as _};
 
-use nova_documents::{ReadError, read};
+use nova_core::{Document, DocumentKind};
+use nova_documents::{Control, ReadError, from_text};
 use zip::{ZipWriter, write::SimpleFileOptions};
+
+fn read(bytes: Vec<u8>) -> Result<Document, ReadError> {
+    nova_documents::read(bytes, Control::default())
+}
 
 const LINKS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
 
@@ -240,15 +245,23 @@ fn sheets_keep_positions_and_uncalculated_formulas() {
 }
 
 #[test]
-fn long_files_say_where_reading_stopped() {
+fn long_sheets_are_read_to_the_end() {
     let rows: String = (1..=60000)
         .map(|row| format!(r#"<row r="{row}"><c r="A{row}"><v>1234567</v></c></row>"#))
         .collect();
     let document = read(excel(&rows)).unwrap();
-    let notice = document.notice.unwrap();
-    assert!(notice.contains("工作表 账"), "{notice}");
-    assert!(document.text.starts_with(&format!("[没有读全: {notice}]")));
-    assert!(document.text.len() < nova_core::MAX_TEXT_BYTES + 1000);
+    assert_eq!((document.count, document.notice), (60000, None));
+    assert!(document.text.ends_with("\n60000\t1234567"));
+}
+
+#[test]
+fn csv_becomes_a_sheet_and_long_lines_are_split() {
+    let csv = "姓名;备注\n王;\"a;b\n\"\n";
+    let document = from_text("x.CSV", csv).unwrap();
+    assert_eq!(document.kind, DocumentKind::Sheet);
+    assert_eq!(document.text, "[工作表: x.CSV]\n1\t姓名\t备注\n2\t王\ta;b");
+    let document = from_text("x.txt", &"长".repeat(5000)).unwrap();
+    assert_eq!(document.text.lines().count(), 5);
 }
 
 #[test]
@@ -308,9 +321,9 @@ fn pdf(pages: &[&str]) -> Vec<u8> {
 }
 
 #[test]
-fn pdf_marks_pages_and_reports_the_ones_without_text() {
+fn pdf_marks_pages() {
     let document = read(pdf(&["The first page", "", "", "The last page"])).unwrap();
-    assert!(document.notice.unwrap().ends_with("2-3"));
+    assert_eq!(document.notice, None);
     assert!(document.text.contains("[第 1 页]\nThe first page\n"));
     assert!(document.text.ends_with("[第 4 页]\nThe last page"));
     let pages = nova_documents::pdf_pages(pdf(&["One", ""])).unwrap();
@@ -318,14 +331,41 @@ fn pdf_marks_pages_and_reports_the_ones_without_text() {
         pages.iter().map(|p| p.trim()).collect::<Vec<_>>(),
         ["One", ""]
     );
+    assert_eq!(read(pdf(&["", ""])), Err(ReadError::Empty));
+}
 
-    for scanned in [&["", ""][..], &["Scanned with an app"; 3]] {
-        assert_eq!(read(pdf(scanned)), Err(ReadError::Scanned));
-    }
+const PHOTO: &[u8] = include_bytes!("photo.jpg");
+
+#[test]
+fn pictures_of_text_are_recognized() {
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = progress.clone();
+    let control = Control::new(move |done, total| seen.lock().unwrap().push((done, total)));
+    let size = image::load_from_memory(PHOTO).unwrap();
+    let mut scan = format!(
+        "%PDF-1.4\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n\
+         2 0 obj\n<</Type/Pages/Count 1/Kids[3 0 R]>>\nendobj\n\
+         3 0 obj\n<</Type/Page/Parent 2 0 R/MediaBox[0 0 600 150]/Resources<</XObject<</I 4 0 R>>>>/Contents 5 0 R>>\nendobj\n\
+         5 0 obj\n<</Length 28>>stream\nq 600 0 0 150 0 0 cm /I Do Q\nendstream\nendobj\n\
+         4 0 obj\n<</Type/XObject/Subtype/Image/Width {}/Height {}/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/DCTDecode/Length {}>>stream\n",
+        size.width(), size.height(), PHOTO.len()
+    )
+    .into_bytes();
+    scan.extend(PHOTO);
+    scan.extend(b"\nendstream\nendobj\ntrailer<</Size 6/Root 1 0 R>>\n%%EOF");
+    let document = nova_documents::read(scan, control).unwrap();
     assert_eq!(
-        text(pdf(&["A cover page", "Some more text"]))
-            .lines()
-            .count(),
-        5
+        document.text,
+        "[第 1 页]\n房屋租赁合同\n甲方（出租人）：王小明身份证号：310101199001011234"
     );
+    assert_eq!((document.recognized, document.images.len()), (1, 1));
+    assert_eq!(*progress.lock().unwrap(), [(0, 1), (1, 1)]);
+}
+
+#[test]
+fn cancelling_stops_reading() {
+    let control = Control::default();
+    control.cancel();
+    let result = nova_documents::read(pdf(&["The first page"]), control);
+    assert_eq!(result, Err(ReadError::Cancelled));
 }

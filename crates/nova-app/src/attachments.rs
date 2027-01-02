@@ -9,8 +9,13 @@ use std::{
 };
 
 use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
-use nova_core::{Attachment, AttachmentContent, AttachmentError, ImageKind, MAX_IMAGE_BYTES, tr};
-use nova_documents::{HEAD_BYTES, ReadError, is_document};
+use nova_core::{
+    Attachment, AttachmentContent, AttachmentError, ImageKind, MAX_IMAGE_BYTES, decode_text, tr,
+};
+use nova_documents::{Control, HEAD_BYTES, ReadError, from_text, is_document};
+
+/// 更长的文本按文档处理，模型需要哪部分再查。
+const SHORT_TEXT: usize = 100 * 1024;
 
 /// 还没读取的附件。
 pub enum Source {
@@ -18,32 +23,20 @@ pub enum Source {
     Pasted(Image),
 }
 
-/// 读好的附件。
-pub struct Loaded {
-    pub attachment: Attachment,
-    /// 文档没有读全时的说明。
-    pub notice: Option<String>,
-}
-
-impl From<Attachment> for Loaded {
-    fn from(attachment: Attachment) -> Self {
-        Self {
-            attachment,
-            notice: None,
+impl Source {
+    pub fn name(&self) -> String {
+        match self {
+            Self::File(path) => file_name(path),
+            Self::Pasted(_) => tr("粘贴的图片", "Pasted image").into(),
         }
     }
-}
 
-impl Source {
-    /// 在后台线程上调用：转换截图较慢，很长的文档可能要几十秒。
-    pub fn load(self) -> Result<Loaded, String> {
-        match self {
-            Self::File(path) => {
-                let name = file_name(&path);
-                read_file(&path, &name).map_err(|error| format!("{name}: {error}"))
-            }
+    /// 在后台线程上调用：转换截图较慢，扫描件一页要几秒。
+    pub fn load(self, control: Control) -> Result<Attachment, String> {
+        let name = self.name();
+        let result = match self {
+            Self::File(path) => read_file(&path, &name, control),
             Self::Pasted(image) => {
-                let name = tr("粘贴的图片", "Pasted image");
                 // Windows 截图在剪贴板里是 BMP，各家接口都不接受。
                 let bytes = if image.format == ImageFormat::Bmp {
                     bmp_to_png(&image.bytes).ok_or(AttachmentError::Unsupported)
@@ -51,11 +44,11 @@ impl Source {
                     Ok(image.bytes)
                 };
                 bytes
-                    .and_then(|bytes| Attachment::from_bytes(name, bytes))
-                    .map(Loaded::from)
-                    .map_err(|error| format!("{name}: {error}"))
+                    .and_then(|bytes| Attachment::from_bytes(name.as_str(), bytes))
+                    .map_err(|error| error.to_string())
             }
-        }
+        };
+        result.map_err(|error| format!("{name}: {error}"))
     }
 }
 
@@ -67,33 +60,55 @@ fn file_name(path: &Path) -> String {
 }
 
 /// 先看大小，避免把很大的文件读进内存。
-fn read_file(path: &Path, name: &str) -> Result<Loaded, String> {
+fn read_file(path: &Path, name: &str, control: Control) -> Result<Attachment, String> {
     let io = |error: io::Error| error.to_string();
     let mut file = File::open(path).map_err(io)?;
     let size = file.metadata().map_err(io)?.len();
     let mut bytes = Vec::new();
     let mut head = file.by_ref().take(HEAD_BYTES as u64);
     head.read_to_end(&mut bytes).map_err(io)?;
-    if !is_document(&bytes) {
-        if size > MAX_IMAGE_BYTES as u64 {
-            return Err(AttachmentError::TooLarge.to_string());
-        }
-        file.read_to_end(&mut bytes).map_err(io)?;
-        let attachment = Attachment::from_bytes(name, bytes).map_err(|e| e.to_string())?;
-        return Ok(attachment.into());
+    let document = is_document(&bytes);
+    let head = Attachment::from_bytes(name, bytes.clone()).map(|head| head.content);
+    let image = matches!(head, Ok(AttachmentContent::Image(..)));
+    if image && size > MAX_IMAGE_BYTES as u64 {
+        return Err(AttachmentError::TooLarge.to_string());
     }
     if size > nova_documents::MAX_BYTES as u64 {
         return Err(ReadError::TooLarge.to_string());
     }
     file.read_to_end(&mut bytes).map_err(io)?;
-    let document = nova_documents::read(bytes).map_err(|e| e.to_string())?;
-    Ok(Loaded {
-        attachment: Attachment {
-            name: name.into(),
-            content: AttachmentContent::Text(document.text.into()),
-        },
-        notice: document.notice.map(|notice| format!("{name}: {notice}")),
+    let document = if document {
+        nova_documents::read(bytes, control)
+    } else if !image && (is_table(name) || bytes.len() > SHORT_TEXT) {
+        let text = decode_text(&bytes).ok_or(AttachmentError::Unsupported);
+        from_text(name, &text.map_err(|error| error.to_string())?)
+    } else {
+        return Attachment::from_bytes(name, bytes).map_err(|error| error.to_string());
+    };
+    Ok(Attachment {
+        name: name.into(),
+        content: AttachmentContent::Document(document.map_err(|e| e.to_string())?.into()),
     })
+}
+
+fn is_table(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name.ends_with(".csv") || name.ends_with(".tsv")
+}
+
+/// 交给编程工具时，很长的文档写成临时文件，由它自己去读。
+pub fn to_file(attachment: &Attachment) -> Option<PathBuf> {
+    let AttachmentContent::Document(document) = &attachment.content else {
+        return None;
+    };
+    if document.text.len() <= SHORT_TEXT {
+        return None;
+    }
+    let folder = std::env::temp_dir().join(format!("nova-{}", uuid::Uuid::new_v4()));
+    let path = folder.join(format!("{}.txt", attachment.name));
+    std::fs::create_dir(&folder).ok()?;
+    std::fs::write(&path, &document.text).ok()?;
+    Some(path)
 }
 
 /// 能当图片看的文件。其他文件不读内容。
@@ -170,13 +185,27 @@ impl ImageCache {
                     }),
                 )
             }
-            AttachmentContent::Text(_) => frame.max_w(px(240.)).px_3().py_2().text_sm().child(
-                div()
-                    .truncate()
-                    .child(SharedString::from(attachment.name.clone())),
-            ),
+            AttachmentContent::Text(_) => frame.child(card(&attachment.name, None, cx)),
+            AttachmentContent::Document(document) => {
+                frame.child(card(&attachment.name, Some(document.summary()), cx))
+            }
         }
     }
+}
+
+/// 文件名，下面一行小字是概况或进度。
+pub fn card(name: &str, detail: Option<String>, cx: &App) -> Div {
+    let detail = detail.map(|detail| {
+        let detail = div().truncate().child(SharedString::from(detail));
+        detail.text_xs().text_color(cx.theme().muted_foreground)
+    });
+    div()
+        .max_w(px(280.))
+        .px_3()
+        .py_2()
+        .text_sm()
+        .child(div().truncate().child(SharedString::from(name.to_string())))
+        .children(detail)
 }
 
 #[cfg(test)]
@@ -195,7 +224,7 @@ mod tests {
         let image = Image::from_bytes(ImageFormat::Bmp, bmp.into_inner());
         let item = ClipboardItem::new_image(&image);
         let source = from_clipboard(&item).unwrap().remove(0);
-        let attachment = source.load().unwrap().attachment;
+        let attachment = source.load(Default::default()).unwrap();
         assert!(matches!(
             attachment.content,
             AttachmentContent::Image(ImageKind::Png, _)

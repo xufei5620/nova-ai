@@ -23,6 +23,7 @@ pub fn read(mut package: Package, main: &str, out: &mut Output) -> Result<(), Re
         })
         .collect();
     let count = slides.len();
+    out.count = count as u32;
     for (index, path) in slides.iter().enumerate() {
         let mut stopped = !out.has_room();
         if !stopped {

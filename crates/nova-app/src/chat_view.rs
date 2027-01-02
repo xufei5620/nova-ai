@@ -21,10 +21,11 @@ use gpui_kit::{
 };
 use nova_agents::AgentKind;
 use nova_core::{Attachment, Backend, ChatSession, Message, MessageStatus, Role, SessionEvent, tr};
+use nova_documents::Control;
 use nova_store::{SessionSummary, Store};
 
 use crate::{
-    attachments::{ImageCache, Source, from_clipboard},
+    attachments::{ImageCache, Source, card, from_clipboard},
     composer::{Worker, composer, send_button, stop_button, worker_picker},
     handoff,
     model_menu::ModelMenu,
@@ -67,6 +68,21 @@ pub enum ChatEvent {
 
 impl EventEmitter<ChatEvent> for ChatView {}
 
+/// 正在读取的一个文件。丢弃时停止读取。
+struct Reading {
+    id: uuid::Uuid,
+    name: String,
+    control: Control,
+    /// 已经识别和一共要识别的图片数量。
+    progress: Option<(u32, u32)>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.control.cancel();
+    }
+}
+
 pub struct ChatView {
     id: String,
     store: Store,
@@ -87,10 +103,10 @@ pub struct ChatView {
     /// 准备随下一条消息发送的附件。
     attachments: Vec<Attachment>,
     attachment_error: Option<SharedString>,
-    /// 没有读全的文档和说明，附件移除前一直显示。
-    attachment_notices: Vec<(String, SharedString)>,
-    /// 正在读取的文件数量。读完之前不能发送，否则消息会漏掉它们。
-    reading: usize,
+    /// 正在读取的文件。读完之前不发送，否则消息会漏掉它们。
+    reading: Vec<Reading>,
+    /// 读取时按了发送，读完后从这个窗口发出。
+    send_when_read: Option<AnyWindowHandle>,
     images: ImageCache,
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
@@ -134,8 +150,8 @@ impl ChatView {
             editing: None,
             attachments: Vec::new(),
             attachment_error: None,
-            attachment_notices: Vec::new(),
-            reading: 0,
+            reading: Vec::new(),
+            send_when_read: None,
             images: ImageCache::default(),
             input,
             scroller: cx.new(|cx| {
@@ -172,7 +188,7 @@ impl ChatView {
     }
 
     fn switch_to(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
-        if self.reading > 0 {
+        if !self.reading.is_empty() {
             return;
         }
         let mut text = self.input.read(cx).value().to_string();
@@ -221,48 +237,89 @@ impl ChatView {
         .detach();
     }
 
-    fn add_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+    pub fn add_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.attach(paths.into_iter().map(Source::File).collect(), cx);
     }
 
+    /// 一个接一个地读，卡片按添加的顺序排。
     fn attach(&mut self, sources: Vec<Source>, cx: &mut Context<Self>) {
         self.attachment_error = None;
-        let count = sources.len();
-        self.reading += count;
+        let mut queue = Vec::new();
+        for source in sources {
+            let (tx, mut progress) = futures_channel::mpsc::unbounded();
+            let control = Control::new(move |done, total| {
+                let _ = tx.unbounded_send((done, total));
+            });
+            let id = uuid::Uuid::new_v4();
+            self.reading.push(Reading {
+                id,
+                name: source.name(),
+                control: control.clone(),
+                progress: None,
+            });
+            queue.push((id, source, control));
+            cx.spawn(async move |this, cx| {
+                while let Some(progress) = progress.next().await {
+                    let _ = this.update(cx, |this, cx| {
+                        let reading = this.reading.iter_mut().find(|reading| reading.id == id);
+                        if let Some(reading) = reading {
+                            reading.progress = Some(progress);
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let results = cx
-                .background_spawn(async move {
-                    sources.into_iter().map(Source::load).collect::<Vec<_>>()
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                this.reading -= count;
-                let mut errors = Vec::new();
-                for result in results {
-                    match result {
-                        Ok(loaded) => {
-                            if let Some(notice) = loaded.notice {
-                                let name = loaded.attachment.name.clone();
-                                this.attachment_notices.push((name, notice.into()));
-                            }
-                            this.attachments.push(loaded.attachment);
-                        }
-                        Err(error) => errors.push(error),
-                    }
-                }
-                if !errors.is_empty() {
-                    this.attachment_error = Some(errors.join("\n").into());
-                }
-                cx.notify();
-            });
+            for (id, source, control) in queue {
+                let load = cx.background_spawn(async move { source.load(control) });
+                let result = load.await;
+                let _ = this.update(cx, |this, cx| this.finish_reading(id, result, cx));
+            }
         })
         .detach();
     }
 
-    fn clear_attachment_notes(&mut self) {
-        self.attachment_error = None;
-        self.attachment_notices.clear();
+    fn finish_reading(
+        &mut self,
+        id: uuid::Uuid,
+        result: Result<Attachment, String>,
+        cx: &mut Context<Self>,
+    ) {
+        // 找不到时，用户已经移除了它。
+        let Some(index) = self.reading.iter().position(|reading| reading.id == id) else {
+            return;
+        };
+        self.reading.remove(index);
+        match result {
+            Ok(attachment) => self.attachments.push(attachment),
+            Err(error) => {
+                let earlier = self.attachment_error.take();
+                let errors = earlier.map_or(error.clone(), |earlier| format!("{earlier}\n{error}"));
+                self.attachment_error = Some(errors.into());
+                // 少了一个文件，让用户先看看再发。
+                self.send_when_read = None;
+            }
+        }
+        if self.reading.is_empty()
+            && let Some(window) = self.send_when_read.take()
+        {
+            let this = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |_, window, cx| {
+                    this.update(cx, |this, cx| this.send(window, cx))
+                });
+            });
+        }
+        cx.notify();
+    }
+
+    fn stop_reading(&mut self, id: uuid::Uuid, cx: &mut Context<Self>) {
+        self.reading.retain(|reading| reading.id != id);
+        self.send_when_read = None;
+        cx.notify();
     }
 
     /// 返回 `false` 时按普通文字粘贴。
@@ -280,7 +337,7 @@ impl ChatView {
 
     pub fn has_draft(&self, cx: &App) -> bool {
         !self.attachments.is_empty()
-            || self.reading > 0
+            || !self.reading.is_empty()
             || !self.input.read(cx).value().trim().is_empty()
     }
 
@@ -306,18 +363,22 @@ impl ChatView {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value();
-        if (text.trim().is_empty() && self.attachments.is_empty())
-            || self.reading > 0
+        if (text.trim().is_empty() && self.attachments.is_empty() && self.reading.is_empty())
             || self.session.is_streaming()
             || crate::update::blocked(cx)
         {
+            return;
+        }
+        if !self.reading.is_empty() {
+            self.send_when_read = Some(window.window_handle());
+            cx.notify();
             return;
         }
         if let Some(index) = self.editing.take() {
             self.truncate(index, cx);
         }
         let attachments = std::mem::take(&mut self.attachments);
-        self.clear_attachment_notes();
+        self.attachment_error = None;
         if !self.session.submit_with(&text, attachments) {
             return;
         }
@@ -385,7 +446,7 @@ impl ChatView {
         let message = &self.session.messages()[index];
         let text = message.text.clone();
         self.attachments = message.attachments.clone();
-        self.clear_attachment_notes();
+        self.attachment_error = None;
         self.editing = Some(index);
         self.input.update(cx, |input, cx| {
             let end = text.len();
@@ -399,7 +460,7 @@ impl ChatView {
     fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = None;
         self.attachments.clear();
-        self.clear_attachment_notes();
+        self.attachment_error = None;
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
@@ -778,19 +839,20 @@ impl Render for ChatView {
                             .icon(IconName::Close)
                             .tooltip(tr("移除", "Remove"))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let name = this.attachments.remove(index).name;
-                                this.attachment_notices.retain(|(of, _)| *of != name);
+                                this.attachments.remove(index);
                                 cx.notify();
                             })),
                     )
             })
             .collect();
-        let empty = self.input.read(cx).value().trim().is_empty() && self.attachments.is_empty();
+        let empty = self.input.read(cx).value().trim().is_empty()
+            && self.attachments.is_empty()
+            && self.reading.is_empty();
         let action = if streaming {
             stop_button("stop").on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         } else {
             send_button("send")
-                .disabled(empty || self.reading > 0)
+                .disabled(empty || self.send_when_read.is_some())
                 .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
         };
         let attach = Button::new("attach")
@@ -813,33 +875,63 @@ impl Render for ChatView {
         left.push(picker.into_any_element());
         let models = self.models.as_ref().map(ModelMenu::button);
         let right = models.into_iter().chain([action.into_any_element()]);
-        let reading = (self.reading > 0).then(|| {
+        let reading = self.reading.iter().map(|reading| {
+            let id = reading.id;
+            let detail = match reading.progress {
+                // 只有一张时，数字没有用处。
+                Some((_, 1)) => tr("正在识别文字…", "Recognizing text…").into(),
+                Some((done, total)) => {
+                    let label = tr("正在识别文字", "Recognizing text");
+                    format!("{label} {done}/{total}")
+                }
+                None => tr("正在读取…", "Reading…").into(),
+            };
             div()
                 .flex()
                 .items_center()
-                .gap_2()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(Spinner::new().small())
-                .child(tr("正在读取文件…", "Reading files…"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .pl_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .child(Spinner::new().small())
+                        .child(card(&reading.name, Some(detail), cx)),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("stop-reading-{id}")))
+                        .ghost()
+                        .small()
+                        .icon(IconName::Close)
+                        .tooltip(tr("移除", "Remove"))
+                        .on_click(cx.listener(move |this, _, _, cx| this.stop_reading(id, cx))),
+                )
+                .into_any_element()
         });
-        let errors = self.attachment_error.iter();
-        let notices = self.attachment_notices.iter().map(|(_, notice)| notice);
-        let notes: Vec<_> = errors
-            .map(|error| (error, cx.theme().danger))
-            .chain(notices.map(|notice| (notice, cx.theme().warning)))
-            .map(|(note, color)| div().text_sm().text_color(color).child(note.clone()))
+        let muted = cx.theme().muted_foreground;
+        let waiting = self.send_when_read.is_some().then(|| {
+            let text = tr("读完后自动发送", "Will send when ready");
+            div().text_sm().text_color(muted).child(text)
+        });
+        let error = self.attachment_error.clone().map(|error| {
+            let error = div().text_sm().child(error);
+            error.text_color(cx.theme().danger)
+        });
+        let pending = pending.into_iter().map(IntoElement::into_any_element);
+        let notes = waiting.into_iter().chain(error);
+        let shown: Vec<_> = pending
+            .chain(reading)
+            .chain(notes.map(IntoElement::into_any_element))
             .collect();
-        let shown = !pending.is_empty() || !notes.is_empty() || reading.is_some();
-        let attached = shown.then(|| {
+        let attached = (!shown.is_empty()).then(|| {
             div()
                 .flex()
                 .flex_wrap()
                 .items_center()
                 .gap_2()
-                .children(pending)
-                .children(reading)
-                .children(notes)
+                .children(shown)
                 .into_any_element()
         });
         let input = Textarea::new(&self.input)
@@ -1082,24 +1174,60 @@ trailer<</Size 7/Root 1 0 R>>
         })
         .unwrap();
         assert!(backend.0.borrow().is_empty(), "还没读完，不能发送");
+        view.read_with(cx, |view, _| assert!(view.send_when_read.is_some()));
         cx.run_until_parked();
         std::fs::remove_dir_all(&folder).unwrap();
         view.read_with(cx, |view, _| {
-            let (_, notice) = &view.attachment_notices[0];
-            assert!(notice.starts_with("论文.pdf: "), "{notice}");
+            assert!(view.reading.is_empty());
             let error = view.attachment_error.as_ref().unwrap();
             assert!(error.starts_with("坏.pdf: "), "{error}");
         });
+
+        assert!(backend.0.borrow().is_empty(), "有文件没读成，先不发");
 
         type_and_enter(window, "？", cx);
         let sent = backend.0.borrow()[0].0[0].clone();
         assert_eq!(sent.text, "讲了什么？");
         assert_eq!(sent.attachments.len(), 1);
-        let nova_core::AttachmentContent::Text(text) = &sent.attachments[0].content else {
-            panic!("文档以文字发送");
+        let nova_core::AttachmentContent::Document(document) = &sent.attachments[0].content else {
+            panic!("应当读成文档");
         };
-        assert!(text.contains("Hello from a PDF"), "{text}");
-        view.read_with(cx, |view, _| assert!(view.attachment_notices.is_empty()));
+        assert!(document.text.contains("Hello from a PDF"), "{document:?}");
+    }
+
+    #[gpui_kit::test]
+    fn messages_wait_for_files(cx: &mut TestAppContext) {
+        let Fixture {
+            window,
+            view,
+            backend,
+            ..
+        } = open(Vec::new(), cx);
+        let file = |name: &str| {
+            let path = std::env::temp_dir().join(format!("nova-{}-{name}", uuid::Uuid::new_v4()));
+            std::fs::write(&path, "姓名,金额\n王,5").unwrap();
+            path
+        };
+        let (kept, removed) = (file("账.csv"), file("别的.csv"));
+        let files = vec![removed.clone(), kept.clone()];
+        view.update(cx, |view, cx| {
+            view.add_files(files, cx);
+            view.stop_reading(view.reading[0].id, cx);
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.input("多少", cx);
+            window.press("enter", cx);
+        })
+        .unwrap();
+        assert!(backend.0.borrow().is_empty());
+        cx.run_until_parked();
+        for path in [kept, removed] {
+            std::fs::remove_file(path).unwrap();
+        }
+        let sent = backend.0.borrow()[0].0[0].clone();
+        assert_eq!((sent.text.as_str(), sent.attachments.len()), ("多少", 1));
+        assert!(sent.attachments[0].name.ends_with("账.csv"));
     }
 
     #[gpui_kit::test]

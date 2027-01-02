@@ -1,12 +1,13 @@
 use std::{
     collections::HashMap,
     io::{Cursor, Read as _},
+    sync::Arc,
 };
 
 use roxmltree::{Node, ParsingOptions};
 use zip::ZipArchive;
 
-use crate::ReadError;
+use crate::{Control, ReadError, control};
 
 /// 单个 XML 解压后的上限，防止很小的文件解压出极大的内容。
 const MAX_PART: u64 = 64 * 1024 * 1024;
@@ -15,6 +16,11 @@ const MAX_TOTAL: u64 = 512 * 1024 * 1024;
 /// 新版 Office 文件：一个装着 XML 的压缩包。
 pub struct Package {
     zip: ZipArchive<Cursor<Vec<u8>>>,
+    control: Arc<Control>,
+    /// 图片数量，用来显示进度。
+    pictures: u32,
+    /// 认过的图片。同一个标志常常每页都有。
+    recognized: HashMap<String, String>,
 }
 
 /// 一个 XML 引用的其他文件，编号对应完整路径。
@@ -26,32 +32,53 @@ pub struct Link {
 }
 
 impl Package {
-    pub fn open(bytes: Vec<u8>) -> Result<Self, ReadError> {
+    pub fn open(bytes: Vec<u8>, control: Arc<Control>) -> Result<Self, ReadError> {
         let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| ReadError::Unreadable)?;
         let sizes = (0..zip.len()).filter_map(|index| Some(zip.by_index_raw(index).ok()?.size()));
         if sizes.fold(0, u64::saturating_add) > MAX_TOTAL {
             return Err(ReadError::TooLarge);
         }
-        Ok(Self { zip })
+        let pictures = zip.file_names().filter(|name| is_picture(name)).count() as u32;
+        Ok(Self {
+            zip,
+            control,
+            pictures,
+            recognized: HashMap::new(),
+        })
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
         self.zip.into_inner().into_inner()
     }
 
-    pub fn read(&mut self, path: &str) -> Option<String> {
+    fn bytes(&mut self, path: &str) -> Option<Vec<u8>> {
         let mut bytes = Vec::new();
         let file = self.zip.by_name(path).ok()?;
         file.take(MAX_PART + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() as u64 > MAX_PART {
-            return None;
-        }
+        (bytes.len() as u64 <= MAX_PART).then_some(bytes)
+    }
+
+    pub fn read(&mut self, path: &str) -> Option<String> {
+        let bytes = self.bytes(path)?;
         // 这里的 XML 是 UTF-8；个别程序会加 BOM。
         let text = String::from_utf8(bytes).ok()?;
         Some(
             text.strip_prefix('\u{feff}')
                 .map_or(text.clone(), Into::into),
         )
+    }
+
+    /// 认出一张图片里的文字。图标、没有字的和认不了的格式返回空字符串。
+    pub fn recognize(&mut self, path: &str) -> String {
+        if let Some(text) = self.recognized.get(path) {
+            return text.clone();
+        }
+        let image = is_picture(path).then(|| self.bytes(path)).flatten();
+        let image = image.and_then(|bytes| control::decode(&bytes));
+        let text = image.map(|image| self.control.recognize(&image, self.pictures));
+        let text = text.unwrap_or_default();
+        self.recognized.insert(path.into(), text.clone());
+        text
     }
 
     pub fn links(&mut self, path: &str) -> Links {
@@ -81,6 +108,14 @@ impl Package {
             .find(|link| link.kind == "officeDocument")?;
         Some(main.path)
     }
+}
+
+fn is_picture(path: &str) -> bool {
+    let path = path.to_lowercase();
+    path.contains("/media/")
+        && [".png", ".jpg", ".jpeg"]
+            .iter()
+            .any(|end| path.ends_with(end))
 }
 
 fn resolve(folder: &str, target: &str) -> String {

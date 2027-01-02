@@ -206,16 +206,20 @@ impl Prompt {
         // 斜杠命令要求文字在最前面。
         let mut blocks = vec![json!({"type": "text", "text": text.trim_start()})];
         for attachment in &self.attachments {
+            let file = |content: &str| {
+                json!({
+                    "type": "text",
+                    "text": format!("<file name={:?}>\n{content}\n</file>", attachment.name),
+                })
+            };
             blocks.push(match &attachment.content {
                 AttachmentContent::Image(kind, data) => json!({
                     "type": "image",
                     "mimeType": kind.mime(),
                     "data": BASE64_STANDARD.encode(data),
                 }),
-                AttachmentContent::Text(content) => json!({
-                    "type": "text",
-                    "text": format!("<file name={:?}>\n{content}\n</file>", attachment.name),
-                }),
+                AttachmentContent::Text(content) => file(content),
+                AttachmentContent::Document(document) => file(&document.text),
             });
         }
         blocks

@@ -214,7 +214,19 @@ impl<'p> Walker<'p> {
                 _ => {}
             },
             // `pic` 是图片，`imagedata` 是旧写法。
-            "pic" | "imagedata" => text.push_str(&picture(node)),
+            "pic" | "imagedata" => {
+                let blip = node
+                    .descendants()
+                    .find_map(|node| match node.tag_name().name() {
+                        "blip" => attr(node, "embed"),
+                        "imagedata" => attr(node, "id"),
+                        _ => None,
+                    });
+                let link = blip.and_then(|id| self.links.get(id));
+                let found = link.map(|link| link.path.clone());
+                let found = found.map(|path| self.package.recognize(&path));
+                text.push_str(&picture(node, &found.unwrap_or_default()));
+            }
             "chart" => {
                 let path = attr(node, "id").and_then(|id| self.links.get(id));
                 let chart = path.map(|link| link.path.clone());
@@ -307,8 +319,8 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 图片本身不读，标出位置和作者写的说明，让模型知道这里有图。
-fn picture(node: Node) -> String {
+/// 标出图片的位置、作者写的说明和图里的文字。
+fn picture(node: Node, found: &str) -> String {
     // Word 把说明写在外面一层。
     let mut outer = node.ancestors();
     let drawing = outer.find(|node| node.tag_name().name() == "drawing");
@@ -318,13 +330,21 @@ fn picture(node: Node) -> String {
         .filter(|node| matches!(node.tag_name().name(), "docPr" | "cNvPr"))
         .find_map(|node| attr(node, "descr").filter(|alt| !alt.trim().is_empty()));
     let label = tr("图片", "Image");
-    match alt {
+    let mark = match alt {
         Some(alt) => {
             let alt: String = one_line(alt).chars().take(MAX_ALT).collect();
             format!("[{label}: {alt}]")
         }
         None => format!("[{label}]"),
+    };
+    if found.trim().is_empty() {
+        return mark;
     }
+    let (begin, end) = (
+        tr("图片里的文字", "Text in the image"),
+        tr("图片结束", "End of image"),
+    );
+    format!("{mark}\n[{begin}]\n{}\n[{end}]", found.trim())
 }
 
 /// 每个系列一行：名字，然后是各个类别的数值。

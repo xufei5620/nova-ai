@@ -1,7 +1,7 @@
 use std::{path::Path, sync::mpsc, thread};
 
 use futures_channel::oneshot;
-use nova_core::{Attachment, AttachmentContent, ImageKind, Message, MessageStatus, Role};
+use nova_core::{Attachment, AttachmentContent, Document, ImageKind, Message, MessageStatus, Role};
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 pub type Error = rusqlite::Error;
@@ -112,9 +112,14 @@ impl Store {
                 params![session, index as i64],
             )?;
             for (pos, attachment) in message.attachments.iter().enumerate() {
+                let encoded;
                 let (kind, data): (_, &[u8]) = match &attachment.content {
                     AttachmentContent::Text(text) => (TEXT, text.as_bytes()),
                     AttachmentContent::Image(kind, data) => (kind.mime(), data),
+                    AttachmentContent::Document(document) => {
+                        encoded = document.encode();
+                        (DOCUMENT, &encoded)
+                    }
                 };
                 tx.execute(
                     "INSERT INTO attachments (session, idx, pos, name, kind, data)
@@ -334,14 +339,17 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
 
 /// 文本附件的 `kind`；图片存 MIME 类型。
 const TEXT: &str = "text";
+const DOCUMENT: &str = "document";
 
 fn decode_attachment(row: &Row) -> Result<Attachment, Error> {
     let (kind, data): (String, Vec<u8>) = (row.get(1)?, row.get(2)?);
+    let document = (kind == DOCUMENT).then(|| Document::decode(&data));
     Ok(Attachment {
         name: row.get(0)?,
-        content: match ImageKind::from_mime(&kind) {
-            Some(kind) => AttachmentContent::Image(kind, data.into()),
-            None => AttachmentContent::Text(String::from_utf8_lossy(&data).into()),
+        content: match (ImageKind::from_mime(&kind), document.flatten()) {
+            (Some(kind), _) => AttachmentContent::Image(kind, data.into()),
+            (_, Some(document)) => AttachmentContent::Document(document.into()),
+            _ => AttachmentContent::Text(String::from_utf8_lossy(&data).into()),
         },
     })
 }

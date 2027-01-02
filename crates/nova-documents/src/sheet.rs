@@ -67,6 +67,31 @@ pub fn read_old(bytes: Vec<u8>, out: &mut Output) -> Result<(), ReadError> {
     Ok(())
 }
 
+pub fn read_csv(name: &str, text: &str, out: &mut Output) {
+    let first = text.lines().next().unwrap_or_default();
+    let count = |mark: char| first.matches(mark).count();
+    let delimiter = [',', ';', '\t']
+        .into_iter()
+        .max_by_key(|mark| (count(*mark), *mark == ','));
+    let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter.unwrap_or(',') as u8)
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(text.as_bytes());
+    let records = reader.records().filter_map(Result::ok).enumerate();
+    let cells = records.flat_map(|(row, record)| {
+        let cells = record.iter().enumerate();
+        let cells = cells.map(|(column, value)| ((row as u32, column as u32), value.to_string()));
+        cells.collect::<Vec<_>>()
+    });
+    let sheet = Sheet {
+        name: name.into(),
+        typ: SheetType::WorkSheet,
+        visible: SheetVisible::Visible,
+    };
+    write(&sheet, cells, out);
+}
+
 /// 每行开头是行号，各列用制表符分开，这样能按 B12 这样的位置来说。返回 `false` 表示已经写满。
 fn write(
     sheet: &Sheet,
@@ -97,6 +122,7 @@ fn write(
                 return false;
             }
             row = cell_row;
+            out.count += 1;
             next_column = 0;
             line = (row + 1).to_string();
         }

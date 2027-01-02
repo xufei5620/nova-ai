@@ -8,7 +8,8 @@ mod i18n;
 mod session;
 
 pub use attachment::{
-    Attachment, AttachmentContent, AttachmentError, ImageKind, MAX_IMAGE_BYTES, MAX_TEXT_BYTES,
+    Attachment, AttachmentContent, AttachmentError, Document, DocumentKind, ImageKind,
+    MAX_IMAGE_BYTES, MAX_TEXT_BYTES, PageImage, decode_text,
 };
 pub use backend::{Backend, EventSender, EventStream, SessionEvent, event_channel};
 pub use demo::DemoBackend;

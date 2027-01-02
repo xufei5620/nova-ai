@@ -7,7 +7,8 @@
 - 连接 DeepSeek、OpenAI、Anthropic 和其他 OpenAI 兼容接口，随时切换。
 - 填好密钥后自动列出它可以使用的聊天模型，查不到时可以手动填写。
 - 流式回复、停止、重新生成、编辑后重发，可以展开思考过程。
-- 添加图片、文本、PDF、Word、Excel 和 PPT 文件：点“+”选择、拖进窗口，或直接粘贴截图。文档在本机读出文字，不需要安装 Office；扫描件和旧版 `.doc`、`.ppt` 还不能读。
+- 添加图片、文本、PDF、Word、Excel 和 PPT 文件：点“+”选择、拖进窗口，或直接粘贴截图。文档在本机读出文字，不需要安装 Office；扫描件和图片里的字也在本机识别（纯 Rust，不联网），哪个模型都能用。
+- 长文件整份读完：模型按问题在全文里查找、翻页，表格由本机对全部行筛选和计算。旧版 `.doc`、`.ppt` 还不能读。
 - 让 Claude Code 或 Codex 在选定的文件夹里干活：默认每次改文件、运行命令前都要你批准，改动可以按文件查看、撤销、逐行批注。
 - 会话保存在本机，可以搜索、重命名和删除。
 - 明暗主题，中文和英文界面。
@@ -65,8 +66,9 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 ## 结构
 
 - `crates/nova-core`：会话状态和后端接口，不依赖界面。
-- `crates/nova-documents`：读出 PDF 和 Office 文件里的文字。
-- `crates/nova-providers`：模型接口。
+- `crates/nova-documents`：读出 PDF、Office、CSV 和长文本里的文字。
+- `crates/nova-ocr`：识别图片里的文字，模型来源见 `crates/nova-ocr/models/README.md`。
+- `crates/nova-providers`：模型接口，以及模型查文件、算表格用的工具。
 - `crates/nova-agents`：连接 Claude Code 和 Codex，记录文件快照。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-update`：自动更新。

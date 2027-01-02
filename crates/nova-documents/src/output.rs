@@ -1,14 +1,21 @@
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
-use nova_core::tr;
+use nova_core::{Document, DocumentKind, PageImage, tr};
 
-use crate::{Document, ReadError, fill};
+use crate::{Control, ReadError, fill};
 
-/// 收集读出的文字，控制总长度和时间。
+/// 一行最多这么多字节。更长的段落拆开，查找时才能只取一部分。
+const MAX_LINE: usize = 3000;
+
+/// 收集读出的文字，控制总长度。
 pub struct Output {
     text: String,
     limit: usize,
-    deadline: Instant,
+    pub control: Arc<Control>,
+    /// 页数、幻灯片数或行数。
+    pub count: u32,
+    pub recognized: u32,
+    pub images: Vec<PageImage>,
     /// 没读全的说明。
     notices: Vec<String>,
     /// 读到了文件自己的文字，不只是页码这类标记。
@@ -16,11 +23,14 @@ pub struct Output {
 }
 
 impl Output {
-    pub fn new(limit: usize, time: Duration) -> Self {
+    pub fn new(limit: usize, control: Arc<Control>) -> Self {
         Self {
             text: String::new(),
             limit,
-            deadline: Instant::now() + time,
+            control,
+            count: 0,
+            recognized: 0,
+            images: Vec::new(),
             notices: Vec::new(),
             has_content: false,
         }
@@ -28,7 +38,8 @@ impl Output {
 
     /// 还能不能继续读。返回 `false` 后，调用者用 [`Self::stopped_at`] 说明读到了哪里。
     pub fn has_room(&self) -> bool {
-        self.text.len() < self.limit && Instant::now() < self.deadline
+        self.control.beat();
+        self.text.len() < self.limit && !self.control.is_cancelled()
     }
 
     /// 页码、工作表名这类标记，单独一行，前面空一行。
@@ -57,8 +68,16 @@ impl Output {
                 continue;
             }
             blank = line.is_empty();
-            let kept = line.chars().filter(|c| !c.is_control() || *c == '\t');
-            self.text.extend(kept);
+            let mut length = 0;
+            for c in line.chars().filter(|c| !c.is_control() || *c == '\t') {
+                // 表格的一行不能拆，它的列靠制表符分开。
+                if length > MAX_LINE && !line.contains('\t') {
+                    self.text.push('\n');
+                    length = 0;
+                }
+                length += c.len_utf8();
+                self.text.push(c);
+            }
             self.text.push('\n');
         }
     }
@@ -75,18 +94,17 @@ impl Output {
         self.notices.push(notice);
     }
 
-    pub fn finish(mut self) -> Result<Document, ReadError> {
-        if !self.has_content {
+    pub fn finish(self, kind: DocumentKind) -> Result<Document, ReadError> {
+        if !self.has_content && self.images.is_empty() {
             return Err(ReadError::Empty);
         }
-        let notice = (!self.notices.is_empty()).then(|| self.notices.join(tr("；", "; ")));
-        if let Some(notice) = &notice {
-            let label = tr("没有读全", "Incomplete");
-            self.text.insert_str(0, &format!("[{label}: {notice}]\n\n"));
-        }
         Ok(Document {
+            kind,
             text: self.text.trim_end().into(),
-            notice,
+            count: self.count,
+            recognized: self.recognized,
+            images: self.images,
+            notice: (!self.notices.is_empty()).then(|| self.notices.join(tr("；", "; "))),
         })
     }
 }
