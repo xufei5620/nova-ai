@@ -514,6 +514,7 @@ mod tests {
         migrate(&mut db).unwrap();
         db.execute_batch(
             "DROP TABLE attachments; DROP TABLE agent_entries; DROP TABLE agent_sessions;
+             DROP TABLE works;
              ALTER TABLE messages DROP COLUMN model; DROP TABLE projects;
              ALTER TABLE sessions DROP COLUMN pinned;
              ALTER TABLE sessions DROP COLUMN archived;
