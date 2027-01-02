@@ -163,6 +163,7 @@ impl ChatSession {
                     None => message.notes.push(note),
                 }
             }
+            SessionEvent::Undelivered { .. } => {}
             SessionEvent::Completed => message.status = MessageStatus::Done,
             SessionEvent::Failed(reason) | SessionEvent::ProxyFailed(reason) => {
                 message.status = MessageStatus::Failed(reason);
