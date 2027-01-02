@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 770">
+<title>混合方法研究技术路线图</title>
+<defs>
+<marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+<path d="M0 0L10 5L0 10z" fill="#64748b"/>
+</marker>
+</defs>
+<g id="stage-1">
+<title>第一阶段：提出问题</title>
+<desc>确定研究什么、为什么值得研究。</desc>
+<rect x="40" y="40" width="1120" height="190" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" stroke-dasharray="8 6"/>
+<text x="64" y="76" font-size="20" font-weight="bold" fill="#64748b" font-family="sans-serif">第一阶段 提出问题</text>
+<g id="review">
+<title>文献综述</title>
+<desc>梳理已有研究，找出还没有回答的问题，为研究假设提供依据。</desc>
+<rect x="130" y="100" width="260" height="100" rx="12" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+<text x="260" y="143" font-size="24" font-weight="bold" fill="#1f2937" text-anchor="middle" font-family="sans-serif">文献综述</text>
+<text x="260" y="173" font-size="18" fill="#4b5563" text-anchor="middle" font-family="sans-serif">找出研究空白</text>
+</g>
+<g id="question">
+<title>研究问题</title>
+<desc>把研究空白写成可以回答的具体问题，决定后面收集哪些资料。</desc>
+<rect x="470" y="100" width="260" height="100" rx="12" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+<text x="600" y="143" font-size="24" font-weight="bold" fill="#1f2937" text-anchor="middle" font-family="sans-serif">研究问题</text>
+<text x="600" y="173" font-size="18" fill="#4b5563" text-anchor="middle" font-family="sans-serif">界定范围和对象</text>
+</g>
+<g id="hypothesis">
+<title>研究假设</title>
+<desc>对研究问题的预期回答，第三阶段用数据检验它是否成立。</desc>
+<rect x="810" y="100" width="260" height="100" rx="12" fill="#dbeafe" stroke="#2563eb" stroke-width="2"/>
+<text x="940" y="143" font-size="24" font-weight="bold" fill="#1f2937" text-anchor="middle" font-family="sans-serif">研究假设</text>
+<text x="940" y="173" font-size="18" fill="#4b5563" text-anchor="middle" font-family="sans-serif">变量之间的关系</text>
+</g>
+<g id="a1">
+<title>文献综述 → 研究问题</title>
+<desc>文献中的空白转成研究问题。</desc>
+<path d="M392 150H460" fill="none" stroke="#64748b" stroke-width="3" marker-end="url(#arrow)"/>
+</g>
+<g id="a2">
+<title>研究问题 → 研究假设</title>
+<desc>由研究问题推出可以检验的假设。</desc>
+<path d="M732 150H800" fill="none" stroke="#64748b" stroke-width="3" marker-end="url(#arrow)"/>
+</g>
+</g>
+<g id="stage-2">
+<title>第二阶段：收集资料</title>
+<desc>用两种方法收集资料，互相补充。</desc>
+<rect x="40" y="290" width="1120" height="190" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" stroke-dasharray="8 6"/>
+<text x="64" y="326" font-size="20" font-weight="bold" fill="#64748b" font-family="sans-serif">第二阶段 收集资料</text>
+<g id="survey">
+<title>问卷调查</title>
+<desc>面向较多受访者收集可以统计的资料，用来检验假设。</desc>
+<rect x="230" y="350" width="300" height="100" rx="12" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+<text x="380" y="393" font-size="24" font-weight="bold" fill="#1f2937" text-anchor="middle" font-family="sans-serif">问卷调查</text>
+<text x="380" y="423" font-size="18" fill="#4b5563" text-anchor="middle" font-family="sans-serif">量化资料</text>
+</g>
+<g id="interview">
+<title>半结构式访谈</title>
+<desc>与少量受访者深入交谈，用来解释统计结果背后的原因。</desc>
+<rect x="670" y="350" width="300" height="100" rx="12" fill="#dcfce7" stroke="#16a34a" stroke-width="2"/>
+<text x="820" y="393" font-size="24" font-weight="bold" fill="#1f2937" text-anchor="middle" font-family="sans-serif">半结构式访谈</text>
+<text x="820" y="423" font-size="18" fill="#4b5563" text-anchor="middle" font-family="sans-serif">质性资料</text>
+</g>
+</g>
+<g id="a3">
+<title>研究假设 → 问卷调查</title>
+<desc>按假设里的变量设计问卷题目。</desc>
+<path d="M900 202V260H380V340" fill="none" stroke="#64748b" stroke-width="3" marker-end="url(#arrow)"/>
+</g>
+<g id="a4">
+<title>研究假设 → 访谈</title>
+<desc>按假设拟定访谈提纲。</desc>
+<path d="M940 202V300H820V340" fill="none" stroke="#64748b" stroke-width="3" marker-end="url(#arrow)"/>
+</g>
+<g id="stage-3">
+<title>第三阶段：分析和结论</title>
+<desc>把两类资料放在一起分析，回答研究问题。</desc>
+<rect x="40" y="540" width="1120" height="190" rx="16" fill="#f8fafc" stroke="#cbd5e1" stroke-width="2" stroke-dasharray="8 6"/>
+<text x="64" y="576" font-size="20" font-weight="bold" fill="#64748b" font-family="sans-serif">第三阶段 分析和结论</text>
+<g id="stats">
+<title>统计分析</title>
+<desc>对问卷资料做描述统计和回归分析，检验假设。</desc>
+<rect x="130" y="600" width="260" height="100" rx="12" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+<text x="260" y="643" font-size="24" font-weight="bold" fill="#1f2937" text-anchor="middle" font-family="sans-serif">统计分析</text>
+<text x="260" y="673" font-size="18" fill="#4b5563" text-anchor="middle" font-family="sans-serif">检验假设</text>
+</g>
+<g id="coding">
+<title>主题编码</title>
+<desc>把访谈记录按主题归类，提炼共同的看法。</desc>
+<rect x="470" y="600" width="260" height="100" rx="12" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+<text x="600" y="643" font-size="24" font-weight="bold" fill="#1f2937" text-anchor="middle" font-family="sans-serif">主题编码</text>
+<text x="600" y="673" font-size="18" fill="#4b5563" text-anchor="middle" font-family="sans-serif">解释原因</text>
+</g>
+<g id="conclusion">
+<title>研究结论</title>
+<desc>综合两类结果回答研究问题，并说明不足和后续方向。</desc>
+<rect x="810" y="600" width="260" height="100" rx="12" fill="#fef3c7" stroke="#d97706" stroke-width="2"/>
+<text x="940" y="643" font-size="24" font-weight="bold" fill="#1f2937" text-anchor="middle" font-family="sans-serif">研究结论</text>
+<text x="940" y="673" font-size="18" fill="#4b5563" text-anchor="middle" font-family="sans-serif">回答研究问题</text>
+</g>
+</g>
+<g id="a5">
+<title>问卷调查 → 统计分析</title>
+<desc>问卷资料整理后进入统计分析。</desc>
+<path d="M380 452V510H260V590" fill="none" stroke="#64748b" stroke-width="3" marker-end="url(#arrow)"/>
+</g>
+<g id="a6">
+<title>访谈 → 主题编码</title>
+<desc>访谈录音转成文字后进行编码。</desc>
+<path d="M820 452V510H600V590" fill="none" stroke="#64748b" stroke-width="3" marker-end="url(#arrow)"/>
+</g>
+<g id="a7">
+<title>统计分析 → 主题编码</title>
+<desc>用统计结果确定需要重点解释的主题。</desc>
+<path d="M392 650H460" fill="none" stroke="#64748b" stroke-width="3" marker-end="url(#arrow)"/>
+</g>
+<g id="a8">
+<title>主题编码 → 研究结论</title>
+<desc>两类结果互相印证后得出结论。</desc>
+<path d="M732 650H800" fill="none" stroke="#64748b" stroke-width="3" marker-end="url(#arrow)"/>
+</g>
+</svg>

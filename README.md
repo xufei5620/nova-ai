@@ -67,6 +67,7 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 - `crates/nova-core`：会话状态和后端接口，不依赖界面。
 - `crates/nova-providers`：模型接口。
 - `crates/nova-agents`：连接 Claude Code 和 Codex，记录文件快照。
+- `crates/nova-figure`：可编辑的矢量图，还没接进应用。小样用 `cargo run --release -p nova-figure --example figure` 打开。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-update`：自动更新。
 - `crates/nova-app`：界面。

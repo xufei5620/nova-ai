@@ -1,0 +1,22 @@
+[package]
+name = "nova-figure"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+futures-util = "0.3"
+# 和 krilla-svg 用同一个版本，字体只需要加载一次。
+krilla = "0.8"
+krilla-svg = "0.8"
+nova-core.workspace = true
+resvg = "0.47"
+roxmltree = "0.21"
+simplecss = "0.2"
+svgtypes = "0.16"
+
+[dev-dependencies]
+futures-executor = "0.3"
+gpui-kit.workspace = true
+image = { version = "0.25", default-features = false }
+nova-providers.workspace = true
