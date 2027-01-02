@@ -927,6 +927,16 @@ impl Studio {
         )
     }
 
+    /// 停止多半是想换个说法：输入框空着时，把描述和图放回去。
+    fn stop(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let fresh = self.works.read(cx).get(id).is_some_and(|w| w.root == id);
+        let empty = self.prompt(cx).is_empty() && self.slots.is_empty();
+        if fresh && empty && self.detail.is_none() {
+            self.rework(id, window, cx);
+        }
+        self.works.update(cx, |works, cx| works.stop(id, cx));
+    }
+
     /// 改一改没做成的作品：当时的描述和图都放回来。
     fn rework(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let works = self.works.read(cx);
@@ -1028,11 +1038,9 @@ impl Studio {
                     ))
                 });
                 let stop = (!video).then(|| {
-                    small("stop", tr("停止", "Stop")).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.works.update(cx, |works, cx| works.stop(&key, cx))
-                        },
-                    ))
+                    small("stop", tr("停止", "Stop")).on_click(
+                        cx.listener(move |this, _, window, cx| this.stop(&key, window, cx)),
+                    )
                 });
                 let waiting = interrupted.is_none();
                 let hint = interrupted.unwrap_or_else(|| hint.into());
