@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use nova_bots::{Bot, Cast, Member, run};
+use nova_bots::{Bot, Cast, Member, Sites, run};
 use nova_core::{Backend, EventStream, Message, tr};
 use nova_providers::ProviderConfig;
 
@@ -85,6 +85,7 @@ impl Backend for BotBackend {
             now: jiff::ZonedDateTime::now()
                 .strftime("%A %Y-%m-%d %H:%M (%Z)")
                 .to_string(),
+            sites: Sites::default(),
         };
         run(cast, &self.id, history)
     }

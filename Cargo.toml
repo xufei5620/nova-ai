@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/nova-agents", "crates/nova-bots", "crates/nova-core", "crates/nova-documents", "crates/nova-figure", "crates/nova-harness", "crates/nova-ocr", "crates/nova-providers", "crates/nova-research", "crates/nova-store", "crates/nova-team", "crates/nova-tools", "crates/nova-update", "crates/nova-app"]
+members = ["crates/nova-agents", "crates/nova-bots", "crates/nova-core", "crates/nova-documents", "crates/nova-figure", "crates/nova-harness", "crates/nova-ocr", "crates/nova-providers", "crates/nova-research", "crates/nova-store", "crates/nova-team", "crates/nova-tools", "crates/nova-update", "crates/nova-web", "crates/nova-app"]
 
 [workspace.package]
 version = "0.3.0"
@@ -23,6 +23,7 @@ nova-store = { path = "crates/nova-store" }
 nova-team = { path = "crates/nova-team" }
 nova-tools = { path = "crates/nova-tools" }
 nova-update = { path = "crates/nova-update" }
+nova-web = { path = "crates/nova-web" }
 
 [profile.dev.package."*"]
 opt-level = 1

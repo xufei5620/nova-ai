@@ -9,17 +9,17 @@ use std::{
 
 use futures_executor::block_on;
 use futures_util::StreamExt as _;
-use nova_bots::{Ability, BOT_CARD, Bot, Cast, Friends, Member, run};
+use nova_bots::{Ability, BOT_CARD, Bot, Cast, Friends, Member, Sites, run};
 use nova_core::{Attachment, Message, NoteKind, SessionEvent};
 use nova_providers::{Protocol, ProviderConfig};
 use serde_json::{Value, json};
 
 type Answer = fn(&str, &Value) -> Value;
 
-/// 每个请求交给 `answer`：名字和请求内容，给出回复的 `delta`。
 /// 收到的请求：用的模型和内容。
 type Seen = Arc<Mutex<Vec<(String, Value)>>>;
 
+/// 每个请求交给 `answer`：名字和请求内容，给出回复的 `delta`。
 fn model(answer: Answer) -> (ProviderConfig, Seen) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
@@ -227,4 +227,59 @@ fn proposals_and_failures_do_not_stop_the_reply() {
     let second = &seen.lock().unwrap()[1].1;
     let told = last(second)["content"].as_str().unwrap();
     assert!(told.contains("没有密钥"), "{told}");
+}
+
+/// 能上网的 bot 搜到了才能打开；没有这个能力的，硬叫工具也不行。
+#[test]
+fn only_bots_that_may_go_online_do() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let base = root.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buffer = [0; 4096];
+            let count = stream.read(&mut buffer).unwrap();
+            let body = match String::from_utf8_lossy(&buffer[..count]).contains("/news") {
+                true => format!(
+                    "<rss version='2.0'><channel><item><title>头条</title><link>{base}/a</link>\
+                     </item></channel></rss>"
+                ),
+                false => "<title>头条</title><p>全文</p>".into(),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    let (config, seen) = model(|_, body| {
+        let last = last(body)["content"].as_str().unwrap();
+        match last.split_once("http") {
+            _ if last.contains("全文") || last.contains("Error") => json!({ "content": last }),
+            Some((_, rest)) => calls(&[("open_page", json!({ "url": format!("http{rest}") }))]),
+            None => calls(&[("search_news", json!({ "query": "头条", "days": "" }))]),
+        }
+    });
+    let mut cast = cast(
+        &config,
+        &[("能", Friends::Nobody), ("不能", Friends::Nobody)],
+    );
+    cast.members[0].bot.abilities = vec![Ability::Web];
+    cast.sites = Sites {
+        news: vec![format!("{root}/news")],
+        pages: Vec::new(),
+        local: true,
+    };
+    let ask = |bot| {
+        let events = block_on(run(cast.clone(), bot, &[Message::user("找")]).collect::<Vec<_>>());
+        outcome(events).0
+    };
+    let reply = ask("能");
+    assert!(reply.text.contains("全文"), "{}", reply.text);
+    assert_eq!(reply.reasoning, format!("- 搜新闻： 头条\n- 打开 {root}/a"));
+    assert!(ask("不能").text.contains("Error"));
+    assert!(seen.lock().unwrap().iter().all(|(name, body)| {
+        (name == "能") == body["tools"].to_string().contains("open_page")
+    }));
 }

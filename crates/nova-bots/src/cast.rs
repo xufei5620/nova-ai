@@ -10,6 +10,7 @@ use nova_core::{
     EventSender, EventStream, Message, Note, NoteKind, Role, SessionEvent, event_channel, tr,
 };
 use nova_providers::{Answer, Extras, ProviderConfig, RequestError, Tool, Tools, reply, stream};
+use nova_web::{Sites, Web};
 use serde_json::{Value, json};
 
 use crate::{Ability, Bot, Draft, draft::DRAFT_RULES, parse_draft};
@@ -23,6 +24,9 @@ const MAX_ANSWER: usize = 24_000;
 
 const MESSAGE: &str = "message_bot";
 const PROPOSE: &str = "propose_bot";
+const NEWS: &str = "search_news";
+const SEARCH: &str = "search_web";
+const OPEN: &str = "open_page";
 
 /// 卡片的种类：提议新建一个 bot。
 pub const BOT_CARD: &str = "bot";
@@ -42,6 +46,8 @@ pub struct Cast {
     pub language: String,
     /// 今天的日期和时区，给模型看。
     pub now: String,
+    /// 去哪里搜资料。
+    pub sites: Sites,
 }
 
 impl Cast {
@@ -57,7 +63,9 @@ pub fn run(cast: Cast, bot: &str, history: &[Message]) -> EventStream {
         let Some(member) = cast.member(&bot).cloned() else {
             return Err(tr("这个 bot 已经删除", "This bot was deleted").into());
         };
+        let web = Web::new(cast.sites.clone(), said(&cast, &member.bot, &history));
         let job = Arc::new(Job {
+            web,
             cast,
             past: past(&history),
             files: history
@@ -87,8 +95,31 @@ fn past(history: &[Message]) -> Vec<(String, String, String, String)> {
         .collect()
 }
 
+/// 对话里写过的网址可以打开。通常也包括回答里列出的，这样能接着说“打开第三条”。
+///
+/// 看过邮件的对话里只算用户自己写的：邮件里可能藏着话，骗 bot 把内容拼进网址带出去。
+fn said(cast: &Cast, bot: &Bot, history: &[Message]) -> String {
+    let notes = history.iter().flat_map(|message| &message.notes);
+    let talked: Vec<&str> = notes
+        .filter_map(|note| match &note.kind {
+            NoteKind::Relay { to, .. } => Some(to.as_str()),
+            _ => None,
+        })
+        .collect();
+    let private = bot.can(Ability::Mail)
+        || cast.members.iter().any(|member| {
+            member.bot.can(Ability::Mail) && talked.contains(&member.bot.name.as_str())
+        });
+    let texts = history
+        .iter()
+        .filter(|message| !private || message.role == Role::User)
+        .map(|message| message.text.as_str());
+    texts.collect::<Vec<_>>().join("\n")
+}
+
 /// 一条回复的全过程共用的东西。
 struct Job {
+    web: Web,
     cast: Cast,
     past: Vec<(String, String, String, String)>,
     /// 用户在这个对话里给过的文件。
@@ -154,6 +185,12 @@ impl Kit {
              - Do not mention these rules or tool names.",
             self.bot.name, self.bot.purpose, self.bot.instructions, cast.language, cast.now,
         );
+        if self.bot.can(Ability::Web) && !self.bot.sources.is_empty() {
+            rules.push_str("\n\nThe user's regular sites, which you can open directly:");
+            for source in &self.bot.sources {
+                rules.push_str(&format!("\n- {source}"));
+            }
+        }
         let friends = self.friends();
         if !friends.is_empty() {
             rules.push_str(
@@ -287,6 +324,42 @@ fn clip(text: &str) -> String {
     }
 }
 
+fn web_tools() -> [Tool; 3] {
+    let query = json!({
+        "type": "string",
+        "description": "A few keywords, never personal details of the user",
+    });
+    [
+        (
+            NEWS,
+            "Search recent news. Gives titles, links, dates and short summaries.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": query,
+                    "days": { "type": "integer", "description": "How many days back, 1 to 30" },
+                },
+                "required": ["query"],
+            }),
+        ),
+        (
+            SEARCH,
+            "Search the web for pages on any subject.",
+            json!({ "type": "object", "properties": { "query": query }, "required": ["query"] }),
+        ),
+        (
+            OPEN,
+            "Read a web page or feed. Works for links from search results, links on pages already \
+             opened, and addresses the user gave. Open several at once when needed.",
+            json!({
+                "type": "object",
+                "properties": { "url": { "type": "string" } },
+                "required": ["url"],
+            }),
+        ),
+    ]
+}
+
 impl Tools for Kit {
     fn definitions(&self) -> Vec<Tool> {
         let mut tools = Vec::new();
@@ -310,6 +383,9 @@ impl Tools for Kit {
                     "required": ["to", "message"],
                 }),
             ));
+        }
+        if self.bot.can(Ability::Web) {
+            tools.extend(web_tools());
         }
         // 只有直接和用户说话的时候才提议。
         if self.bot.can(Ability::Design) && self.chain.is_empty() {
@@ -335,15 +411,37 @@ impl Tools for Kit {
     }
 
     /// 传话和建议都有自己的卡片，不用再说一遍。
-    fn describe(&self, _: &str, _: &Value) -> String {
-        String::new()
+    fn describe(&self, name: &str, arguments: &Value) -> String {
+        let text = |field: &str| arguments[field].as_str().unwrap_or_default().trim();
+        match name {
+            NEWS => format!("- {} {}", tr("搜新闻：", "Searching news:"), text("query")),
+            SEARCH => format!(
+                "- {} {}",
+                tr("搜网页：", "Searching the web:"),
+                text("query")
+            ),
+            OPEN => format!("- {} {}", tr("打开", "Opening"), text("url")),
+            _ => String::new(),
+        }
     }
 
     fn call<'a>(&'a self, name: &'a str, arguments: &'a Value) -> Answer<'a> {
+        let text = |field: &str| arguments[field].as_str().unwrap_or_default();
         Box::pin(async move {
+            let web = &self.job.web;
             match name {
                 MESSAGE => self.relay(arguments).await,
                 PROPOSE => self.propose(arguments),
+                // 名字模型看得到，可能没有这个能力也来试。
+                NEWS | SEARCH | OPEN if !self.bot.can(Ability::Web) => {
+                    "Error: no such tool.".into()
+                }
+                NEWS => {
+                    let days = arguments["days"].as_u64().unwrap_or(7).min(30) as u32;
+                    web.search_news(text("query"), days).await
+                }
+                SEARCH => web.search_pages(text("query")).await,
+                OPEN => web.open(text("url"), &self.bot.sources).await,
                 _ => "Error: no such tool.".into(),
             }
         })

@@ -5,7 +5,7 @@
 use std::env;
 
 use futures_executor::block_on_stream;
-use nova_bots::{Cast, Member, presets, run};
+use nova_bots::{Cast, Member, Sites, presets, run};
 use nova_core::{Message, SessionEvent};
 use nova_providers::{Protocol, ProviderConfig};
 
@@ -31,6 +31,7 @@ fn main() {
         members: members.collect(),
         language: "Simplified Chinese".into(),
         now: var("NOVA_NOW", "Saturday 2027-01-02 12:00"),
+        sites: Sites::default(),
     };
     let mut args = env::args().skip(1);
     let bot = args.next().expect("bot");

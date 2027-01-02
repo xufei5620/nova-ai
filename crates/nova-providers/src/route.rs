@@ -48,6 +48,18 @@ type ClientKey = (Option<String>, Duration);
 /// 复用连接。系统代理换了以后要重建，否则中途打开或关掉 VPN，要重启才生效。
 static CLIENTS: Mutex<Vec<(ClientKey, Client)>> = Mutex::new(Vec::new());
 
+/// 系统里给这个地址设置的代理：完整地址，以及主机和端口。没有就是直连。
+pub fn system_proxy(url: &Url) -> Option<(String, (String, u16))> {
+    let found = Matcher::from_system().intercept(&url.as_str().parse().ok()?)?;
+    let uri = found.uri().clone();
+    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+        Some("https") => 443,
+        Some(scheme) if scheme.starts_with("socks") => 1080,
+        _ => 80,
+    });
+    Some((uri.to_string(), (uri.host()?.to_string(), port)))
+}
+
 impl Route {
     pub fn to(url: &Url, direct: bool) -> Result<Self, String> {
         Self::patient(url, direct, READ_TIMEOUT)
@@ -56,17 +68,10 @@ impl Route {
     /// 同 [`to`](Self::to)，自己定两段数据之间最多等多久。
     pub fn patient(url: &Url, direct: bool, read_timeout: Duration) -> Result<Self, String> {
         let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        let uri = url.as_str().parse().ok().filter(|_| !direct && !local);
-        let proxy = uri.and_then(|uri| {
-            let found = Matcher::from_system().intercept(&uri)?;
-            let uri = found.uri().clone();
-            let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
-                Some("https") => 443,
-                Some(scheme) if scheme.starts_with("socks") => 1080,
-                _ => 80,
-            });
-            Some((uri.to_string(), (uri.host()?.to_string(), port)))
-        });
+        let proxy = match direct || local {
+            true => None,
+            false => system_proxy(url),
+        };
         let (key, proxy) = proxy.unzip();
         let key = (key, read_timeout);
         let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
