@@ -44,7 +44,7 @@ use crate::{
 };
 
 fn search_label() -> &'static str {
-    tr("搜索对话", "Search chats")
+    tr("搜索对话 (Ctrl+K)", "Search chats (Ctrl+K)")
 }
 
 /// 右边显示什么。
@@ -236,7 +236,7 @@ impl Workspace {
                 .update(cx, |this, cx| this.may_close(window, cx))
                 .unwrap_or(true)
         });
-        this.cancel_selection_on_escape(cx);
+        this.watch_keys(cx);
         Downloads::shared(&this.agent_host, &this.store, cx)
             .update(cx, |downloads, cx| downloads.prepare_ahead(cx));
         // 侧边栏里“几分钟前”要跟着时间变。
@@ -2344,6 +2344,17 @@ mod tests {
             }
             view.read_with(cx, |view, _| assert!(view.sidebar.selected.is_none()));
         }
+
+        // Ctrl+K 打开搜索，Esc 退出并清空，Ctrl+N 新建。
+        cx.simulate_keystrokes(window.into(), "ctrl-k");
+        view.read_with(cx, |view, _| assert!(view.sidebar.searching));
+        cx.simulate_keystrokes(window.into(), "escape");
+        view.read_with(cx, |view, _| assert!(!view.sidebar.searching));
+        let before = view.read_with(cx, |view, _| view.active.clone());
+        cx.simulate_keystrokes(window.into(), "ctrl-n");
+        view.read_with(cx, |view, _| {
+            assert!(view.active == before || !view.sessions.iter().any(|s| s.id == view.active))
+        });
 
         // 收起的分区和排序方式重新打开后还在；选中的会话一起移动。
         click(window.into(), "@recent", cx);

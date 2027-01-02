@@ -54,7 +54,7 @@ pub(super) struct Sidebar {
     pub by_name: bool,
     /// 正在选择多个会话时，已经选中的。
     pub selected: Option<Vec<String>>,
-    searching: bool,
+    pub searching: bool,
     /// 点过“显示全部”的项目和分区，比平时多显示几条。
     pub more: HashMap<String, usize>,
     show_archived: bool,
@@ -316,7 +316,21 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 打开搜索。侧边栏收着时先展开。
+    pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sessions.is_empty() {
+            return;
+        }
+        if self.sidebar.collapsed {
+            self.set_collapsed(false, cx);
+        }
+        match self.sidebar.searching {
+            true => self.search.update(cx, |input, cx| input.focus(window, cx)),
+            false => self.toggle_search(window, cx),
+        }
+    }
+
+    pub(super) fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sidebar.searching = !self.sidebar.searching;
         let searching = self.sidebar.searching;
         self.search.update(cx, |input, cx| {
@@ -1017,7 +1031,7 @@ impl Workspace {
                 .is_some_and(|chat| chat.read(cx).bot_id().is_some());
         let create = Button::new("new-chat")
             .ghost()
-            .tooltip(tr("新建", "New"))
+            .tooltip(tr("新建 (Ctrl+N)", "New (Ctrl+N)"))
             .selected(fresh && !with_bot && self.page == Page::Session)
             .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)));
         let studios = [

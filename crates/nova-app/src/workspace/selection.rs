@@ -22,17 +22,31 @@ impl Workspace {
         cx.notify();
     }
 
-    /// 不管光标在哪里，Esc 都能退出多选。开着确认框时，Esc 只关掉它。
-    pub(super) fn cancel_selection_on_escape(&self, cx: &mut Context<Self>) {
+    /// 不管光标在哪里都能用的按键：Esc 退出多选和搜索，Ctrl+K 搜索，Ctrl+N 新建。
+    /// 开着对话框时不管；在终端里，Ctrl 开头的键留给终端。
+    pub(super) fn watch_keys(&self, cx: &mut Context<Self>) {
         let this = cx.weak_entity();
         cx.intercept_keystrokes(move |event, window, cx| {
-            if event.keystroke.key != "escape" || window.has_active_dialog(cx) {
+            if window.has_active_dialog(cx) {
                 return;
             }
-            let _ = this.update(cx, |this, cx| {
-                if this.sidebar.selected.is_some() {
-                    this.select_several(false, cx);
+            let Keystroke { modifiers, key, .. } = &event.keystroke;
+            let in_terminal = event.context_stack.iter().any(|c| c.contains("Terminal"));
+            let _ = this.update(cx, |this, cx| match key.as_str() {
+                "escape" if this.sidebar.selected.is_some() => this.select_several(false, cx),
+                "escape" if this.search.focus_handle(cx).is_focused(window) => {
+                    this.toggle_search(window, cx);
+                    this.focus_chat(window, cx);
                 }
+                "k" if *modifiers == Modifiers::control() && !in_terminal => {
+                    cx.stop_propagation();
+                    this.open_search(window, cx);
+                }
+                "n" if *modifiers == Modifiers::control() && !in_terminal => {
+                    cx.stop_propagation();
+                    this.new_chat(window, cx);
+                }
+                _ => {}
             });
         })
         .detach();
