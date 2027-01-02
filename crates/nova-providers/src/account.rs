@@ -1,6 +1,6 @@
 //! Nova 账号服务的接口：登录、余额、关联已有账号、消息。
 
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use nova_core::tr;
 use reqwest::{Method, header};
@@ -13,6 +13,8 @@ use crate::{
 };
 
 const TIMEOUT: Duration = Duration::from_secs(40);
+/// 要下载地址时不能让安装等太久，问不到就去官网下载。
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccountError {
@@ -115,6 +117,25 @@ impl InboxItem {
     pub fn is_announcement(&self) -> bool {
         self.kind == "announcement"
     }
+}
+
+/// 安装包的临时下载地址。里面带着签名，不要写进日志或错误提示。
+#[derive(Clone, PartialEq, Eq)]
+pub struct Download {
+    pub url: String,
+    /// Unix 时间，单位秒。
+    pub expires_at: i64,
+}
+
+/// 为什么没有临时地址。都应该改去官网下载。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoDownload {
+    SignedOut,
+    /// 没有余额，也没有可用的订阅。
+    NoCredit,
+    /// 服务不提供这个文件，多半是调用的地方写错了。
+    BadFile,
+    Unavailable,
 }
 
 /// 连接账号服务。没有登录时只能登录和看公告。
@@ -253,6 +274,41 @@ impl AccountClient {
         let body = json!({"ids": ids});
         self.call(Method::POST, "/api/inbox/read", Some(body)).await
     }
+
+    /// 要一个安装包的临时地址，`key` 是它在存储桶里的位置。
+    ///
+    /// 会等待回答，只能在后台线程里调用。同一个文件可以重复要。
+    pub fn download(&self, key: &str) -> std::result::Result<Download, NoDownload> {
+        #[derive(Deserialize)]
+        struct Reply {
+            expires_at: i64,
+            urls: HashMap<String, String>,
+        }
+        if self.token.is_none() {
+            return Err(NoDownload::SignedOut);
+        }
+        let body = json!({"keys": [key]});
+        let request = self.call::<Reply>(Method::POST, "/api/downloads", Some(body));
+        let reply =
+            runtime().block_on(async { tokio::time::timeout(DOWNLOAD_TIMEOUT, request).await });
+        let mut reply = match reply {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(error)) => {
+                return Err(match error.code.as_str() {
+                    "signed_out" | "account_disabled" => NoDownload::SignedOut,
+                    "insufficient_balance" => NoDownload::NoCredit,
+                    "bad_request" => NoDownload::BadFile,
+                    _ => NoDownload::Unavailable,
+                });
+            }
+            Err(_) => return Err(NoDownload::Unavailable),
+        };
+        let url = reply.urls.remove(key).ok_or(NoDownload::Unavailable)?;
+        Ok(Download {
+            url,
+            expires_at: reply.expires_at,
+        })
+    }
 }
 
 fn problem(body: &[u8]) -> AccountError {
@@ -328,5 +384,36 @@ mod tests {
         let (client, _requests) = client("200 OK", r#"{"linked":false,"ticket":"x"}"#);
         let link = block_on(client.link("u", "p"));
         assert_eq!(link, Ok(Link::NeedsCode("x".into())));
+    }
+
+    #[test]
+    fn asks_for_a_download_address() {
+        let (ok, requests) = client(
+            "200 OK",
+            r#"{"expires_at":9,"urls":{"a/b.exe":"https://files.test/a/b.exe?sign"}}"#,
+        );
+        let download = ok.download("a/b.exe").ok().unwrap();
+        assert_eq!(download.url, "https://files.test/a/b.exe?sign");
+        assert_eq!(download.expires_at, 9);
+        let request = requests.recv().unwrap();
+        assert!(request.starts_with("POST /api/downloads "), "{request}");
+
+        for (status, code, wanted) in [
+            ("401 Unauthorized", "signed_out", NoDownload::SignedOut),
+            (
+                "402 Payment Required",
+                "insufficient_balance",
+                NoDownload::NoCredit,
+            ),
+            ("400 Bad Request", "bad_request", NoDownload::BadFile),
+            ("404 Not Found", "not_found", NoDownload::Unavailable),
+        ] {
+            let body = format!(r#"{{"error":{{"code":"{code}","message":"x"}}}}"#);
+            let (client, _requests) = client(status, &body);
+            assert_eq!(client.download("a/b.exe").err(), Some(wanted));
+        }
+        // 没有登录时不发请求。
+        let nobody = AccountClient::new("http://127.0.0.1:9", None, true);
+        assert_eq!(nobody.download("a").err(), Some(NoDownload::SignedOut));
     }
 }

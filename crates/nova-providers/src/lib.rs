@@ -9,8 +9,8 @@ mod route;
 mod sse;
 
 pub use account::{
-    AccountClient, AccountError, AccountInfo, AccountState, Balance, InboxItem, Level, Link,
-    NovaKey,
+    AccountClient, AccountError, AccountInfo, AccountState, Balance, Download, InboxItem, Level,
+    Link, NoDownload, NovaKey,
 };
 pub use http::{ConfigError, HttpBackend, Protocol, ProviderConfig};
 pub use models::list_models;
