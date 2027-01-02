@@ -10,6 +10,9 @@ use crate::Document;
 /// 太短的引文到处都能找到，证明不了什么。中日韩一个字顶几个字母。
 const MIN_LETTERS: usize = 20;
 const MIN_IDEOGRAPHS: usize = 8;
+/// 表格里的一行字少数字多，例如“ResNet-34 24.52 7.46”，数字够多时放宽。
+const MIN_LETTERS_IN_ROW: usize = 10;
+const MIN_DIGITS_IN_ROW: usize = 6;
 
 /// 引文在原文里的位置。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +71,9 @@ impl Index {
         let (wanted, _) = normalize(quote);
         let letters = wanted.chars().filter(|c| c.is_alphanumeric()).count();
         let ideographs = wanted.chars().filter(|c| is_cjk(*c)).count();
-        if letters < MIN_LETTERS && ideographs < MIN_IDEOGRAPHS {
+        let digits = wanted.chars().filter(char::is_ascii_digit).count();
+        let row = letters >= MIN_LETTERS_IN_ROW && digits >= MIN_DIGITS_IN_ROW;
+        if letters < MIN_LETTERS && ideographs < MIN_IDEOGRAPHS && !row {
             return Err(QuoteError::TooShort);
         }
         self.pages
@@ -213,6 +218,20 @@ mod tests {
         assert!(find(page, "on the benchmark, and a change of −3.5 points").is_ok());
         assert_eq!(find(page, "the benchmark"), Err(QuoteError::TooShort));
         assert_eq!(find(page, "…"), Err(QuoteError::TooShort));
+        // 表格里的一行可以短一些，但数字仍然一个都不能错。
+        let table = format!(
+            "method top-1 err. top-5 err.\nResNet-34 B 24.52 7.46\nResNet-50 22.85 6.71\n{}",
+            "text ".repeat(20)
+        );
+        assert_eq!(
+            find(&table, "ResNet-50 22.85 6.71").unwrap(),
+            "ResNet-50 22.85 6.71"
+        );
+        assert_eq!(
+            find(&table, "ResNet-50 22.85 6.17"),
+            Err(QuoteError::NotFound)
+        );
+        assert!(find(&table, "ResNet-50 22.85").is_err());
     }
 
     #[test]

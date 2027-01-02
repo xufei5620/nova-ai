@@ -9,8 +9,8 @@ use crate::{
     locate::{Index, numbers},
 };
 
-/// 引文前后各给核对方看多少字。
-const CONTEXT: usize = 400;
+/// 引文前后各给核对方看多少字。太少时核对方会因为看不到数据集、条件这些上下文而错怪对的说法。
+const CONTEXT: usize = 1200;
 
 /// 每条说法的引文都要在原文里找得到。不花钱。
 pub struct QuoteChecker;
@@ -93,7 +93,7 @@ impl Checker for SecondOpinion {
 
     fn expect(&self, points: u64) -> Tokens {
         Tokens {
-            input: 2_000 + points * 600,
+            input: 2_000 + points * 1_500,
             output: 1_400 + points * 200,
         }
     }
