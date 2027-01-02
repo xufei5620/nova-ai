@@ -199,6 +199,36 @@ impl Manuscript {
             line: index + 1,
         }
     }
+
+    /// `text` 所在的那句话，太长时只留前后一段。
+    pub(crate) fn sentence(&self, at: Where, text: &str) -> String {
+        const REACH: usize = 40;
+        let line = self.body.lines().nth(at.line - 1).unwrap_or_default();
+        let Some(start) = line.find(text) else {
+            return String::new();
+        };
+        let (before, after) = (&line[..start], &line[start + text.len()..]);
+        // 英文句点也用在缩写和小数里，后面跟着空格才算。
+        let ends = |line: &str, at: usize, c: char| {
+            matches!(c, '。' | '！' | '？' | '；')
+                || (matches!(c, '.' | '!' | '?') && line[at + 1..].starts_with(' '))
+        };
+        let from = before
+            .char_indices()
+            .rfind(|(at, c)| ends(line, *at, *c))
+            .map_or(0, |(at, c)| at + c.len_utf8());
+        let to = after
+            .char_indices()
+            .find(|(at, c)| ends(line, start + text.len() + at, *c))
+            .map_or(after.len(), |(at, c)| at + c.len_utf8());
+        let (before, after) = (before[from..].trim_start(), after[..to].trim_end());
+        let skipped = before.chars().count().saturating_sub(REACH);
+        let short: String = before.chars().skip(skipped).collect();
+        let rest: String = after.chars().take(REACH).collect();
+        let dots = |cut: bool| if cut { "…" } else { "" };
+        let (left, right) = (dots(skipped > 0), dots(rest.len() < after.len()));
+        format!("{left}{short}{text}{rest}{right}")
+    }
 }
 
 /// 把参考文献表的行合成条目：第几行开始、编号、文字。

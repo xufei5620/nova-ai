@@ -244,7 +244,7 @@ fn shows_both_sides_when_the_checker_still_disagrees() {
     );
     let estimate = with_task(&writer, &checker, &[], |task| task.estimate()).unwrap();
     let receipt = outcome.receipt_markdown(&estimate, "元");
-    assert!(receipt.contains("1 条两家说法不同"), "{receipt}");
+    assert!(receipt.contains("1 条讲解和核对说法不同"), "{receipt}");
 }
 
 #[test]

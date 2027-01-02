@@ -39,6 +39,7 @@ impl fmt::Display for QuoteError {
 
 struct IndexedPage {
     number: usize,
+    raw: String,
     text: String,
     /// `text` 里每个字节来自原文的哪个位置。
     origin: Vec<(usize, usize)>,
@@ -62,9 +63,11 @@ impl Index {
     /// 每一项是页码和那一页的文字。
     pub fn of_pages<'a>(pages: impl IntoIterator<Item = (usize, &'a str)>) -> Self {
         let pages = pages.into_iter().map(|(number, text)| {
+            let raw = text.to_string();
             let (text, origin) = normalize(text);
             IndexedPage {
                 number,
+                raw,
                 text,
                 origin,
             }
@@ -98,11 +101,12 @@ impl Index {
                     .text
                     .match_indices(&wanted)
                     .map(|(start, _)| start)
-                    .find(|start| !cuts_number(&page.text, *start, *start + wanted.len()))?;
+                    .find(|start| !page.cuts_number(*start, *start + wanted.len()))?;
                 let end = start + wanted.len();
                 Some(Place {
                     page: page.number,
-                    range: page.origin[start].0..page.origin[end - 1].1,
+                    range: page.origin[start].0
+                        ..page.close(page.origin[start].0, page.origin[end - 1].1),
                 })
             })
             .ok_or(QuoteError::NotFound)
@@ -110,14 +114,45 @@ impl Index {
 }
 
 /// 从数字中间断开的不算，例如用“提高了 1”去配“提高了 15%”，或漏掉百分号、负号。
-fn cuts_number(text: &str, start: usize, end: usize) -> bool {
-    let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
-    let point = |c: Option<char>| c == Some('.');
-    let (before, inside, after) = (&text[..start], &text[start..end], &text[end..]);
-    let (last, next) = (before.chars().next_back(), after.chars().next());
-    (digit(inside.chars().next()) && (digit(last) || point(last) || last == Some('-')))
-        || (digit(inside.chars().next_back())
-            && (digit(next) || matches!(next, Some('.' | '%' | '‰'))))
+impl IndexedPage {
+    fn cuts_number(&self, start: usize, end: usize) -> bool {
+        let digit = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        let point = |c: Option<char>| c == Some('.');
+        let text = &self.text;
+        let (before, inside, after) = (&text[..start], &text[start..end], &text[end..]);
+        let (last, next) = (before.chars().next_back(), after.chars().next());
+        (digit(inside.chars().next())
+            && ((digit(last) && self.touches(start)) || point(last) || last == Some('-')))
+            || (digit(inside.chars().next_back())
+                && ((digit(next) && self.touches(end)) || matches!(next, Some('.' | '%' | '‰'))))
+    }
+
+    /// 整理后挨着的两个数字，在原文里也连在一起。
+    /// 中间隔着括号或换行的是两个数，例如“p = 0.41）”下一行的“1 引言”。
+    fn touches(&self, at: usize) -> bool {
+        let gap = &self.raw[self.origin[at - 1].1..self.origin[at].0];
+        // 同一行里隔着空格的是表格的下一格，只引半行也不算。
+        gap.chars()
+            .all(|c| c == ',' || (c.is_whitespace() && c != '\n'))
+    }
+
+    /// 结尾的括号在整理时去掉了，补回来，看着才完整。
+    fn close(&self, start: usize, end: usize) -> usize {
+        let text = &self.raw[start..end];
+        let count = |wanted: char| text.chars().filter(|c| *c == wanted).count();
+        let next = self.raw[end..].chars().next();
+        let pairs = [
+            ('(', ')'),
+            ('[', ']'),
+            ('（', '）'),
+            ('“', '”'),
+            ('「', '」'),
+        ];
+        let open = pairs
+            .iter()
+            .any(|(open, close)| next == Some(*close) && count(*open) > count(*close));
+        end + next.filter(|_| open).map_or(0, char::len_utf8)
+    }
 }
 
 pub fn is_cjk(c: char) -> bool {
@@ -247,6 +282,21 @@ mod tests {
             Err(QuoteError::NotFound)
         );
         assert!(find(&table, "ResNet-50 22.85").is_err());
+    }
+
+    /// 去掉标点以后，引文末尾的数字会和下一行的章节编号挨在一起。
+    #[test]
+    fn a_number_on_the_next_line_is_not_part_of_the_quote() {
+        let page = format!(
+            "两组差异不显著而且很小（p = 0.41）。\n\n1引言\n\n{}",
+            "补充".repeat(30)
+        );
+        assert_eq!(
+            find(&page, "两组差异不显著而且很小(p = 0.41)").unwrap(),
+            "两组差异不显著而且很小（p = 0.41）"
+        );
+        let page = format!("这种方法一共处理了很多样本 1,234 个。{}", "补充".repeat(30));
+        assert!(find(&page, "这种方法一共处理了很多样本 1").is_err());
     }
 
     #[test]

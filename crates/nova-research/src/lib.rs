@@ -21,6 +21,14 @@ pub fn check(manuscript: &Manuscript, pack: Option<Pack>) -> Report {
     let pack = pack.unwrap_or_else(|| Pack::detect(manuscript));
     let (style, citations, mut issues) = references::check(manuscript, pack);
     issues.extend(figures::check(manuscript));
+    for issue in &mut issues {
+        if matches!(
+            issue.kind,
+            Kind::MissingReference | Kind::CitationOrder | Kind::FigureMissing
+        ) {
+            issue.around = manuscript.sentence(issue.at, &issue.excerpt);
+        }
+    }
     issues.sort_by_key(|issue| (issue.at.line, issue.kind));
     Report {
         pack,

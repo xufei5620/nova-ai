@@ -25,7 +25,7 @@ use gpui_kit::{
     prelude::*,
     *,
 };
-use nova_core::tr;
+use nova_core::{Attachment, tr};
 use nova_harness::{Document, Estimate, Paper, Skill as _, Status, Step};
 use nova_research::{Manuscript, Pack, Report};
 
@@ -113,6 +113,8 @@ impl Ask {
 struct Done {
     name: String,
     finished: Finished,
+    /// 收进了哪个对话。
+    chat: (String, Drawn),
     light: String,
     explanation: Entity<TextViewState>,
     receipt: Entity<TextViewState>,
@@ -148,7 +150,19 @@ enum Screen {
     Figure(Entity<FigureForm>),
 }
 
-impl EventEmitter<Drawn> for ResearchView {}
+/// 做好的东西放进一个对话，以后能找到，也能接着问。
+pub enum Made {
+    /// 画好的图，马上打开。
+    Figure(Drawn),
+    /// 论文讲解。做完先收进左边的列表，用户点了“接着提问”才打开。
+    Paper {
+        id: String,
+        drawn: Drawn,
+        open: bool,
+    },
+}
+
+impl EventEmitter<Made> for ResearchView {}
 
 pub struct ResearchView {
     models: SharedModels,
@@ -210,9 +224,14 @@ impl ResearchView {
         self.screen = Screen::Reading("a.pdf".into());
     }
 
-    /// 写好了但还没保存，关掉就没有了。
-    pub fn has_unsaved(&self) -> bool {
-        matches!(&self.screen, Screen::Done(done) if done.saved.is_none())
+    /// 回到开头。正在做的和填到一半的留着。
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.screen,
+            Screen::Done(_) | Screen::Checked(_) | Screen::Failed(_) | Screen::Ask(_)
+        ) {
+            self.show(Screen::Home, cx);
+        }
     }
 
     fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
@@ -228,7 +247,7 @@ impl ResearchView {
         cx.subscribe(&form, |this, _, event, cx| match event {
             FormEvent::Drawn(drawn) => {
                 this.show(Screen::Home, cx);
-                cx.emit(drawn.clone());
+                cx.emit(Made::Figure(drawn.clone()));
             }
         })
         .detach();
@@ -404,6 +423,7 @@ impl ResearchView {
             return;
         };
         let name = ask.name.clone();
+        let paper = paper::attachment(&ask.name, &ask.document);
         let (mut updates, stopped) = paper::start(
             ask.document.clone(),
             ask.choices[ask.writer].clone(),
@@ -422,10 +442,10 @@ impl ResearchView {
             let mut finished = false;
             while let Some(update) = updates.next().await {
                 finished |= matches!(update, Update::Done(_));
-                let name = name.clone();
+                let (name, paper) = (name.clone(), paper.clone());
                 let current = this.update(cx, |this, cx| {
                     if this.turn == turn {
-                        this.progress(name, update, cx);
+                        this.progress(name, paper, update, cx);
                     }
                     this.turn == turn
                 });
@@ -453,7 +473,13 @@ impl ResearchView {
         self.show(Screen::Home, cx);
     }
 
-    fn progress(&mut self, name: String, update: Update, cx: &mut Context<Self>) {
+    fn progress(
+        &mut self,
+        name: String,
+        paper: Attachment,
+        update: Update,
+        cx: &mut Context<Self>,
+    ) {
         match update {
             Update::Step(next) => {
                 if let Screen::Running { step, .. } = &mut self.screen {
@@ -463,12 +489,20 @@ impl ResearchView {
             }
             Update::Done(Ok(finished)) => {
                 let (light, rest) = split_light(&finished.receipt);
+                let chat = paper::chat(&finished, paper);
+                let id = uuid::Uuid::new_v4().to_string();
+                cx.emit(Made::Paper {
+                    id: id.clone(),
+                    drawn: chat.clone(),
+                    open: false,
+                });
                 let done = Done {
                     name,
                     light,
                     explanation: cx.new(|cx| TextViewState::markdown(&finished.explanation, cx)),
                     receipt: cx.new(|cx| TextViewState::markdown(&rest, cx)),
                     finished,
+                    chat: (id, chat),
                     saved: None,
                 };
                 self.show(Screen::Done(Box::new(done)), cx);
@@ -818,6 +852,25 @@ impl ResearchView {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .child(
+                        Button::new("research-ask")
+                            .primary()
+                            .label(tr("接着提问", "Ask about it"))
+                            .tooltip(tr(
+                                "讲解已收进左边的列表，打开就能接着问",
+                                "It is in the list on the left. Open it to ask more",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Screen::Done(done) = &this.screen {
+                                    let (id, drawn) = done.chat.clone();
+                                    cx.emit(Made::Paper {
+                                        id,
+                                        drawn,
+                                        open: true,
+                                    });
+                                }
+                            })),
+                    )
                     .child(
                         Button::new("research-save")
                             .label(tr("保存讲解和验收单", "Save both as files"))

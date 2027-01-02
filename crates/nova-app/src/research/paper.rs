@@ -9,14 +9,14 @@ use std::{
 };
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
-use nova_core::tr;
+use nova_core::{Attachment, AttachmentContent, DocumentKind, Message, tr};
 use nova_harness::{
     Checker, Document, Estimate, HttpWorker, Paper, Price, QuoteChecker, Reply, SecondOpinion,
     Status, Step, Task, Worker,
 };
 use nova_providers::ProviderConfig;
 
-use super::prices;
+use super::{Drawn, prices};
 use crate::model::{Models, Provider};
 
 /// 可以用来讲解或核对的一个模型：设置里每家当前选的那个。
@@ -129,6 +129,42 @@ pub struct Finished {
     pub status: Status,
     pub explanation: String,
     pub receipt: String,
+}
+
+/// 论文的全文，跟着对话走，接着提问时模型还能查。
+pub fn attachment(name: &str, document: &Document) -> Attachment {
+    let pages = document.pages.iter();
+    let text = pages.map(|page| format!("{}\n{}\n", page_heading(page.number), page.text));
+    Attachment {
+        name: name.into(),
+        content: AttachmentContent::Document(Arc::new(nova_core::Document {
+            kind: DocumentKind::Pdf,
+            text: text.collect(),
+            count: document.pages.len() as u32,
+            recognized: 0,
+            images: Vec::new(),
+            notice: None,
+        })),
+    }
+}
+
+fn page_heading(number: usize) -> String {
+    tr("[第 {} 页]", "[Page {}]").replace("{}", &number.to_string())
+}
+
+/// 讲解写成一问一答，放进新对话。
+pub fn chat(finished: &Finished, paper: Attachment) -> Drawn {
+    let first = finished.explanation.lines().next().unwrap_or_default();
+    let title = first.trim_start_matches('#').trim();
+    let request = Message {
+        attachments: vec![paper],
+        ..Message::user(tr("讲讲这篇论文", "Explain this paper"))
+    };
+    Drawn {
+        title: title.chars().take(30).collect(),
+        request,
+        reply: Message::assistant(format!("{}\n\n{}", finished.explanation, finished.receipt)),
+    }
 }
 
 pub enum Update {

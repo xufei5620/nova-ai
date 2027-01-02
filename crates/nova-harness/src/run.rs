@@ -197,7 +197,7 @@ impl Outcome {
 pub enum Status {
     /// 该查的都查了，没发现问题。不等于一定没有问题。
     Clear,
-    /// 都查了，但有的地方两家说法不同。
+    /// 都查了，但有的地方讲解和核对说法不同。
     Disputed,
     /// 有该查的没查成，不能当作查过。
     Incomplete,

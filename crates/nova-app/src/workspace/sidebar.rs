@@ -1060,6 +1060,10 @@ impl Workspace {
             .tooltip(tr("科研", "Research"))
             .selected(self.page == Page::Research)
             .on_click(cx.listener(|this, _, _, cx| {
+                // 已经在这一页时，再点一次回到开头；正在做的和没保存的留着。
+                if this.page == Page::Research {
+                    this.research.update(cx, |view, cx| view.close(cx));
+                }
                 this.page = Page::Research;
                 cx.notify();
             }));

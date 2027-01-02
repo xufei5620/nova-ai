@@ -172,6 +172,7 @@ fn by_number(manuscript: &Manuscript, cited: &[Numbered], pack: Pack, issues: &m
     for reference in references {
         if reference.number != Some(expected) {
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::Numbering,
                 at: reference.at,
                 excerpt: entry(reference),
@@ -196,6 +197,7 @@ fn by_number(manuscript: &Manuscript, cited: &[Numbered], pack: Pack, issues: &m
     for (number, citation) in &first {
         if !listed.contains(number) && *number <= far {
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::MissingReference,
                 at: citation.at,
                 excerpt: citation.text.clone(),
@@ -211,6 +213,7 @@ fn by_number(manuscript: &Manuscript, cited: &[Numbered], pack: Pack, issues: &m
                 .is_some_and(|number| !first.contains_key(&number))
             {
                 issues.push(Issue {
+                    around: String::new(),
                     kind: Kind::Uncited,
                     at: reference.at,
                     excerpt: entry(reference),
@@ -228,6 +231,7 @@ fn by_number(manuscript: &Manuscript, cited: &[Numbered], pack: Pack, issues: &m
         if let Some((index, number)) = wrong {
             let citation = first[number];
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::CitationOrder,
                 at: citation.at,
                 excerpt: citation.text.clone(),
@@ -273,6 +277,7 @@ fn by_label(manuscript: &Manuscript, cited: &[(Where, String, String)], issues: 
     for (at, text, label) in cited {
         if !listed.contains(label.as_str()) && reported.insert(label) {
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::MissingReference,
                 at: *at,
                 excerpt: text.clone(),
@@ -287,6 +292,7 @@ fn by_label(manuscript: &Manuscript, cited: &[(Where, String, String)], issues: 
             .is_some_and(|label| !used.contains(label))
         {
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::Uncited,
                 at: reference.at,
                 excerpt: entry(reference),
@@ -394,6 +400,7 @@ fn by_name(manuscript: &Manuscript, cited: &[Named], issues: &mut Vec<Issue>) {
         let key = format!("{:?}{}", citation.author, citation.year);
         if !matched && reported.insert(key) {
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::MissingReference,
                 at: citation.at,
                 excerpt: citation.text.clone(),
@@ -407,6 +414,7 @@ fn by_name(manuscript: &Manuscript, cited: &[Named], issues: &mut Vec<Issue>) {
     for (reference, used) in references.iter().zip(used) {
         if !used {
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::Uncited,
                 at: reference.at,
                 excerpt: entry(reference),
@@ -455,6 +463,7 @@ fn each_entry(references: &[Reference], pack: Pack, issues: &mut Vec<Issue>) {
     for reference in references {
         let mut push = |kind| {
             issues.push(Issue {
+                around: String::new(),
                 kind,
                 at: reference.at,
                 excerpt: entry(reference),
@@ -502,6 +511,7 @@ fn duplicates(references: &[Reference], issues: &mut Vec<Issue>) {
         }
         if let Some(other) = earlier {
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::Duplicate,
                 at: reference.at,
                 excerpt: entry(reference),

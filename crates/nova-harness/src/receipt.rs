@@ -93,8 +93,8 @@ impl Outcome {
                 "🟢 Checked, and no problems were found",
             ),
             Status::Disputed => tr(
-                "🟡 查完了，有的地方两家说法不同，要你看一眼",
-                "🟡 Checked, but the two AIs disagree on some points",
+                "🟡 查完了，有的地方讲解和核对说法不同，要你看一眼",
+                "🟡 Checked, but the check disagrees on some points",
             ),
             Status::Incomplete => tr(
                 "⚪ 没有查完，先别当作都对",
@@ -162,8 +162,8 @@ impl Outcome {
         if self.disputes() > 0 {
             look.push(
                 tr(
-                    "{n} 条两家说法不同，讲解里标了 ⚠",
-                    "The two AIs disagree on {n} points, marked ⚠",
+                    "{n} 条讲解和核对说法不同，讲解里标了 ⚠",
+                    "The check disagrees on {n} points, marked ⚠",
                 )
                 .replace("{n}", &self.disputes().to_string()),
             );
@@ -225,6 +225,18 @@ impl Outcome {
         if !self.changes.is_empty() {
             let _ = writeln!(out, "\n## {}\n", tr("改过的地方", "Changes"));
             for change in &self.changes {
+                // 说法没变，只是换了能找到的引文。
+                if change.after.as_deref() == Some(change.before.as_str()) {
+                    let _ = writeln!(
+                        out,
+                        "- {}: {}\n  - {}: {}",
+                        tr("说法没变，换了引文", "Same point, new quote"),
+                        change.before,
+                        tr("原因", "Why"),
+                        change.reason
+                    );
+                    continue;
+                }
                 let after = change.after.as_deref().unwrap_or(tr("去掉了", "Removed"));
                 let _ = writeln!(
                     out,

@@ -115,6 +115,7 @@ pub(crate) fn check(manuscript: &Manuscript) -> Vec<Issue> {
         let previous = last.insert((label.0, label.1), label.2).unwrap_or(0);
         if label.2 != previous + 1 {
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::FigureNumbering,
                 at: *at,
                 excerpt: text.clone(),
@@ -130,6 +131,7 @@ pub(crate) fn check(manuscript: &Manuscript) -> Vec<Issue> {
     for (label, at, text) in &captions {
         if !mentioned.contains(label) {
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::FigureNotMentioned,
                 at: *at,
                 excerpt: text.clone(),
@@ -142,6 +144,7 @@ pub(crate) fn check(manuscript: &Manuscript) -> Vec<Issue> {
     for (label, at, text) in &mentions {
         if kinds.contains(&label.0) && !seen.contains(label) && reported.insert(*label) {
             issues.push(Issue {
+                around: String::new(),
                 kind: Kind::FigureMissing,
                 at: *at,
                 excerpt: text.clone(),

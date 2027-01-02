@@ -34,7 +34,7 @@ use crate::{
     messages_view::MessagesView,
     model::{Provider, SharedModels},
     model_menu::ModelMenu,
-    research::{Drawn, ResearchView},
+    research::{Drawn, Made, ResearchView},
     settings_view::{SettingsEvent, SettingsView},
     side_panel::{self, SideChats},
     studio::{Studio, StudioEvent, Works, WorksEvent, title_of},
@@ -340,7 +340,6 @@ impl Workspace {
                 .into_iter()
                 .any(|studio| studio.read(cx).has_draft(cx))
             || self.teams.values().any(|team| team.read(cx).has_draft(cx))
-            || self.research.read(cx).has_unsaved()
             || self.bots_view.read(cx).has_unsaved(cx)
     }
 
@@ -351,11 +350,6 @@ impl Workspace {
             tr(
                 "论文还没处理完。现在关掉会停下来，已经用掉的额度不会退回。",
                 "The paper is still being processed. Closing now stops it, and credit already used is not returned.",
-            )
-        } else if research.has_unsaved() {
-            tr(
-                "写好的论文讲解还没保存，关掉就没有了。",
-                "The paper explanation has not been saved and will be lost.",
             )
         } else if self.bots_view.read(cx).has_unsaved(cx) {
             tr(
@@ -1168,12 +1162,34 @@ impl Workspace {
     fn show_drawn(
         &mut self,
         _: &Entity<ResearchView>,
-        drawn: &Drawn,
+        made: &Made,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        match made {
+            Made::Figure(drawn) => {
+                let id = uuid::Uuid::new_v4().to_string();
+                let messages = self.keep_made(id.clone(), drawn, cx);
+                self.show_chat(id.clone(), messages, window, cx);
+                self.chats[&id].update(cx, |chat, cx| chat.open_figure(1, 0, window, cx));
+            }
+            Made::Paper { id, drawn, open } => {
+                // 删掉了又点“接着提问”，就再放回来。
+                if !self.sessions.iter().any(|session| session.id == *id) {
+                    self.keep_made(id.clone(), drawn, cx);
+                }
+                if *open {
+                    self.open_session(id.clone(), window, cx);
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// 把做好的一问一答存成新对话，放在列表最上面。
+    fn keep_made(&mut self, id: String, drawn: &Drawn, cx: &mut Context<Self>) -> Vec<Message> {
         let session = SessionSummary {
-            id: uuid::Uuid::new_v4().to_string(),
+            id,
             title: drawn.title.clone(),
         };
         let messages = vec![drawn.request.clone(), drawn.reply.clone()];
@@ -1196,8 +1212,7 @@ impl Workspace {
         })
         .detach();
         self.move_to_top(&session, cx);
-        self.show_chat(session.id.clone(), messages, window, cx);
-        self.chats[&session.id].update(cx, |chat, cx| chat.open_figure(1, 0, window, cx));
+        messages
     }
 
     fn activate(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {

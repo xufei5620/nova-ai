@@ -304,3 +304,15 @@ fn a_single_reference_counts_and_an_unreadable_list_is_explained() {
     let text = report.to_markdown();
     assert!(text.contains("没认出下面的条目") || text.contains("no entries were recognised"));
 }
+
+/// “第 4 行”在 Word 里看不到，所以把整句话写出来。
+#[test]
+fn shows_the_sentence_around_a_citation() {
+    let text = "一、引言\n前人做过调查[1]。另有研究得出相反的结论[5]，但样本很小。本文重新检验[2]。\n参考文献\n[1] 王一. 甲[J]. 乙, 2020, 1(1): 1-2.\n[2] 李二. 丙[J]. 丁, 2021, 1(1): 3-4.\n";
+    let report = check(&Manuscript::from_text(text), None);
+    let missing = report.issues.iter();
+    let missing = missing.filter(|issue| issue.kind == Kind::MissingReference);
+    let around: Vec<_> = missing.map(|issue| issue.around.as_str()).collect();
+    assert_eq!(around, ["另有研究得出相反的结论[5]，但样本很小。"]);
+    assert!(report.to_markdown().contains("- “另有研究"));
+}

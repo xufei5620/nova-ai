@@ -81,6 +81,8 @@ pub struct Issue {
     pub at: Where,
     /// 稿子里的原文，让用户认得出是哪一处。
     pub excerpt: String,
+    /// 这一处所在的那句话。原文本身太短、认不出在哪时才有。
+    pub around: String,
     /// 补充说明，可以为空。
     pub detail: String,
 }
@@ -164,7 +166,12 @@ impl Report {
                     Some(page) => format!("{} {page}", tr("第", "p.")) + tr(" 页", ""),
                     None => format!("{} {}", tr("第", "line"), issue.at.line) + tr(" 行", ""),
                 };
-                let _ = write!(out, "- {place}：{}", issue.excerpt);
+                // 第几行在 Word 里看不到，有整句话时就不用它。
+                let _ = match (issue.around.as_str(), issue.at.page) {
+                    ("", _) => write!(out, "- {place}：{}", issue.excerpt),
+                    (around, Some(_)) => write!(out, "- {place}：“{around}”"),
+                    (around, None) => write!(out, "- “{around}”"),
+                };
                 if !issue.detail.is_empty() {
                     let _ = write!(out, "（{}）", issue.detail);
                 }
