@@ -11,6 +11,7 @@ mod language;
 mod model;
 mod model_menu;
 mod reply_text;
+mod research;
 mod settings_view;
 mod side_panel;
 mod theme;

@@ -453,7 +453,7 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .justify_start()
-                    .selected(!self.show_settings && id == self.active)
+                    .selected(!self.show_settings && !self.show_research && id == self.active)
                     // 名字太长显示不全时，停一下能看到全名。
                     .when(title.chars().count() > 12, |this| {
                         this.tooltip(title.clone())
@@ -900,8 +900,17 @@ impl Workspace {
         let create = Button::new("new-chat")
             .ghost()
             .tooltip(tr("新建", "New"))
-            .selected(fresh && !self.show_settings)
+            .selected(fresh && !self.show_settings && !self.show_research)
             .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)));
+        let research = Button::new("research")
+            .ghost()
+            .tooltip(tr("科研", "Research"))
+            .selected(self.show_research && !self.show_settings)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_research = true;
+                this.show_settings = false;
+                cx.notify();
+            }));
         let frame = div()
             .flex_none()
             .h_full()
@@ -925,6 +934,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| this.set_collapsed(false, cx))),
                 )
                 .child(create.icon(Lucide::SquarePen))
+                .child(research.icon(Lucide::FlaskConical))
                 .children(waiting.map(|id| {
                     Button::new("waiting")
                         .warning()
@@ -1087,6 +1097,10 @@ impl Workspace {
                     .w_full()
                     .child(entry(Icon::new(Lucide::SquarePen), tr("新建", "New"))),
             )
+            .child(research.w_full().child(entry(
+                Icon::new(Lucide::FlaskConical),
+                tr("科研", "Research"),
+            )))
             .children(self.sidebar.searching.then(|| {
                 Input::new(&self.search)
                     .id("search")

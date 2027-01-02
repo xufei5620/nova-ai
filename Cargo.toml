@@ -13,8 +13,10 @@ gpui-kit = "=1.2.0"
 nova-agents = { path = "crates/nova-agents" }
 nova-core = { path = "crates/nova-core" }
 nova-documents = { path = "crates/nova-documents" }
+nova-harness = { path = "crates/nova-harness" }
 nova-ocr = { path = "crates/nova-ocr" }
 nova-providers = { path = "crates/nova-providers" }
+nova-research = { path = "crates/nova-research" }
 nova-store = { path = "crates/nova-store" }
 nova-update = { path = "crates/nova-update" }
 

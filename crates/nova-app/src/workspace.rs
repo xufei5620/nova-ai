@@ -28,6 +28,7 @@ use crate::{
     composer::{folder_project, is_folder},
     model::SharedModels,
     model_menu::ModelMenu,
+    research::ResearchView,
     settings_view::{SettingsEvent, SettingsView},
     side_panel::{self, SideChats},
     update::{self, UpdatesEvent},
@@ -55,6 +56,9 @@ pub struct Workspace {
     settings: Entity<SettingsView>,
     models: SharedModels,
     show_settings: bool,
+    research: Entity<ResearchView>,
+    /// 正在看“科研”页面。设置页盖在它上面。
+    show_research: bool,
     sidebar: Sidebar,
     /// 从项目里新建、还没发过消息的会话，和它们的项目。
     planned: HashMap<String, String>,
@@ -106,6 +110,7 @@ impl Workspace {
             })
             .detach();
         }
+        let research = cx.new(|_| ResearchView::new(models.clone()));
         let mut this = Self {
             search,
             found: None,
@@ -120,6 +125,8 @@ impl Workspace {
             settings,
             models,
             show_settings: false,
+            research,
+            show_research: false,
             sidebar: Sidebar::default(),
             planned: HashMap::new(),
             notice: notice.map(Into::into),
@@ -677,6 +684,7 @@ impl Workspace {
     fn activate(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.active = id;
         self.show_settings = false;
+        self.show_research = false;
         self.focus_chat(window, cx);
         cx.notify();
     }
@@ -840,6 +848,7 @@ impl Render for Workspace {
         let sidebar = self.render_sidebar(cx);
         let content = match (self.chats.get(&self.active), self.agents.get(&self.active)) {
             _ if self.show_settings => self.settings.clone().into_any_element(),
+            _ if self.show_research => self.research.clone().into_any_element(),
             (Some(chat), _) => chat.clone().into_any_element(),
             (None, Some(agent)) => agent.clone().into_any_element(),
             (None, None) => self.settings.clone().into_any_element(),
