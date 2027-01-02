@@ -35,8 +35,8 @@ pub fn prepare(
         return Err(Error::Unsupported);
     };
     drop(program);
-    // Claude 搬过数据文件夹时在第一个位置，平时在应用包自己的位置。
-    let moved = machine.local.join("Claude-Data");
+    // Claude 第一次打开时在第一个位置建数据文件夹；应用包自己的位置已经有的，就一直用那里。
+    let moved = machine.local.join("Claude-Data").join(CLAUDE_FAMILY);
     let data = match moved.is_dir() {
         true => moved,
         false => machine

@@ -23,11 +23,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tool: [chatgpt, codex, claude-desktop, claude, deepseek, workbuddy, grok, antigravity, agy]
-        from: [bucket, official]
-        exclude:
-          - { tool: deepseek, from: bucket }
-          - { tool: workbuddy, from: bucket }
+        tool: [codex, claude-desktop, claude, deepseek, grok, antigravity, agy]
+        from: [official]
     steps:
       - uses: actions/download-artifact@v4
         with: { name: tools }
@@ -41,14 +38,23 @@ jobs:
             $text = $text.Replace('%', '%25').Replace("`r", '').Replace("`n", '%0A')
             Write-Output "::notice title=$tool ${{ matrix.from }} $title::$text"
           }
-          Say latest (.\tools.exe latest $tool 2>&1)
-          $time = Measure-Command { $script:out = .\tools.exe install $tool 2>&1 }
-          Say "install $([int]$time.TotalSeconds)s exit $LASTEXITCODE" $out
-          Say again (.\tools.exe install $tool 2>&1)
-          Say open (.\tools.exe open $tool 2>&1)
+          Say install (.\tools.exe install $tool 2>&1)
+          if ($tool -eq 'deepseek') {
+            Say app-update (Get-Content "$env:LOCALAPPDATA\Programs\DeepSeek Harness\resources\app-update.yml" 2>&1)
+            Say feeds ('stable', 'latest', 'rc', 'beta', 'alpha', 'nightly' | ForEach-Object { "## $_ " + (curl.exe -sS -w ' %{http_code}' "https://download.deepseek.com/dsh-desk/feeds/win-x64/$_.yml" 2>&1 | Out-String) })
+          }
+          Say versions (.\tools.exe status 2>&1 | Select-String -Pattern 'Some|None|: -' | Select-Object -First 24)
+          # 打开的程序会占住输出，所以不接它的输出，只看窗口。
+          Start-Process .\tools.exe -ArgumentList open, $tool
           Start-Sleep 15
           Say processes (Get-Process | Where-Object Path -Match 'WindowsApps|AppData|Program Files\\(Claude|DeepSeek|WorkBuddy|Antigravity)|\.local|\.grok' | Select-Object Name, MainWindowTitle, Path -Unique | Format-List)
           if ($tool -eq 'claude-desktop') {
             Say data (Get-ChildItem "$env:LOCALAPPDATA\Packages\Claude_*\LocalCache\Roaming\Claude", "$env:LOCALAPPDATA\Claude-Data", "$env:APPDATA\Claude" -Recurse -Depth 4 -ErrorAction Ignore | Where-Object FullName -Match 'vm_bundles|claude-code|config' | ForEach-Object { "$($_.Length) $($_.FullName)" })
+          }
+          if ($tool -eq 'claude-desktop') {
+            Remove-Item Env:NOVA_TOOLS_NO_BUCKET
+            $time = Measure-Command { $script:out = .\tools.exe install $tool 2>&1 }
+            Say "prepare $([int]$time.TotalSeconds)s" $out
+            Say moved (Get-ChildItem "$env:LOCALAPPDATA\Claude-Data", "$env:LOCALAPPDATA\Packages\Claude_*\LocalCache" -Recurse -Depth 5 -ErrorAction Ignore | Where-Object FullName -Match 'vm_bundles|claude-code' | ForEach-Object { "$($_.Length) $($_.FullName)" })
           }
           exit 0
