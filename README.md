@@ -8,7 +8,8 @@
 - 填好密钥后自动列出它可以使用的聊天模型，查不到时可以手动填写。
 - 流式回复、停止、重新生成、编辑后重发，可以展开思考过程。
 - 画图：在输入框点“画图”，按文字描述生成图片，可以选模型和形状，保存或复制图片。需要接口提供画图模型。
-- 添加图片和文本文件：点“+”选择、拖进窗口，或直接粘贴截图。
+- 添加图片、文本、PDF、Word、Excel 和 PPT 文件：点“+”选择、拖进窗口，或直接粘贴截图。文档在本机读出文字，不需要安装 Office；扫描件和图片里的字也在本机识别（纯 Rust，不联网），哪个模型都能用。
+- 长文件整份读完：模型按问题在全文里查找、翻页，表格由本机对全部行筛选和计算。旧版 `.doc`、`.ppt` 还不能读。
 - 让 Claude Code、Codex、Grok Build 或 DeepSeek 在选定的文件夹里干活：默认每次改文件、运行命令前都要你批准，改动可以按文件查看、撤销、逐行批注。
 - 右侧栏不分是哪家 AI，样子都一样：进度、改动、文件、终端、网页，还有不打断主对话的侧边聊天。网页在 Windows 上用系统自带的 WebView2 显示。
 - 会话保存在本机，可以搜索、重命名和删除。
@@ -74,7 +75,9 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 ## 结构
 
 - `crates/nova-core`：会话状态和后端接口，不依赖界面。
-- `crates/nova-providers`：模型接口。
+- `crates/nova-documents`：读出 PDF、Office、CSV 和长文本里的文字。
+- `crates/nova-ocr`：识别图片里的文字，模型来源见 `crates/nova-ocr/models/README.md`。
+- `crates/nova-providers`：模型接口，以及模型查文件、算表格用的工具。
 - `crates/nova-agents`：连接 Claude Code、Codex、Grok Build 和 DeepSeek，记录文件快照。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-tools`：安装、打开独立的 AI 工具，切换它们的官方账号和 Nova。还没有接到界面上。

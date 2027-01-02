@@ -596,18 +596,14 @@ impl ToolsView {
             Some(Ok(status)) => Some(status.mode),
             _ => None,
         };
+        // Nova 账号上线后在这里加上 Nova。
         let options = [
-            (Mode::Nova, "Nova", None),
             (
                 Mode::Official,
                 tr("官方账号", "Official account"),
-                Some(Choice::Official),
+                Choice::Official,
             ),
-            (
-                Mode::Keep,
-                tr("保持原样", "Leave as is"),
-                Some(Choice::Keep),
-            ),
+            (Mode::Keep, tr("保持原样", "Leave as is"), Choice::Keep),
         ];
         div()
             .flex()
@@ -622,23 +618,17 @@ impl ToolsView {
             )
             .children(options.map(|(mode, label, choice)| {
                 let id = SharedString::from(format!("{settings:?}-{mode:?}"));
-                let button = Button::new(id)
+                Button::new(id)
                     .ghost()
                     .small()
                     .label(label)
                     .selected(current == Some(mode))
-                    .disabled(choice.is_none() || self.switching.is_some());
-                match choice {
-                    Some(choice) => {
-                        button.on_click(cx.listener(move |this, _, _, cx| {
+                    .disabled(self.switching.is_some())
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| {
                             this.switch(settings, choice.clone(), cx)
-                        }))
-                    }
-                    None => button.tooltip(tr(
-                        "等 Nova 账号功能上线后可以选",
-                        "Available once Nova accounts are ready",
-                    )),
-                }
+                        }),
+                    )
             }))
     }
 

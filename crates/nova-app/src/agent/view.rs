@@ -49,7 +49,7 @@ use super::{
     steps,
 };
 use crate::{
-    attachments::{ImageCache, Source, from_clipboard},
+    attachments::{ImageCache, Source, from_clipboard, read_image, to_file},
     composer::{
         PlaceChoice, Worker, composer, folder_project, place_picker, send_button, stop_button,
         worker_picker,
@@ -113,6 +113,8 @@ pub enum AgentEventKind {
     SwitchToChat {
         text: String,
         attachments: Vec<Attachment>,
+        /// 还没读取的文件。
+        files: Vec<PathBuf>,
     },
     /// 开始之后改由另一个接着做：在同一个文件夹开新会话，说明先放进输入框。
     HandOff {
@@ -149,11 +151,9 @@ enum Attached {
 impl Attached {
     /// 在后台线程上调用。能当图片看的读进来，其余只记位置。
     fn from_path(path: PathBuf) -> Self {
-        match Source::File(path.clone()).load() {
-            Ok(attachment) if matches!(attachment.content, AttachmentContent::Image(..)) => {
-                Self::Content(attachment)
-            }
-            _ => Self::File(path),
+        match read_image(&path) {
+            Some(image) => Self::Content(image),
+            None => Self::File(path),
         }
     }
 
@@ -481,7 +481,11 @@ impl AgentView {
             input.set_value(text, window, cx);
             input.set_selected_range(end..end, cx);
         });
-        self.attached = attachments.into_iter().map(Attached::Content).collect();
+        let attached = attachments.into_iter().map(|item| match to_file(&item) {
+            Some(path) => Attached::File(path),
+            None => Attached::Content(item),
+        });
+        self.attached = attached.collect();
         cx.notify();
     }
 
@@ -667,21 +671,26 @@ impl AgentView {
             Worker::Chat if self.started() => cx.emit(AgentEventKind::SwitchToChat {
                 text: self.hand_off_text(cx),
                 attachments: Vec::new(),
+                files: Vec::new(),
             }),
             Worker::Agent(kind) => self.set_kind(kind, cx),
             Worker::Chat => {
                 let text = self.input.read(cx).value().to_string();
-                let attachments = std::mem::take(&mut self.attached)
-                    .into_iter()
-                    .filter_map(|item| match item {
-                        Attached::Content(attachment) => Some(attachment),
-                        // 聊天看不到电脑上的文件，能读成文字的带过去。
-                        Attached::File(path) => Source::File(path).load().ok(),
-                    })
-                    .collect();
+                let (mut attachments, mut files) = (Vec::new(), Vec::new());
+                for item in std::mem::take(&mut self.attached) {
+                    match item {
+                        Attached::Content(attachment) => attachments.push(attachment),
+                        // 聊天看不到电脑上的文件，由聊天重新读取。
+                        Attached::File(path) => files.push(path),
+                    }
+                }
                 self.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
-                cx.emit(AgentEventKind::SwitchToChat { text, attachments });
+                cx.emit(AgentEventKind::SwitchToChat {
+                    text,
+                    attachments,
+                    files,
+                });
             }
         }
     }
@@ -869,7 +878,7 @@ impl AgentView {
                 .background_spawn(async move {
                     let load = |source| match source {
                         Source::File(path) => Ok(Attached::from_path(path)),
-                        pasted => pasted.load().map(Attached::Content),
+                        pasted => pasted.load(Default::default()).map(Attached::Content),
                     };
                     sources.into_iter().map(load).collect::<Vec<_>>()
                 })
@@ -3724,8 +3733,8 @@ mod tests {
         let seen = sent.clone();
         let _subscription = cx.update(|cx| {
             cx.subscribe(&f.view, move |_, event, _| {
-                if let AgentEventKind::SwitchToChat { text, attachments } = event {
-                    *seen.borrow_mut() = Some((text.clone(), attachments.len()));
+                if let AgentEventKind::SwitchToChat { text, files, .. } = event {
+                    *seen.borrow_mut() = Some((text.clone(), files.len()));
                 }
             })
         });

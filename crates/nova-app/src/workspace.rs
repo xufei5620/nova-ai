@@ -543,6 +543,7 @@ impl Workspace {
         &mut self,
         text: String,
         attachments: Vec<Attachment>,
+        files: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -550,8 +551,10 @@ impl Workspace {
         let project = self.planned.remove(&self.active);
         let project = project.filter(|key| !Path::new(key).is_absolute());
         self.new_chat(window, cx);
-        self.chats[&self.active]
-            .update(cx, |chat, cx| chat.set_draft(text, attachments, window, cx));
+        self.chats[&self.active].update(cx, |chat, cx| {
+            chat.set_draft(text, attachments, window, cx);
+            chat.add_files(files, cx);
+        });
         self.plan_project(project, cx);
     }
 
@@ -607,8 +610,13 @@ impl Workspace {
     ) {
         match event {
             AgentEventKind::Sent(session) => self.move_to_top(session, cx),
-            AgentEventKind::SwitchToChat { text, attachments } => {
-                self.switch_to_chat(text.clone(), attachments.clone(), window, cx)
+            AgentEventKind::SwitchToChat {
+                text,
+                attachments,
+                files,
+            } => {
+                let (attachments, files) = (attachments.clone(), files.clone());
+                self.switch_to_chat(text.clone(), attachments, files, window, cx)
             }
             AgentEventKind::HandOff { kind, folder, text } => {
                 // 原来的会话不动，在同一个文件夹里开新的。

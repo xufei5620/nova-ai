@@ -237,7 +237,7 @@ mod tests {
         };
         match &image.content {
             AttachmentContent::Image(_, data) => data,
-            AttachmentContent::Text(_) => panic!("不是图片"),
+            _ => panic!("不是图片"),
         }
     }
 

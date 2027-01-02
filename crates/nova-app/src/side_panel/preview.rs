@@ -96,13 +96,15 @@ fn read(path: &Path) -> Loaded {
             Loaded::Image(Arc::new(Image::from_bytes(format, data.to_vec())))
         }
         Err(AttachmentError::TooLarge) => too_large(),
-        Err(AttachmentError::Unsupported) => Loaded::Unavailable(
-            tr(
-                "这种文件不能在这里看。",
-                "This kind of file cannot be shown here.",
+        Ok(AttachmentContent::Document(_)) | Err(AttachmentError::Unsupported) => {
+            Loaded::Unavailable(
+                tr(
+                    "这种文件不能在这里看。",
+                    "This kind of file cannot be shown here.",
+                )
+                .into(),
             )
-            .into(),
-        ),
+        }
     }
 }
 
