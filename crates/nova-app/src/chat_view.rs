@@ -26,8 +26,8 @@ use gpui_kit::{
 use nova_agents::AgentKind;
 use nova_bots::{Ability, BOT_CARD, Bot, CHECK_CARD, CONNECT_CARD, Draft, MAIL_CARD, QUOTES_CARD};
 use nova_core::{
-    Attachment, AttachmentContent, Backend, ChatSession, Message, MessageStatus, Note, NoteKind,
-    Picture, Role, SessionEvent, Shape, tr,
+    Attachment, AttachmentContent, Backend, ChatSession, Drawing, Message, MessageStatus, Note,
+    NoteKind, Picture, Role, SessionEvent, tr,
 };
 use nova_documents::Control;
 use nova_store::{Project, SessionSummary, Store};
@@ -42,7 +42,7 @@ use crate::{
         worker_picker,
     },
     draft,
-    draw_request::wants_picture,
+    draw_request::{wants_change, wants_picture},
     figure_view::{FigureEvent, FigureView},
     figures::{self, Figures},
     handoff,
@@ -367,7 +367,9 @@ impl ChatView {
             message.role == Role::Assistant
                 && contents.any(|content| !matches!(content, AttachmentContent::Image(..)))
         });
-        wants_picture(text)
+        let change =
+            || last.is_some_and(has_drawing) && wants_change(text) && self.backend.can_rework();
+        (wants_picture(text) || change())
             && self.bot.is_none()
             && self.aside.is_none()
             && self.attachments.is_empty()
@@ -742,7 +744,7 @@ impl ChatView {
         let history = self.session.messages();
         let history = &history[..history.len() - 1];
         let prompt = history.last().filter(|_| draw);
-        let drawn = prompt.and_then(|message| self.backend.draw(&message.text, Shape::Auto));
+        let drawn = prompt.and_then(|_| self.backend.draw(drawing(history)?));
         let mut events = match (drawn, &self.aside) {
             (Some(drawn), _) => drawn,
             (None, Some(recap)) => {
@@ -1704,6 +1706,25 @@ impl Relay<'_> {
 }
 
 /// 回复里有模型画的图。用户消息里的图片是附件，不算。
+/// 最后一句话要画的图。接着刚画好的图说的，就照着那张图改。
+fn drawing(history: &[Message]) -> Option<Drawing> {
+    let (asked, before) = history.split_last()?;
+    let mut drawing = Drawing::new(asked.text.as_str());
+    let last = before.last().filter(|message| has_drawing(message));
+    if let Some(message) = last.filter(|_| wants_change(&asked.text)) {
+        let images = message.attachments.iter().rev();
+        let found = images.filter_map(|attachment| match &attachment.content {
+            AttachmentContent::Image(kind, data) => Some(Picture {
+                kind: *kind,
+                data: data.clone(),
+            }),
+            _ => None,
+        });
+        drawing.pictures = found.take(1).collect();
+    }
+    Some(drawing)
+}
+
 fn has_drawing(message: &Message) -> bool {
     let image =
         |attachment: &Attachment| matches!(attachment.content, AttachmentContent::Image(..));
@@ -1968,8 +1989,8 @@ mod tests {
         AppContext as _, Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _,
     };
     use nova_core::{
-        Attachment, Backend, EventSender, EventStream, Message, MessageStatus, SessionEvent, Shape,
-        event_channel,
+        Attachment, Backend, Drawing, EventSender, EventStream, Message, MessageStatus,
+        SessionEvent, event_channel,
     };
     use nova_store::{SessionSummary, Store};
 
@@ -1989,8 +2010,13 @@ mod tests {
             Some("画图模型".into())
         }
 
-        fn draw(&self, prompt: &str, shape: Shape) -> Option<EventStream> {
-            let request = format!("画 {shape:?}：{prompt}");
+        fn can_rework(&self) -> bool {
+            true
+        }
+
+        fn draw(&self, drawing: Drawing) -> Option<EventStream> {
+            let (pictures, prompt) = (drawing.pictures.len(), drawing.prompt);
+            let request = format!("画 {pictures}：{prompt}");
             Some(self.start(&[Message::user(request)]))
         }
 
@@ -2383,10 +2409,7 @@ trailer<</Size 7/Root 1 0 R>>
             store,
         } = open(Vec::new(), cx);
         type_and_enter(window, "画一只猫", cx);
-        assert_eq!(
-            backend.0.borrow()[0].0,
-            [Message::user("画 Auto：画一只猫")]
-        );
+        assert_eq!(backend.0.borrow()[0].0, [Message::user("画 0：画一只猫")]);
         let image = Attachment::generated(b"\x89PNG\r\n\x1a\n".to_vec()).unwrap();
         backend.emit(SessionEvent::Attachment(image.clone()));
         backend.emit(SessionEvent::Completed);
@@ -2400,11 +2423,21 @@ trailer<</Size 7/Root 1 0 R>>
         };
         assert_eq!(saved(&store), [Message::user("画一只猫"), drawn]);
 
+        // 接着说要怎么改，就照着这张图改。
+        type_and_enter(window, "把背景改成夜晚", cx);
+        assert_eq!(
+            backend.0.borrow().last().unwrap().0,
+            [Message::user("画 1：把背景改成夜晚")]
+        );
+        backend.emit(SessionEvent::Completed);
+        settle(cx);
+        view.update(cx, |view, cx| view.truncate(2, cx));
+
         // 重新生成仍然是画图，说别的则是聊天。
         view.update(cx, |view, cx| view.regenerate(cx));
         assert_eq!(
             backend.0.borrow().last().unwrap().0,
-            [Message::user("画 Auto：画一只猫")]
+            [Message::user("画 0：画一只猫")]
         );
         backend.emit(SessionEvent::Failed("断网".into()));
         settle(cx);

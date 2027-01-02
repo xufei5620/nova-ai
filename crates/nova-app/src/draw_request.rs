@@ -165,11 +165,119 @@ pub fn wants_picture(text: &str) -> bool {
     begins(&DRAW) || (begins(&MAKE) && has(&PICTURES))
 }
 
+/// 对刚画好的图片提的修改，出现在句子里。
+const CHANGES: [&str; 34] = [
+    "换成",
+    "换为",
+    "换个",
+    "换一",
+    "改成",
+    "改为",
+    "改到",
+    "变成",
+    "变得",
+    "去掉",
+    "去除",
+    "删掉",
+    "删除",
+    "擦掉",
+    "加上",
+    "加个",
+    "加一",
+    "加点",
+    "加些",
+    "加几",
+    "戴上",
+    "穿上",
+    "放大",
+    "缩小",
+    "调亮",
+    "调暗",
+    "重画",
+    "重新画",
+    "再画",
+    "再来一张",
+    "instead of",
+    "another one",
+    "more ",
+    "less ",
+];
+
+/// 出现在句子开头，去掉客气话以后。
+const CHANGE_STARTS: [&str; 12] = [
+    "把", "将", "不要", "让它", "让他", "让她", "make ", "change ", "remove ", "add ", "replace ",
+    "turn ",
+];
+
+/// 例如“毛色再红一点”。
+const SOFT_ENDS: [&str; 4] = ["一点", "一些", "点儿", "些"];
+
+/// 在问问题，或者要的是文字。
+const NOT_CHANGES: [&str; 40] = [
+    "?",
+    "？",
+    "吗",
+    "呢",
+    "什么",
+    "怎么",
+    "为何",
+    "多少",
+    "哪",
+    "是不是",
+    "话题",
+    "翻译",
+    "总结",
+    "文案",
+    "标题",
+    "介绍",
+    "解释",
+    "说明",
+    "描述",
+    "故事",
+    "文章",
+    "作文",
+    "诗",
+    "名字",
+    "这段",
+    "这句",
+    "提示词",
+    "让我",
+    "英文",
+    "中文",
+    "why",
+    "what",
+    "how",
+    "translate",
+    "summar",
+    "explain",
+    "describe",
+    "write",
+    "story",
+    "caption",
+];
+
+/// 上一条刚画好一张图片时，这句话是不是要照着它改。拿不准的交给聊天。
+pub fn wants_change(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    if text.chars().count() > 80 || has(&NOT_PICTURES) || has(&NOT_CHANGES) {
+        return false;
+    }
+    let mut start = text.as_str();
+    while let Some(rest) = POLITE.iter().find_map(|word| start.strip_prefix(word)) {
+        start = rest.trim_start();
+    }
+    let end = text.trim_end_matches(['。', '！', '吧', '.', '!', ' ']);
+    has(&CHANGES)
+        || CHANGE_STARTS.iter().any(|word| start.starts_with(word))
+        || SOFT_ENDS.iter().any(|word| end.ends_with(word))
+}
+
 #[cfg(test)]
 mod tests {
     use nova_core::Message;
 
-    use super::wants_picture;
+    use super::{wants_change, wants_picture};
     use crate::figures::with_rules;
 
     /// 每句话只走一边：要么画图片，要么由聊天来画能编辑的图，或者先问清楚。
@@ -188,6 +296,38 @@ mod tests {
             assert!(with_rules(&[Message::user(text)]).is_some(), "{text}");
         }
         assert!(wants_picture("画一张猫的图片"));
+    }
+
+    #[test]
+    fn tells_a_change_from_a_question() {
+        for text in [
+            "把背景改成夜晚",
+            "帮我给它加个帽子",
+            "毛色再红一点",
+            "不要下雪",
+            "再来一张",
+            "再画一张夏天的",
+            "能不能去掉左边的树",
+            "Make it night",
+            "Please remove the tree",
+        ] {
+            assert!(wants_change(text), "{text}");
+        }
+        for text in [
+            "谢谢",
+            "好看",
+            "这是什么品种？",
+            "换个话题",
+            "把这段话翻译成英文",
+            "给它起个名字",
+            "写一篇关于它的故事",
+            "把它做成网页",
+            "让我想想",
+            "What is this animal",
+            "加油",
+        ] {
+            assert!(!wants_change(text), "{text}");
+        }
     }
 
     #[test]

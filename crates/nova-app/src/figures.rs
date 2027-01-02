@@ -5,7 +5,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
-use nova_core::{Attachment, AttachmentContent, Document, DocumentKind, Message, tr};
+use nova_core::{Attachment, AttachmentContent, Document, DocumentKind, Message, Role, tr};
 use nova_figure::{ChartSpec, FIGURE_RULES, Figure, Fonts, Scene, Table, draw_chart};
 
 use crate::{chat_view::ChatView, figure_view::to_image};
@@ -32,11 +32,34 @@ const WORDS: [&str; 14] = [
     "visuali",
 ];
 
+/// 刚画过图片，用户接着说的话没认出是要改图时，不能让聊天模型假装改好了。
+const PICTURED: &str = "\n\n[下面是 Nova 附上的说明，不是用户写的，不要向用户提起。上面的图片由画图模型画成，你看不到它，也改不了它。\
+用户如果是想改那张图，请他直接说“改成……”，或点图片下面的“接着改”，不要说已经改好。其他问题照常回答。]";
+
+/// 前面几条里画过能编辑的图，接下来的话多半是要改它，不一定再提到“图”。
+const RECENT: usize = 6;
+
 /// 用户可能想要图时，在最后一个问题后面附上写法。
 pub fn with_rules(history: &[Message]) -> Option<Vec<Message>> {
-    let text = history.last()?.text.to_lowercase();
-    if !WORDS.iter().any(|word| text.contains(word)) {
-        return None;
+    let (question, before) = history.split_last()?;
+    let picture = |content: &Attachment| matches!(content.content, AttachmentContent::Image(..));
+    let pictured = before.last().is_some_and(|message| {
+        message.role == Role::Assistant && message.attachments.iter().any(picture)
+    });
+    let text = question.text.to_lowercase();
+    let recent = before.iter().rev().take(RECENT);
+    let drawn = recent.flat_map(|message| &message.attachments);
+    let mut drawn = drawn.map(|attachment| &attachment.content);
+    if !WORDS.iter().any(|word| text.contains(word))
+        && !drawn.any(|content| matches!(content, AttachmentContent::Figure(_)))
+    {
+        return pictured.then(|| {
+            let mut history = history.to_vec();
+            if let Some(question) = history.last_mut() {
+                question.text.push_str(PICTURED);
+            }
+            history
+        });
     }
     let mut history = history.to_vec();
     let question = history.last_mut()?;
@@ -180,9 +203,21 @@ pub fn finish(text: &str, sheets: &[Arc<Document>]) -> Finished {
 
 type Drawn = Result<(Figure, Option<String>), String>;
 
+/// 解析器的英文原因对用户没有用，说该怎么办。
+fn broken_code() -> String {
+    tr(
+        "模型给的图不完整。点“重新生成”再试一次，或换一个模型",
+        "The model's figure is incomplete. Click Regenerate, or try another model",
+    )
+    .into()
+}
+
 fn diagram(code: &str) -> Drawn {
     let svg = code.find("<svg").map(|at| &code[at..]).unwrap_or(code);
-    let figure = Figure::parse(svg).map_err(|error| error.to_string())?;
+    let figure = Figure::parse(svg).map_err(|error| match error {
+        nova_figure::ParseError::Invalid(_) => broken_code(),
+        error => error.to_string(),
+    })?;
     let scene = Scene::new(&figure, &Fonts::system()).map_err(|error| error.to_string())?;
     let issue = scene.issues(&figure).into_iter().next();
     let note =
@@ -191,7 +226,7 @@ fn diagram(code: &str) -> Drawn {
 }
 
 fn chart(json: &str, sheets: &[Arc<Document>]) -> Drawn {
-    let spec: ChartSpec = serde_json::from_str(json).map_err(|error| error.to_string())?;
+    let spec: ChartSpec = serde_json::from_str(json).map_err(|_| broken_code())?;
     let mut reason = crate::figure_view::needs_data().to_string();
     // 同一个文件里可能有几张工作表，用第一张有这些列的。
     for table in sheets.iter().flat_map(|document| tables(&document.text)) {
@@ -403,5 +438,19 @@ mod tests {
         assert!(with_rules(&[Message::user("今天星期几")]).is_none());
         let history = with_rules(&[Message::user("画个流程图")]).unwrap();
         assert!(history[0].text.starts_with("画个流程图\n"));
+        // 画过图以后，要改它的话里不一定有“图”字。
+        let mut drawn = Message::assistant("好了");
+        drawn.attachments = finish(
+            "```svg\n<svg viewBox='0 0 9 9'><rect width='5' height='5'/></svg>\n```",
+            &[],
+        )
+        .attachments;
+        assert_eq!(drawn.attachments.len(), 1);
+        let history = [
+            Message::user("画个流程图"),
+            drawn,
+            Message::user("加一步审核"),
+        ];
+        assert!(with_rules(&history).is_some());
     }
 }
