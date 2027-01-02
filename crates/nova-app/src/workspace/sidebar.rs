@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use nova_agents::AgentKind;
 use nova_core::tr;
-use nova_store::{Place, Project, SessionSummary};
+use nova_store::{Place, Project, SessionSummary, WorkKind};
 
 use super::{Page, Workspace, search_label};
 use crate::{agent::brand_icon, theme::quiet, update};
@@ -892,6 +892,37 @@ impl Workspace {
             .tooltip(tr("新建", "New"))
             .selected(fresh && self.page == Page::Session)
             .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)));
+        let studios = [
+            (
+                WorkKind::Image,
+                "images",
+                Lucide::Image,
+                tr("图片", "Pictures"),
+            ),
+            (
+                WorkKind::Video,
+                "videos",
+                Lucide::Video,
+                tr("视频", "Videos"),
+            ),
+        ]
+        .map(|(kind, id, icon, label)| {
+            let busy = self.works.read(cx).is_running(kind);
+            let button = Button::new(id)
+                .ghost()
+                .tooltip(label)
+                .selected(self.page == Page::Studio(kind))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.show_studio(kind, window, cx)),
+                );
+            if self.sidebar.collapsed {
+                return button.icon(icon).loading(busy);
+            }
+            button.w_full().child(
+                entry(Icon::new(icon), label)
+                    .children(busy.then(|| div().ml_auto().child(Spinner::new().xsmall()))),
+            )
+        });
         let frame = div()
             .flex_none()
             .h_full()
@@ -915,6 +946,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| this.set_collapsed(false, cx))),
                 )
                 .child(create.icon(Lucide::SquarePen))
+                .children(studios)
                 .children(waiting.map(|id| {
                     Button::new("waiting")
                         .warning()
@@ -1062,9 +1094,15 @@ impl Workspace {
                     ),
             )
             .child(
-                create
-                    .w_full()
-                    .child(entry(Icon::new(Lucide::SquarePen), tr("新建", "New"))),
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        create
+                            .w_full()
+                            .child(entry(Icon::new(Lucide::SquarePen), tr("新建", "New"))),
+                    )
+                    .children(studios),
             )
             .children(self.sidebar.searching.then(|| {
                 Input::new(&self.search)

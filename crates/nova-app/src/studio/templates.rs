@@ -262,8 +262,13 @@ mod tests {
     fn templates_have_words_to_change() {
         assert_eq!(
             parts("把[卫衣]换成[橙色]"),
-            [("把", false), ("卫衣", true), ("换成", false), ("橙色", true)]
-                .map(|(text, blank)| (text.to_string(), blank))
+            [
+                ("把", false),
+                ("卫衣", true),
+                ("换成", false),
+                ("橙色", true)
+            ]
+            .map(|(text, blank)| (text.to_string(), blank))
         );
         let all = || IMAGES.iter().chain(&VIDEOS);
         for template in all() {

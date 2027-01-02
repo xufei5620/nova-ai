@@ -30,7 +30,7 @@ use self::{
     files::{FilesEvent, FilesView, file_icon, relative},
     preview::{FilePreview, PreviewEvent},
     terminal::{Terminal, TerminalEvent},
-    web::{WebEvent, WebPage},
+    web::WebEvent,
 };
 use crate::{
     agent::ChangesView,
@@ -39,7 +39,7 @@ use crate::{
 };
 
 pub use progress::{Progress, Step, StepState, plan_steps};
-pub use web::hide_covered_pages;
+pub use web::{WebPage, hide_covered_pages};
 
 pub fn init(cx: &mut App) {
     terminal::init(cx);

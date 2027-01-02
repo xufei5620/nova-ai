@@ -11,7 +11,7 @@ use std::{
 
 use futures_util::StreamExt as _;
 use gpui_kit::{prelude::*, *};
-use nova_core::{Attachment, AttachmentContent, Drawing, Film, ImageKind, SessionEvent, tr};
+use nova_core::{Attachment, AttachmentContent, Drawing, Film, Picture, SessionEvent, tr};
 use nova_providers::{FilmEvent, FilmStream, draw_with, extend, film, follow};
 use nova_store::{Store, Work, WorkKind, WorkState};
 
@@ -100,7 +100,10 @@ fn write(
     if picture {
         // 缩不小的图直接用原图当缩略图。
         let small = thumbnail(data);
-        std::fs::write(folder.join(thumb_name(id)), small.as_deref().unwrap_or(data))?;
+        std::fs::write(
+            folder.join(thumb_name(id)),
+            small.as_deref().unwrap_or(data),
+        )?;
     }
     Ok(name)
 }
@@ -503,8 +506,8 @@ impl Works {
             }
             FilmEvent::Queued => Stage::Queued,
             FilmEvent::Progress(done) => Stage::Progress(done),
-            FilmEvent::Interrupted(error) => Stage::Interrupted(error.to_string().into()),
-            FilmEvent::Failed(error) => return self.fail(id, &error.to_string(), cx),
+            FilmEvent::Interrupted(error) => Stage::Interrupted(error.reason.into()),
+            FilmEvent::Failed(error) => return self.fail(id, &error.reason, cx),
             FilmEvent::Done(_) => return,
         };
         self.stages.insert(id.into(), stage);
@@ -555,8 +558,7 @@ impl Works {
     /// 收进聊天里画好的图，返回它的编号。
     pub fn keep(
         &mut self,
-        kind: ImageKind,
-        data: Arc<[u8]>,
+        Picture { kind, data }: Picture,
         title: String,
         prompt: String,
         model: String,
@@ -570,9 +572,9 @@ impl Works {
         cx.spawn(async move |this, cx| {
             let name = id.clone();
             let file = cx
-                .background_spawn(async move {
-                    write(&folder, &name, kind.extension(), &data, true)
-                })
+                .background_spawn(
+                    async move { write(&folder, &name, kind.extension(), &data, true) },
+                )
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let Ok(file) = file else { return };

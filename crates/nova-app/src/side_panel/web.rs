@@ -23,6 +23,8 @@ pub struct WebPage {
     url: String,
     title: String,
     address: Entity<InputState>,
+    /// 只放一个视频，不显示地址栏。
+    player: bool,
     #[cfg(windows)]
     view: windows::View,
     _subscription: Subscription,
@@ -84,6 +86,7 @@ impl WebPage {
             url: String::new(),
             title: String::new(),
             address,
+            player: false,
             #[cfg(windows)]
             view: Default::default(),
             _subscription: subscription,
@@ -95,6 +98,14 @@ impl WebPage {
             this.open(url, window, cx);
         }
         this
+    }
+
+    /// 只用来播放一个视频文件。
+    pub fn player(url: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            player: true,
+            ..Self::new(url, window, cx)
+        }
     }
 
     pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -169,6 +180,13 @@ impl WebPage {
         if self.url.is_empty() {
             return Self::render_empty(cx);
         }
+        if self.player {
+            let text = tr(
+                "这个系统上不能在这里播放，请点上面的“用播放器打开”。",
+                "Videos cannot be played here on this system. Use “Open in player” above.",
+            );
+            return super::hint(text, cx);
+        }
         super::hint(
             tr(
                 "这个系统上不能在这里显示网页，请点右上角用浏览器打开。",
@@ -185,7 +203,7 @@ impl Render for WebPage {
             .size_full()
             .flex()
             .flex_col()
-            .child(self.render_bar(cx))
+            .children((!self.player).then(|| self.render_bar(cx)))
             .child(div().flex_1().min_h_0().child(self.render_page(cx)))
     }
 }

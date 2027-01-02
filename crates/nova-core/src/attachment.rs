@@ -42,7 +42,8 @@ impl ImageKind {
     }
 
     /// 看文件内容，不看扩展名。
-    fn detect(bytes: &[u8]) -> Option<Self> {
+    /// 按文件开头的几个字节判断，不看文件名。
+    pub fn detect(bytes: &[u8]) -> Option<Self> {
         match bytes {
             [0x89, b'P', b'N', b'G', ..] => Some(Self::Png),
             [0xff, 0xd8, 0xff, ..] => Some(Self::Jpeg),

@@ -13,13 +13,14 @@ use gpui_kit::{
         ActiveTheme as _, WindowExt as _,
         button::ButtonVariant,
         input::{InputEvent, InputState},
+        notification::Notification,
     },
     prelude::*,
     *,
 };
 use nova_agents::AgentKind;
 use nova_core::{Attachment, Backend, Message, tr};
-use nova_store::{AgentRecord, Project, SessionSummary, Store};
+use nova_store::{AgentRecord, Project, SessionSummary, Store, WorkKind};
 
 use self::sidebar::Sidebar;
 use crate::{
@@ -30,6 +31,7 @@ use crate::{
     model_menu::ModelMenu,
     settings_view::{SettingsEvent, SettingsView},
     side_panel::{self, SideChats},
+    studio::{Studio, StudioEvent, Works, WorksEvent, title_of},
     update::{self, UpdatesEvent},
     window_place,
 };
@@ -44,6 +46,8 @@ enum Page {
     /// 当前的会话。
     Session,
     Settings,
+    /// 图片或视频页面。
+    Studio(WorkKind),
 }
 
 pub struct Workspace {
@@ -64,6 +68,9 @@ pub struct Workspace {
     settings: Entity<SettingsView>,
     models: SharedModels,
     page: Page,
+    works: Entity<Works>,
+    images: Entity<Studio>,
+    videos: Entity<Studio>,
     sidebar: Sidebar,
     /// 从项目里新建、还没发过消息的会话，和它们的项目。
     planned: HashMap<String, String>,
@@ -87,6 +94,8 @@ impl Workspace {
                 SettingsEvent::ModelsListed => return cx.notify(),
                 SettingsEvent::Loaded(_) | SettingsEvent::Saved => {}
             }
+            // 密钥有了，上次没等到的视频可以接着取。
+            this.works.update(cx, |works, cx| works.resume(cx));
             // 智能体任务不需要 API 密钥，已经打开时不跳到设置页。
             let unset = matches!(event, SettingsEvent::Loaded(false))
                 && !this.agents.contains_key(&this.active);
@@ -116,7 +125,34 @@ impl Workspace {
             })
             .detach();
         }
+        let folder = agent_host.snapshots().with_file_name("works");
+        let works = cx.new(|cx| Works::new(store.clone(), folder, models.clone(), cx));
+        cx.observe(&works, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&works, window, Self::on_work_done).detach();
+        let mut studio = |kind| {
+            let menu = Self::model_menu(&models, cx);
+            let (works, store) = (works.clone(), store.clone());
+            let studio = cx.new(|cx| Studio::new(kind, works, menu, store, window, cx));
+            cx.subscribe_in(&studio, window, |this, _, event, window, cx| match event {
+                StudioEvent::MakeVideo(file) => {
+                    let file = file.clone();
+                    this.show_studio(WorkKind::Video, window, cx);
+                    this.videos
+                        .update(cx, |videos, cx| videos.start_from(file, window, cx));
+                }
+                StudioEvent::OpenSettings => {
+                    this.page = Page::Settings;
+                    cx.notify();
+                }
+            })
+            .detach();
+            studio
+        };
+        let (images, videos) = (studio(WorkKind::Image), studio(WorkKind::Video));
         let mut this = Self {
+            works,
+            images,
+            videos,
             search,
             found: None,
             backend,
@@ -135,7 +171,7 @@ impl Workspace {
             notice: notice.map(Into::into),
         };
         let workspace = cx.weak_entity();
-        let models = this.model_menu(cx);
+        let models = Self::model_menu(&this.models, cx);
         cx.set_global(SideChats {
             backend: this.backend.clone(),
             models,
@@ -171,6 +207,65 @@ impl Workspace {
                 .agents
                 .values()
                 .any(|agent| agent.read(cx).is_running())
+            || self.works.read(cx).would_lose_work()
+    }
+
+    fn studio(&self, kind: WorkKind) -> &Entity<Studio> {
+        match kind {
+            WorkKind::Image => &self.images,
+            WorkKind::Video => &self.videos,
+        }
+    }
+
+    fn show_studio(&mut self, kind: WorkKind, window: &mut Window, cx: &mut Context<Self>) {
+        // 已经在这一页时，再点一次回到最外面。
+        let again = self.page == Page::Studio(kind);
+        self.page = Page::Studio(kind);
+        self.studio(kind).clone().update(cx, |studio, cx| {
+            if again {
+                studio.close(window, cx);
+            }
+            studio.focus_input(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn open_work(&mut self, kind: WorkKind, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = Page::Studio(kind);
+        self.studio(kind)
+            .clone()
+            .update(cx, |studio, cx| studio.open(id, window, cx));
+        cx.notify();
+    }
+
+    /// 做好时人在别的页面，就提醒一下，点了直接打开。
+    fn on_work_done(
+        &mut self,
+        works: &Entity<Works>,
+        event: &WorksEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let WorksEvent::Done(id) = event;
+        let Some(work) = works.read(cx).get(id).cloned() else {
+            return;
+        };
+        if self.page == Page::Studio(work.kind) {
+            return;
+        }
+        let title = match work.kind {
+            WorkKind::Image => tr("图片做好了", "Your picture is ready"),
+            WorkKind::Video => tr("视频做好了", "Your video is ready"),
+        };
+        let this = cx.weak_entity();
+        let note = Notification::success(work.title)
+            .title(title)
+            .on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.open_work(work.kind, &work.id, window, cx)
+                });
+            });
+        window.push_notification(note, cx);
     }
 
     /// 有没发出去的内容，重启后就没有了。
@@ -180,6 +275,9 @@ impl Workspace {
                 .agents
                 .values()
                 .any(|agent| agent.read(cx).has_draft(cx))
+            || [&self.images, &self.videos]
+                .into_iter()
+                .any(|studio| studio.read(cx).has_draft(cx))
     }
 
     fn restart_to_update(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -242,15 +340,18 @@ impl Workspace {
         for agent in self.agents.values() {
             agent.update(cx, |agent, cx| agent.language_changed(window, cx));
         }
+        for studio in [&self.images, &self.videos] {
+            studio.update(cx, |studio, cx| studio.language_changed(window, cx));
+        }
         cx.notify();
     }
 
     /// 聊天输入框里的模型选择。选中后所有会话都换过去。
-    fn model_menu(&self, cx: &mut Context<Self>) -> ModelMenu {
+    fn model_menu(models: &SharedModels, cx: &mut Context<Self>) -> ModelMenu {
         let (choose, settings) = (cx.weak_entity(), cx.weak_entity());
         let drawing = cx.weak_entity();
         ModelMenu {
-            models: self.models.clone(),
+            models: models.clone(),
             choose: Rc::new(move |provider, model, window, cx| {
                 let _ = choose.update(cx, |this, cx| {
                     this.settings.update(cx, |settings, cx| {
@@ -670,7 +771,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let (backend, store) = (self.backend.clone(), self.store.clone());
-        let models = self.model_menu(cx);
+        let models = Self::model_menu(&self.models, cx);
         let downloads = Downloads::shared(&self.agent_host, &self.store, cx);
         let this = cx.weak_entity();
         let projects: Projects = Rc::new(move |cx| {
@@ -843,6 +944,26 @@ impl Workspace {
             } => self.switch_to_agent(*kind, text.clone(), attachments.clone(), window, cx),
             ChatEvent::ChoosePlace(project) => self.choose_place(chat, project.clone(), window, cx),
             ChatEvent::SaveFailed(error) => self.save_failed(error),
+            ChatEvent::Drawn {
+                picture,
+                prompt,
+                model,
+                open,
+            } => {
+                let (title, open) = (title_of(prompt), *open);
+                let kept = self.works.update(cx, |works, cx| {
+                    works.keep(picture.clone(), title, prompt.clone(), model.clone(), cx)
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let id = kept.await;
+                    if open {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.open_work(WorkKind::Image, &id, window, cx)
+                        });
+                    }
+                })
+                .detach();
+            }
         }
         cx.notify();
     }
@@ -853,6 +974,7 @@ impl Render for Workspace {
         let sidebar = self.render_sidebar(cx);
         let content = match (self.chats.get(&self.active), self.agents.get(&self.active)) {
             _ if self.page == Page::Settings => self.settings.clone().into_any_element(),
+            _ if let Page::Studio(kind) = self.page => self.studio(kind).clone().into_any_element(),
             (Some(chat), _) => chat.clone().into_any_element(),
             (None, Some(agent)) => agent.clone().into_any_element(),
             (None, None) => self.settings.clone().into_any_element(),
