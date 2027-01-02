@@ -8,7 +8,7 @@ use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
 use nova_core::{Attachment, AttachmentContent, Document, DocumentKind, Message, Role, tr};
 use nova_figure::{ChartSpec, FIGURE_RULES, Figure, Fonts, Scene, Table, draw_chart};
 
-use crate::{chat_view::ChatView, figure_view::to_image};
+use crate::{chat_view::ChatView, draw_request::wants_change, figure_view::to_image};
 
 /// 对话里显示的图最宽这么多。
 const SHOWN: f32 = 560.;
@@ -36,11 +36,21 @@ const WORDS: [&str; 14] = [
 const PICTURED: &str = "\n\n[下面是 Nova 附上的说明，不是用户写的，不要向用户提起。上面的图片由画图模型画成，你看不到它，也改不了它。\
 用户如果是想改那张图，请他直接说“改成……”，或点图片下面的“接着改”，不要说已经改好。其他问题照常回答。]";
 
+/// 用户带着自己的图片说要怎么改，却没有交给画图模型。
+const OWN: &str = "\n\n[下面是 Nova 附上的说明，不是用户写的，不要向用户提起。你改不了图片本身，也不要写代码来代替。";
+const OWN_HOW: &str =
+    "用户如果是想改这张图片的画面，请他带上图片说清楚，例如“把背景换成海边”。其他问题照常回答。]";
+
+/// 接口里没有能画图片的模型时该怎么说。
+const NO_MODEL: &str = "用户要普通图片，或要改图片的画面时：现在的接口里没有能画图片的模型，照实说，\
+请他在设置里换一个带画图模型（例如 gpt-image）的密钥，不要用代码或字符画代替。";
+
 /// 前面几条里画过能编辑的图，接下来的话多半是要改它，不一定再提到“图”。
 const RECENT: usize = 6;
 
 /// 用户可能想要图时，在最后一个问题后面附上写法。
-pub fn with_rules(history: &[Message]) -> Option<Vec<Message>> {
+/// `can_draw` 是有没有能画图片的模型。
+pub fn with_rules(history: &[Message], can_draw: bool) -> Option<Vec<Message>> {
     let (question, before) = history.split_last()?;
     let picture = |content: &Attachment| matches!(content.content, AttachmentContent::Image(..));
     let pictured = before.last().is_some_and(|message| {
@@ -53,14 +63,26 @@ pub fn with_rules(history: &[Message]) -> Option<Vec<Message>> {
     if !WORDS.iter().any(|word| text.contains(word))
         && !drawn.any(|content| matches!(content, AttachmentContent::Figure(_)))
     {
-        return pictured.then(|| {
-            let mut history = history.to_vec();
-            if let Some(question) = history.last_mut() {
-                question.text.push_str(PICTURED);
+        let note = if question.attachments.iter().any(picture) && wants_change(&text) {
+            match can_draw {
+                true => format!("{OWN}{OWN_HOW}"),
+                false => format!("{OWN}{NO_MODEL}其他问题照常回答。]"),
             }
-            history
-        });
+        } else if pictured {
+            PICTURED.to_string()
+        } else {
+            return None;
+        };
+        let mut history = history.to_vec();
+        history.last_mut()?.text.push_str(&note);
+        return Some(history);
     }
+    let plain = match can_draw {
+        true => {
+            "用户要普通图片时，请他发一句“画一张……的图片”，把内容写完整；要改他自己的图片时，请他带上图片说清楚怎么改。"
+        }
+        false => NO_MODEL,
+    };
     let mut history = history.to_vec();
     let question = history.last_mut()?;
     question.text.push_str(&format!(
@@ -74,7 +96,7 @@ pub fn with_rules(history: &[Message]) -> Option<Vec<Message>> {
          \"x_label\": \"横轴名称\", \"y_label\": \"纵轴名称和单位\"}}。列名照抄表格。\
          用户没有添加表格时不要画，请他用输入框的加号添加 Excel 或 CSV 表格，不能自己编数据。\n\
          三、看不出要画什么，或者看不出要普通图片（照片、插画）还是能编辑的图：先不要画，用一句话问清楚。\
-         用户要普通图片时，请他发一句“画一张……的图片”，把内容写完整。]"
+         {plain}]"
     ));
     Some(history)
 }
@@ -433,10 +455,28 @@ mod tests {
         assert!(!has_code("用 `<svg` 标签"));
     }
 
+    /// 没有画图模型时，要照实说，不能让用户反复去说同一句话。
+    #[test]
+    fn says_when_no_model_can_draw() {
+        let told = |message: Message, can_draw| {
+            let history = with_rules(&[message], can_draw).unwrap();
+            history[0].text.contains("没有能画图片的模型")
+        };
+        assert!(told(Message::user("画一张猫的图片"), false));
+        assert!(!told(Message::user("画一张猫的图片"), true));
+        let mut own = Message::user("把背景换成海边");
+        own.attachments =
+            vec![nova_core::Attachment::generated(b"\x89PNG\r\n\x1a\n".to_vec()).unwrap()];
+        assert!(told(own.clone(), false));
+        assert!(!told(own.clone(), true));
+        own.text = "这是哪里".into();
+        assert!(with_rules(&[own], false).is_none());
+    }
+
     #[test]
     fn rules_are_only_added_when_a_figure_may_be_wanted() {
-        assert!(with_rules(&[Message::user("今天星期几")]).is_none());
-        let history = with_rules(&[Message::user("画个流程图")]).unwrap();
+        assert!(with_rules(&[Message::user("今天星期几")], true).is_none());
+        let history = with_rules(&[Message::user("画个流程图")], true).unwrap();
         assert!(history[0].text.starts_with("画个流程图\n"));
         // 画过图以后，要改它的话里不一定有“图”字。
         let mut drawn = Message::assistant("好了");
@@ -451,6 +491,6 @@ mod tests {
             drawn,
             Message::user("加一步审核"),
         ];
-        assert!(with_rules(&history).is_some());
+        assert!(with_rules(&history, true).is_some());
     }
 }

@@ -344,7 +344,7 @@ mod tests {
             "Draw a picture",
         ] {
             assert!(!wants_picture(text), "{text}");
-            assert!(with_rules(&[Message::user(text)]).is_some(), "{text}");
+            assert!(with_rules(&[Message::user(text)], true).is_some(), "{text}");
         }
         assert!(wants_picture("画一张猫的图片"));
     }

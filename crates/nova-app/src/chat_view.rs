@@ -762,10 +762,12 @@ impl ChatView {
                 }
                 self.backend.start(&history)
             }
-            (None, None) => match figures::with_rules(history) {
-                Some(history) => self.backend.start(&history),
-                None => self.backend.start(history),
-            },
+            (None, None) => {
+                match figures::with_rules(history, self.backend.drawing_model().is_some()) {
+                    Some(history) => self.backend.start(&history),
+                    None => self.backend.start(history),
+                }
+            }
         };
         self.started = Instant::now();
         self.proxy_failed = false;
