@@ -141,6 +141,23 @@ impl Outcome {
             .replace("{fixed}", &count(false, true))
             .replace("{removed}", &count(false, false)),
         );
+        let who = match self.independence {
+            Independence::Different => tr(
+                "和写讲解的不是同一家",
+                "From a different company than the writer",
+            ),
+            Independence::Same => tr("和写讲解的是同一家", "From the same company as the writer"),
+            Independence::Unknown => tr(
+                "看不出和写讲解的是不是同一家",
+                "It is not clear whether it is from the same company as the writer",
+            ),
+        };
+        if self.checked > 0 {
+            row(
+                tr("谁来核对", "Who checked"),
+                format!("{} ({who})", self.checker),
+            );
+        }
         let mut look = Vec::new();
         if self.disputes() > 0 {
             look.push(
@@ -164,23 +181,6 @@ impl Outcome {
                 .replace("{n}", &self.unchecked.to_string())
                 .replace("{reason}", reason),
             );
-        }
-        match self.independence {
-            Independence::Different => {}
-            Independence::Same => look.push(
-                tr(
-                    "写和查是同一家 AI，可能犯同样的错",
-                    "The same company's AI wrote and checked this, so both may share a mistake",
-                )
-                .into(),
-            ),
-            Independence::Unknown => look.push(
-                tr(
-                    "不能确定写和查是两家不同的 AI",
-                    "It is not certain that two different companies' AIs wrote and checked this",
-                )
-                .into(),
-            ),
         }
         if !self.garbled_pages.is_empty() {
             look.push(

@@ -124,7 +124,7 @@ fn texts(outcome: &Outcome) -> Vec<&str> {
 }
 
 #[test]
-fn is_clear_only_when_everything_was_found_and_checked_by_another_company() {
+fn is_clear_only_when_everything_was_found_and_checked() {
     let points = || {
         draft(vec![
             point("准确率升到 71.0%", 1, ACCURACY),
@@ -151,7 +151,7 @@ fn is_clear_only_when_everything_was_found_and_checked_by_another_company() {
         &Scripted::new("claude-opus-5-6", vec![points()]),
         &Scripted::new("claude-opus-5-6", check()),
     );
-    assert!(same.unwrap().status() == Status::Incomplete);
+    assert!(same.unwrap().status() == Status::Clear);
     let partly = run(
         &Scripted::new("claude-opus-5-6", vec![points()]),
         &Scripted::new("gpt-6", vec![verdicts(&[(0, "ok")])]),
@@ -176,8 +176,7 @@ fn goes_by_the_model_that_really_answered() {
         checker.replies.borrow_mut()[0].model = Some(model.into());
         let outcome = run(&writer(), &checker).unwrap();
         assert_eq!(outcome.independence, independence, "{model}");
-        let clear = outcome.status() == Status::Clear;
-        assert_eq!(clear, independence == Independence::Different);
+        assert_eq!(outcome.status(), Status::Clear);
     }
 }
 
