@@ -274,3 +274,20 @@ fn keeps_wrapped_apa_entries_together() {
     assert_eq!(report.pack, Pack::Apa7);
     assert!(report.issues.is_empty(), "{:#?}", report.issues);
 }
+
+#[test]
+fn reads_text_that_came_from_a_word_file() {
+    // Word 读出来的文字：标题前有 #，自动编号写成“1.”。
+    let text = "# 第一章 绪论\n进展很快[1]，代表是[2]和[3-4]，也有质疑[7]。\n如图 1-1 所示。结果见表 1-2。\n图 1-1 模型结构\n| 方法 | 准确率 |\n表 1-1 实验结果\n# 参考文献\n1. LeCun Y, Hinton G. Deep learning[J]. Nature, 2015, 521: 436-444.\n2. He K, Zhang X. Deep residual learning[C]//CVPR. 2016: 770-778.\n3. Vaswani A. Attention is all you need[C]//NeurIPS. 2017.\n4. 周志华. 机器学习[M]. 北京: 清华大学出版社.\n5. 李航. 统计学习方法. 北京: 清华大学出版社, 2012.\n6. LeCun Y, Hinton G. Deep learning[J]. Nature, 2015, 521: 436-444.\n# 致谢\n感谢导师[9]。\n";
+    let report = check(&Manuscript::from_text(text), None);
+    assert_eq!((report.references, report.pack), (6, Pack::Gb7714));
+    let count = |kind| report.count(kind);
+    assert_eq!(count(Kind::MissingReference), 2);
+    assert_eq!(count(Kind::Uncited), 2);
+    assert_eq!(count(Kind::NoYear), 1);
+    assert_eq!(count(Kind::NoTypeMark), 1);
+    assert_eq!(count(Kind::Duplicate), 1);
+    assert_eq!(count(Kind::FigureMissing), 1);
+    assert_eq!(count(Kind::FigureNotMentioned), 1);
+    assert_eq!(report.issues.len(), 9, "{:#?}", report.issues);
+}

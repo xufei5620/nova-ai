@@ -38,7 +38,7 @@ pub struct Manuscript {
 
 static HEADING: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?ix)^\s*
+        r"(?ix)^\s*(?:\#+\s*)?
         (?:第?[0-9一二三四五六七八九十]+[章节]?[.、\s]\s*)?
         (?:参\s*考\s*文\s*献|主要参考文献|引用文献|参照文献|参考資料|references?(?:\s+list)?|bibliography|works\s+cited|literature\s+cited)
         \s*[:：]?\s*$",
@@ -48,7 +48,7 @@ static HEADING: LazyLock<Regex> = LazyLock::new(|| {
 
 static AFTER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?ix)^\s*(?:(?:[0-9]{1,2}|[A-Z])[.、]?\s+)?(?:附\s*录|致\s*谢|谢\s*辞|作者简介|个人简历|攻读.{0,12}期间|在学期间|appendix|appendices|acknowledge?ments?|supplementa(?:ry|l)|online\s+supplement|supporting\s+information|謝辞|付録)",
+        r"(?ix)^\s*(?:\#+\s*)?(?:(?:[0-9]{1,2}|[A-Z])[.、]?\s+)?(?:附\s*录|致\s*谢|谢\s*辞|作者简介|个人简历|攻读.{0,12}期间|在学期间|appendix|appendices|acknowledge?ments?|supplementa(?:ry|l)|online\s+supplement|supporting\s+information|謝辞|付録)",
     )
     .expect("valid")
 });
