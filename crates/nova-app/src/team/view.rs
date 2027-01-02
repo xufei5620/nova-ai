@@ -29,10 +29,11 @@ use super::{KEY, MemberHost, disk, form::Form};
 use crate::{
     agent::{
         AgentEventKind, AgentHost, AgentView, ChangesEvent, ChangesView, Downloaded, Downloads,
-        Restored, brand_icon,
+        Restored, Services, brand_icon,
     },
     attachments::Source,
     composer::{Worker, composer, send_button, stop_button, worker_picker},
+    model::SharedModels,
     reply_text::shown,
 };
 
@@ -114,6 +115,7 @@ pub struct TeamView {
     id: String,
     store: Store,
     host: Arc<dyn AgentHost>,
+    models: SharedModels,
     pub(super) form: Form,
     saved: Option<Saved>,
     disk: Option<Disk>,
@@ -142,12 +144,16 @@ pub struct TeamView {
 impl TeamView {
     pub fn new(
         id: String,
-        host: Arc<dyn AgentHost>,
-        store: Store,
+        services: Services,
         recent: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let Services {
+            host,
+            models,
+            store,
+        } = services;
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(1, 8)
@@ -181,6 +187,7 @@ impl TeamView {
             id,
             store,
             host,
+            models,
             form: Form::new(recent),
             saved: None,
             disk: None,
@@ -701,9 +708,14 @@ impl TeamView {
             inner: self.host.clone(),
             store: self.host.snapshots().join(&self.id),
         });
-        let (session, store) = (run.session.clone(), self.store.clone());
+        let services = Services {
+            host,
+            models: self.models.clone(),
+            store: self.store.clone(),
+        };
+        let session = run.session.clone();
         let member = cx.new(|cx| {
-            let mut view = AgentView::new(session, host, store, vec![folder], restored, window, cx);
+            let mut view = AgentView::new(session, services, vec![folder], restored, window, cx);
             view.join_team(rule);
             view
         });

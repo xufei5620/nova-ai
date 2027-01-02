@@ -27,14 +27,16 @@ use gpui_kit::{
 };
 use nova_agents::{
     AgentCommand, AgentEvent, AgentHandle, AgentKind, Approval, ChoiceKind, ConfigOption, Entry,
-    FieldAnswer, LoginMethod, PermissionRequest, Prompt, QuestionRequest, SessionStart, Setup,
-    SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus, Transcript, TurnEnd,
-    file_patch, open_login, preview_change, relative_path,
+    FieldAnswer, Gateway, LoginMethod, PermissionRequest, Prompt, QuestionRequest, SessionStart,
+    Setup, SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus, Transcript,
+    TurnEnd, file_patch, open_login, preview_change, relative_path,
 };
 use nova_core::{Attachment, AttachmentContent, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
 use nova_team::EditRule;
 use serde::{Deserialize, Serialize};
+
+use crate::model::SharedModels;
 
 use super::{
     AgentHost,
@@ -148,6 +150,8 @@ pub struct Restored {
 enum SetupState {
     Checking,
     Done(Setup),
+    /// 还没开始对话就连不上，附原因。
+    Failed(String),
 }
 
 /// 输入框里等着发送的附件。
@@ -231,6 +235,10 @@ pub struct AgentView {
     id: String,
     store: Store,
     host: Arc<dyn AgentHost>,
+    /// 设置里和 Nova 账号里可用的模型服务。
+    shared_models: SharedModels,
+    /// 当前连接用的 Nova 账号。换了以后要重新连接。
+    gateway: Option<Gateway>,
     kind: AgentKind,
     cwd: Option<PathBuf>,
     recent: Vec<PathBuf>,
@@ -308,11 +316,17 @@ pub struct AgentView {
     _subscriptions: [Subscription; 5],
 }
 
+/// 每个任务视图共用的服务。
+pub struct Services {
+    pub host: Arc<dyn AgentHost>,
+    pub models: SharedModels,
+    pub store: Store,
+}
+
 impl AgentView {
     pub fn new(
         id: String,
-        host: Arc<dyn AgentHost>,
-        store: Store,
+        services: Services,
         recent: Vec<PathBuf>,
         restored: Option<Restored>,
         window: &mut Window,
@@ -324,6 +338,11 @@ impl AgentView {
                 .submit_on_enter(true)
                 .placeholder(placeholder(AgentKind::Claude, false, true))
         });
+        let Services {
+            host,
+            models: shared_models,
+            store,
+        } = services;
         let changes = cx.new(ChangesView::new);
         let downloads = Downloads::shared(&host, &store, cx);
         let models = cx.new(|cx| ModelPicker::new(AgentKind::Claude, cx));
@@ -398,6 +417,8 @@ impl AgentView {
             id,
             store,
             host,
+            shared_models,
+            gateway: None,
             kind,
             cwd,
             recent,
@@ -946,6 +967,7 @@ impl AgentView {
         if self.agent.is_some() {
             return;
         }
+        self.gateway = self.shared_models.borrow().agent_gateway(self.kind);
         // 先模型后思考强度，因为能选的强度随模型变化。权限方式放最后。
         let mut options = self.chosen.clone();
         options.sort_by_key(|(key, _)| match key.as_str() {
@@ -957,10 +979,35 @@ impl AgentView {
         let start = SessionStart {
             resume: self.remote.clone(),
             options,
+            gateway: self.gateway.clone(),
         };
         let (agent, events) = self.host.connect(self.kind, command, cwd, start);
         self.agent = Some(agent);
         self.events = Some(self.listen(events, cx));
+    }
+
+    /// Nova 账号登录、退出或换了用法：空闲的会话马上换过去，正在执行的等下一条消息再换。
+    pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        if let SetupState::Failed(_) = self.setup {
+            return self.check(true, cx);
+        }
+        let connected = self.agent.is_some();
+        self.drop_stale_connection();
+        if connected {
+            self.connect(cx);
+        }
+        cx.notify();
+    }
+
+    fn drop_stale_connection(&mut self) {
+        if self.agent.is_some()
+            && self.gateway != self.shared_models.borrow().agent_gateway(self.kind)
+        {
+            self.disconnect();
+        }
     }
 
     fn listen(
@@ -1078,6 +1125,7 @@ impl AgentView {
         let waiting = match &self.setup {
             SetupState::Checking => true,
             SetupState::Done(setup) => matches!(setup, Setup::NeedsInstall { .. }),
+            SetupState::Failed(_) => false,
         };
         self.can_submit() || (self.cwd.is_some() && waiting && !self.send_when_ready)
     }
@@ -1169,6 +1217,7 @@ impl AgentView {
         self.prompted = false;
         self.idle = None;
         self.last_prompt = Some(prompt.clone());
+        self.drop_stale_connection();
         self.connect(cx);
         // 动手之前先记下文件夹的内容，审阅时才有对比的起点。
         let snapshot = self
@@ -1357,6 +1406,11 @@ impl AgentView {
                 self.disconnect();
                 self.broken = true;
                 cx.emit(AgentEventKind::Approval);
+                // 还没开始对话时显示在准备区，仍然可以换智能体或重试。
+                if !self.started() {
+                    self.setup = SetupState::Failed(reason);
+                    return;
+                }
                 self.notice(reason, true, cx);
                 if self.running {
                     self.finish_turn(TurnEnd::Failed, cx);
@@ -2330,6 +2384,7 @@ impl AgentView {
                 tr("正在检查运行环境…", "Checking your setup…").into(),
                 vec![Spinner::new().small().into_any_element()],
             ),
+            SetupState::Failed(error) => (error.clone(), vec![recheck(cx).into_any_element()]),
             SetupState::Done(Setup::NodeMissing) => {
                 let text = tr(
                     "需要先安装 Node.js 22 或更新的版本，装好后点“重新检查”。",
@@ -3294,7 +3349,7 @@ mod tests {
     };
     use nova_agents::{
         AgentCommand, AgentEvent, AgentHandle, AgentKind, AgentRequest, ChoiceKind, ConfigChoice,
-        ConfigOption, Entry, FileChange, InstallStep, LoginMethod, PermissionChoice,
+        ConfigOption, Entry, FileChange, Gateway, InstallStep, LoginMethod, PermissionChoice,
         PermissionRequest, SessionStart, Setup, ToolKind, ToolStatus, ToolUpdate, TurnEnd,
         question_request,
     };
@@ -3302,9 +3357,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        AgentEventKind, AgentHost, AgentView, Attached, FRAME, SetupState, Source, Worker,
-        placeholder, resume_text,
+        AgentEventKind, AgentHost, AgentView, Attached, FRAME, Services, SetupState, Source,
+        Worker, placeholder, resume_text,
     };
+    use crate::model::SharedModels;
 
     type Connection = (
         mpsc::UnboundedReceiver<AgentRequest>,
@@ -3368,6 +3424,7 @@ mod tests {
 
     struct Fixture {
         host: Arc<FakeHost>,
+        models: SharedModels,
         view: Entity<AgentView>,
         window: WindowHandle<Root>,
         dir: PathBuf,
@@ -3388,17 +3445,31 @@ mod tests {
                 missing: AtomicBool::new(false),
             });
             let mut view = None;
+            let models = SharedModels::default();
             let (agent_host, recent) = (host.clone(), vec![dir.clone()]);
+            let agent_models = models.clone();
             let window = cx.add_window(|window, cx| {
                 let agent = cx.new(|cx| {
                     let store = Store::in_memory().unwrap();
-                    AgentView::new("a".into(), agent_host, store, recent, None, window, cx)
+                    AgentView::new(
+                        "a".into(),
+                        Services {
+                            host: agent_host,
+                            models: agent_models,
+                            store,
+                        },
+                        recent,
+                        None,
+                        window,
+                        cx,
+                    )
                 });
                 view = Some(agent.clone());
                 Root::new(agent, window, cx)
             });
             let fixture = Self {
                 host,
+                models,
                 view: view.unwrap(),
                 window,
                 dir,
@@ -3946,5 +4017,47 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(*sent.borrow(), Some(("写一半".to_string(), 1)));
+    }
+
+    /// 登录 Nova 后，空闲的会话改用它重新连接；开工前连不上时可以改设置再试。
+    #[gpui_kit::test]
+    fn switches_to_the_nova_account(cx: &mut TestAppContext) {
+        let f = Fixture::new("service", cx);
+        let gateway = |f: &Fixture| {
+            f.host
+                .connections
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .2
+                .gateway
+                .clone()
+        };
+        assert_eq!(gateway(&f), None);
+
+        let service = Gateway {
+            url: "https://service.invalid".into(),
+            key: "test-key".into(),
+        };
+        f.models.borrow_mut().service = Some(service.clone());
+        f.view.update(cx, |view, cx| view.settings_changed(cx));
+        assert_eq!(gateway(&f), Some(service));
+        f.view.update(cx, |view, cx| view.settings_changed(cx));
+        assert_eq!(
+            f.host.connections.lock().unwrap().len(),
+            2,
+            "没有变化就不重连"
+        );
+
+        f.emit(AgentEvent::Closed("没有能用的模型".into()), cx);
+        f.view.read_with(cx, |view, _| {
+            assert!(!view.started(), "还能换智能体");
+            assert!(!view.can_submit());
+        });
+        f.models.borrow_mut().own_agent_login = true;
+        f.view.update(cx, |view, cx| view.settings_changed(cx));
+        f.wait(cx, |f, _| f.host.connections.lock().unwrap().len() == 3);
+        assert_eq!(gateway(&f), None);
     }
 }

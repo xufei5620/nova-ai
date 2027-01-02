@@ -15,4 +15,4 @@ pub use commands::menu_item;
 pub use downloads::{Downloaded, Downloads};
 pub use host::{AgentHost, DemoHost, LocalHost};
 pub use labels::brand_icon;
-pub use view::{AgentEventKind, AgentView, Restored};
+pub use view::{AgentEventKind, AgentView, Restored, Services};

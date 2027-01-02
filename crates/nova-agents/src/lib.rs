@@ -19,7 +19,7 @@ mod transcript;
 
 pub use client::{AgentHandle, AgentRequest, SessionStart, connect};
 pub use demo::connect_demo;
-pub use kind::{AgentKind, Approval};
+pub use kind::{AgentKind, Approval, Gateway};
 pub use merge::{Conflict, Merged};
 pub use patch::{file_patch, preview_change, relative_path};
 pub use protocol::{

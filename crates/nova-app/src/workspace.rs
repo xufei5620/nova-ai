@@ -23,10 +23,13 @@ use nova_store::{AgentRecord, Project, SessionSummary, Store};
 
 use self::sidebar::Sidebar;
 use crate::{
-    agent::{AgentEventKind, AgentHost, AgentView, Downloads, Restored},
+    account::{self, AccountEvent},
+    account_view::{AccountView, AccountViewEvent},
+    agent::{AgentEventKind, AgentHost, AgentView, Downloads, Restored, Services},
     chat_view::{ChatEvent, ChatView, Projects},
     composer::{Worker, folder_project, is_folder},
-    model::SharedModels,
+    messages_view::MessagesView,
+    model::{Provider, SharedModels},
     model_menu::ModelMenu,
     settings_view::{SettingsEvent, SettingsView},
     side_panel::{self, SideChats},
@@ -39,12 +42,14 @@ fn search_label() -> &'static str {
     tr("搜索对话", "Search chats")
 }
 
-/// 左侧栏右边显示什么。
+/// 右边显示什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
-    /// 当前的会话。
+    /// 当前会话。
     Session,
     Settings,
+    Account,
+    Messages,
 }
 
 pub struct Workspace {
@@ -66,7 +71,12 @@ pub struct Workspace {
     active: String,
     settings: Entity<SettingsView>,
     models: SharedModels,
+    /// 这个版本没有账号功能时是空的。
+    account: Option<(Entity<AccountView>, Entity<MessagesView>)>,
     page: Page,
+    /// 启动时读完设置和账号、选好第一页之后是 `true`。
+    opened: bool,
+    settings_loaded: bool,
     sidebar: Sidebar,
     /// 从项目里新建、还没发过消息的会话，和它们的项目。
     planned: HashMap<String, String>,
@@ -84,22 +94,20 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = cx.new(|cx| SettingsView::new(store.clone(), models.clone(), window, cx));
-        cx.subscribe_in(&settings, window, |this, _, event, window, cx| {
-            match event {
-                SettingsEvent::LanguageChanged => return this.language_changed(window, cx),
-                SettingsEvent::ModelsListed => return cx.notify(),
-                SettingsEvent::Loaded(_) | SettingsEvent::Saved => {}
-            }
-            // 智能体任务不需要 API 密钥，已经打开时不跳到设置页。
-            let unset = matches!(event, SettingsEvent::Loaded(false))
-                && !this.agents.contains_key(&this.active)
-                && !this.teams.contains_key(&this.active);
-            this.page = if unset { Page::Settings } else { Page::Session };
-            if !unset {
-                this.focus_chat(window, cx);
-            }
-            cx.notify();
-        })
+        cx.subscribe_in(
+            &settings,
+            window,
+            |this, _, event, window, cx| match event {
+                SettingsEvent::LanguageChanged => this.language_changed(window, cx),
+                SettingsEvent::ModelsListed => cx.notify(),
+                SettingsEvent::AgentLoginChanged => this.refresh_agents(cx),
+                SettingsEvent::Loaded => {
+                    this.settings_loaded = true;
+                    this.choose_first_page(window, cx);
+                }
+                SettingsEvent::Saved => this.show_session(window, cx),
+            },
+        )
         .detach();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder(search_label()));
         cx.subscribe(&search, |this, _, event, cx| {
@@ -120,6 +128,7 @@ impl Workspace {
             })
             .detach();
         }
+        let account = Self::watch_account(window, cx);
         let mut this = Self {
             search,
             found: None,
@@ -134,7 +143,10 @@ impl Workspace {
             active: String::new(),
             settings,
             models,
+            account,
             page: Page::Session,
+            opened: false,
+            settings_loaded: false,
             sidebar: Sidebar::default(),
             planned: HashMap::new(),
             notice: notice.map(Into::into),
@@ -226,7 +238,7 @@ impl Workspace {
         let unfinished = self.is_busy(cx)
             || self.settings.read(cx).is_installing(cx)
             || self.has_draft(cx)
-            || self.page == Page::Settings
+            || self.page != Page::Session
             || window.has_active_dialog(cx);
         if !unfinished {
             Self::restart(!window.is_window_active(), cx);
@@ -239,7 +251,101 @@ impl Workspace {
         }
     }
 
+    // ---- 账号 ----
+
+    fn watch_account(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Entity<AccountView>, Entity<MessagesView>)> {
+        let account = account::get(cx)?;
+        cx.observe(&account, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&account, window, |this, _, event, window, cx| {
+            match event {
+                AccountEvent::Loaded => this.choose_first_page(window, cx),
+                AccountEvent::SignedIn => {
+                    this.notice = None;
+                    this.settings.update(cx, |settings, cx| {
+                        settings.activate(Provider::Nova, window, cx)
+                    });
+                }
+                AccountEvent::SignedOut(reason) => this.notice = reason.clone(),
+                AccountEvent::Models => {}
+            }
+            this.refresh_agents(cx);
+            cx.notify();
+        })
+        .detach();
+        let view = cx.new(|cx| AccountView::new(account.clone(), window, cx));
+        cx.subscribe_in(&view, window, |this, _, event, window, cx| match event {
+            AccountViewEvent::Done => this.show_session(window, cx),
+            AccountViewEvent::UseOwnKey => this.show(Page::Settings, cx),
+        })
+        .detach();
+        Some((view, cx.new(|cx| MessagesView::new(account, cx))))
+    }
+
+    /// 启动后该看哪一页：能直接用就是聊天，否则先登录或填密钥。
+    fn choose_first_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let account = account::get(cx);
+        let loading = account.as_ref().is_some_and(|a| a.read(cx).is_loading());
+        if self.opened || !self.settings_loaded || loading {
+            return;
+        }
+        self.opened = true;
+        let signed_in = account.is_some_and(|a| a.read(cx).email().is_some());
+        let ready = {
+            let models = self.models.borrow();
+            models.ready.contains_key(&models.active)
+        };
+        // Claude Code 和 Codex 可以用自己的账号，已经打开时不跳走。
+        let working =
+            self.agents.contains_key(&self.active) || self.teams.contains_key(&self.active);
+        if ready || signed_in || working {
+            self.show_session(window, cx);
+        } else if self.account.is_some() {
+            self.open_account(false, window, cx);
+        } else {
+            self.show(Page::Settings, cx);
+        }
+    }
+
+    fn show(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        cx.notify();
+    }
+
+    fn show_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(Page::Session, cx);
+        self.focus_chat(window, cx);
+    }
+
+    /// `link` 表示直接打开关联已有账号的表单。
+    fn open_account(&mut self, link: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((view, _)) = &self.account {
+            view.update(cx, |view, cx| view.open(link, window, cx));
+            self.show(Page::Account, cx);
+        }
+    }
+
+    fn open_messages(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, view)) = &self.account {
+            view.update(cx, |view, cx| view.open(cx));
+            self.show(Page::Messages, cx);
+        }
+    }
+
+    fn refresh_agents(&self, cx: &mut Context<Self>) {
+        for agent in self.agents.values() {
+            agent.update(cx, |agent, cx| agent.settings_changed(cx));
+        }
+    }
+
     fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        // 消息是服务按语言给的，要重新取。
+        if let (Some((view, _)), Some(account)) = (&self.account, account::get(cx)) {
+            view.update(cx, |view, cx| view.language_changed(window, cx));
+            account.update(cx, |account, cx| account.poll(cx));
+        }
         self.search.update(cx, |input, cx| {
             input.set_placeholder(search_label(), window, cx)
         });
@@ -630,9 +736,9 @@ impl Workspace {
         {
             self.teams.remove(&empty);
         }
-        let (host, store) = (self.agent_host.clone(), self.store.clone());
         let recent = self.recent_folders(folder);
-        let team = cx.new(|cx| TeamView::new(id.clone(), host, store, recent, window, cx));
+        let services = self.services();
+        let team = cx.new(|cx| TeamView::new(id.clone(), services, recent, window, cx));
         let key = id.clone();
         cx.subscribe_in(&team, window, move |this, _, event, window, cx| {
             match event {
@@ -694,6 +800,14 @@ impl Workspace {
         recent
     }
 
+    fn services(&self) -> Services {
+        Services {
+            host: self.agent_host.clone(),
+            models: self.models.clone(),
+            store: self.store.clone(),
+        }
+    }
+
     fn show_agent(
         &mut self,
         id: String,
@@ -703,9 +817,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let recent = self.recent_folders(folder);
-        let (host, store) = (self.agent_host.clone(), self.store.clone());
-        let agent =
-            cx.new(|cx| AgentView::new(id.clone(), host, store, recent, restored, window, cx));
+        let services = self.services();
+        let agent = cx.new(|cx| AgentView::new(id.clone(), services, recent, restored, window, cx));
         let key = id.clone();
         cx.subscribe_in(&agent, window, move |this, _, event, window, cx| {
             this.on_agent_event(&key, event, window, cx)
@@ -1003,15 +1116,18 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.render_sidebar(cx);
-        let content = match (self.chats.get(&self.active), self.agents.get(&self.active)) {
-            _ if self.page == Page::Settings => self.settings.clone().into_any_element(),
-            _ if self.teams.contains_key(&self.active) => {
-                self.teams[&self.active].clone().into_any_element()
-            }
-            (Some(chat), _) => chat.clone().into_any_element(),
-            (None, Some(agent)) => agent.clone().into_any_element(),
-            (None, None) => self.settings.clone().into_any_element(),
+        let (chat, agent) = (self.chats.get(&self.active), self.agents.get(&self.active));
+        let team = self.teams.get(&self.active);
+        let content = match (self.page, &self.account) {
+            (Page::Session, _) => team
+                .map(|team| team.clone().into_any_element())
+                .or_else(|| chat.map(|chat| chat.clone().into_any_element()))
+                .or_else(|| agent.map(|agent| agent.clone().into_any_element())),
+            (Page::Account, Some((account, _))) => Some(account.clone().into_any_element()),
+            (Page::Messages, Some((_, messages))) => Some(messages.clone().into_any_element()),
+            _ => None,
         };
+        let content = content.unwrap_or_else(|| self.settings.clone().into_any_element());
         div()
             .size_full()
             .flex()
@@ -1052,7 +1168,7 @@ impl Render for Workspace {
 
 #[cfg(test)]
 mod tests {
-    use std::{rc::Rc, time::Duration};
+    use std::{rc::Rc, sync::Arc, time::Duration};
 
     use gpui_kit::{AnyWindowHandle, AppContext as _, SharedString, component::WindowExt as _};
     use gpui_kit::{Entity, TestAppContext, WindowHandle, base::Root, test::TestWindowExt as _};
@@ -1060,16 +1176,24 @@ mod tests {
     use nova_store::{AgentRecord, Project, SessionSummary, Store};
 
     use super::{ChatEvent, Page, Workspace, folder_project};
-    use crate::agent::{AgentView, DemoHost};
+    use crate::{
+        account::{self, tests::FakeService},
+        agent::{AgentHost, AgentView, DemoHost},
+        model::{Provider, SharedModels},
+    };
+
+    fn demo_host() -> Arc<dyn AgentHost> {
+        DemoHost::shared(&std::env::temp_dir().join("nova-workspace"))
+    }
 
     fn open(store: Store, cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Workspace>) {
-        let host = DemoHost::shared(&std::env::temp_dir().join("nova-workspace"));
-        open_with(store, host, cx)
+        open_with(store, demo_host(), Default::default(), cx)
     }
 
     fn open_with(
         store: Store,
-        host: std::sync::Arc<dyn crate::agent::AgentHost>,
+        host: Arc<dyn AgentHost>,
+        models: SharedModels,
         cx: &mut TestAppContext,
     ) -> (WindowHandle<Root>, Entity<Workspace>) {
         cx.update(gpui_kit::init);
@@ -1080,9 +1204,8 @@ mod tests {
         });
         let mut view = None;
         let window = cx.add_window(|window, cx| {
-            let workspace = cx.new(|cx| {
-                Workspace::new(backend, Default::default(), host, store, None, window, cx)
-            });
+            let workspace =
+                cx.new(|cx| Workspace::new(backend, models, host, store, None, window, cx));
             view = Some(workspace.clone());
             Root::new(workspace, window, cx)
         });
@@ -1169,7 +1292,7 @@ mod tests {
 
         click(window.into(), "session-a", cx);
         wait(cx, |cx| view.read_with(cx, |view, _| view.active == "a"));
-        view.read_with(cx, |view, _| assert!(view.page != Page::Settings));
+        view.read_with(cx, |view, _| assert!(view.page == Page::Session));
 
         click(window.into(), "new-chat", cx);
         let fresh = view.read_with(cx, |view, _| view.active.clone());
@@ -1196,10 +1319,71 @@ mod tests {
             });
             click(window.into(), "account", cx);
             cx.run_until_parked();
-            view.read_with(cx, |view, _| assert!(view.page != Page::Settings));
+            view.read_with(cx, |view, _| assert!(view.page == Page::Session));
             cx.simulate_keystrokes(window.into(), "down enter");
             view.read_with(cx, |view, _| assert!(view.page == Page::Settings));
         }
+    }
+
+    /// 没有编译进服务地址时，没有铃铛、登录和余额，只剩“未登录”和设置。
+    #[gpui_kit::test]
+    fn hides_the_account_without_a_service(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (window, view) = open(Store::in_memory().unwrap(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.page == Page::Settings)
+        });
+        let shown = |id: &'static str, cx: &mut TestAppContext| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find(id).is_some()
+            })
+            .unwrap()
+        };
+        assert!(shown("account", cx) && !shown("nova-for-agents", cx));
+        for collapsed in [false, true] {
+            view.update(cx, |view, cx| {
+                view.sidebar.collapsed = collapsed;
+                cx.notify();
+            });
+            assert!(shown("account", cx) && !shown("messages", cx));
+        }
+        view.update(cx, |view, cx| {
+            view.page = Page::Session;
+            cx.notify();
+        });
+        // 菜单里第一个能点的就是设置，没有登录。
+        click(window.into(), "account", cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "down enter");
+        view.read_with(cx, |view, _| assert_eq!(view.page, Page::Settings));
+    }
+
+    /// 没登录时先看到登录页；登录后模型换成 Nova 的，铃铛里能看消息。
+    #[gpui_kit::test]
+    fn signs_in_and_reads_messages(cx: &mut TestAppContext) {
+        let service = FakeService::start();
+        let models = SharedModels::default();
+        let store = Store::in_memory().unwrap();
+        let account = account::tests::start(&service, store.clone(), models.clone(), cx);
+        let (window, view) = open_with(store, demo_host(), models.clone(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.page == Page::Account)
+        });
+        account::tests::sign_in(&account, cx);
+        assert_eq!(models.borrow().active, Provider::Nova);
+
+        click(window.into(), "messages", cx);
+        view.read_with(cx, |view, _| assert_eq!(view.page, Page::Messages));
+        wait(cx, |_| service.received("GET /api/inbox"));
+        click(window.into(), "read-all", cx);
+        account.read_with(cx, |account, _| assert_eq!(account.unread(), 0));
+
+        account.update(cx, |account, cx| account.sign_out(cx));
+        click(window.into(), "account", cx);
+        cx.run_until_parked();
+        cx.simulate_keystrokes(window.into(), "down enter");
+        view.read_with(cx, |view, _| assert_eq!(view.page, Page::Account));
     }
 
     /// 有回复在生成时不重启，结束后才真的去更新。
@@ -1393,7 +1577,7 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let data = root.join("data");
         let host = || DemoHost::shared(&data);
-        let (window, view) = open_with(store.clone(), host(), cx);
+        let (window, view) = open_with(store.clone(), host(), Default::default(), cx);
         cx.update_window(window.into(), |_, window, cx| {
             view.update(cx, |view, cx| {
                 view.switch_to_team(Some(dir.clone()), "写两句话".into(), vec![], window, cx)
@@ -1446,7 +1630,7 @@ mod tests {
 
         // 重新打开后还能撤回，成员的会话不单独列出来。
         cx.run_until_parked();
-        let (window, view) = open_with(store.clone(), host(), cx);
+        let (window, view) = open_with(store.clone(), host(), Default::default(), cx);
         wait(cx, |cx| {
             view.read_with(cx, |view, _| view.sessions.len() == 1)
         });

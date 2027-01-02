@@ -5662,6 +5662,7 @@ dependencies = [
  "gpui-webview",
  "ignore",
  "image",
+ "jiff 1.2.0",
  "nova-agents",
  "nova-core",
  "nova-documents",
