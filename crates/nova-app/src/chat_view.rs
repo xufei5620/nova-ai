@@ -1,3 +1,5 @@
+mod mail;
+
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -20,7 +22,7 @@ use gpui_kit::{
     *,
 };
 use nova_agents::AgentKind;
-use nova_bots::{BOT_CARD, Bot, Draft};
+use nova_bots::{Ability, BOT_CARD, Bot, CONNECT_CARD, Draft, MAIL_CARD};
 use nova_core::{
     Attachment, AttachmentContent, Backend, ChatSession, Message, MessageStatus, Note, NoteKind,
     Picture, Role, SessionEvent, Shape, tr,
@@ -60,6 +62,8 @@ fn placeholder() -> &'static str {
 }
 
 pub enum ChatEvent {
+    /// 去连接邮箱。
+    ConnectMail,
     /// 用户发出了一条消息。第一条消息决定标题。
     Sent(SessionSummary),
     SaveFailed(String),
@@ -121,6 +125,8 @@ impl Drop for Reading {
 }
 
 pub struct ChatView {
+    /// 正在发或没发出去的邮件草稿。
+    mail: HashMap<mail::Place, mail::Sending>,
     id: String,
     store: Store,
     backend: Rc<dyn Backend>,
@@ -230,6 +236,7 @@ impl ChatView {
             panel,
             bot: None,
             relays_shown: Vec::new(),
+            mail: HashMap::new(),
             aside: None,
             reply: None,
             _subscription: subscription,
@@ -613,6 +620,9 @@ impl ChatView {
             .update(cx, |panel, cx| panel.close_figures(figure_id(len, 0), cx));
         self.reasoning_shown.retain(|index, _| *index < len);
         self.relays_shown.retain(|(index, _)| *index < len);
+        // 正在发的留着，免得重复发。
+        self.mail
+            .retain(|(index, _), state| *index < len || matches!(state, mail::Sending::Busy));
         self.scroller
             .update(cx, |scroller, cx| scroller.splice(len..old, 0, cx));
         drop(self.store.truncate_messages(&self.id, len));
@@ -939,7 +949,7 @@ impl ChatView {
         let (mut relays, mut cards) = (Vec::new(), Vec::new());
         let message = &self.session.messages()[index];
         let running = message.status == MessageStatus::Streaming;
-        for (at, Note { kind, .. }) in message.notes.iter().enumerate() {
+        for (at, Note { id, kind }) in message.notes.iter().enumerate() {
             match kind {
                 NoteKind::Relay {
                     from,
@@ -964,6 +974,15 @@ impl ChatView {
                     if let Ok(draft) = serde_json::from_str::<Draft>(data) {
                         cards.push(self.render_proposal(index * 100 + at, draft, cx));
                     }
+                }
+                NoteKind::Card { kind, data } if kind == MAIL_CARD => {
+                    if let Ok(draft) = serde_json::from_str(data) {
+                        let place = (index, id.clone());
+                        cards.push(self.render_mail(index * 100 + at, place, draft, cx));
+                    }
+                }
+                NoteKind::Card { kind, .. } if kind == CONNECT_CARD => {
+                    cards.push(self.render_connect_mail(index * 100 + at, cx));
                 }
                 // 更新的版本做的卡片，这里不认识。
                 NoteKind::Card { .. } => {}
@@ -1045,6 +1064,11 @@ impl ChatView {
                     this.focus_input(window, cx);
                 }))
         });
+        let no_mail = bot.can(Ability::Mail)
+            && self
+                .bot
+                .as_ref()
+                .is_some_and(|(bots, _)| bots.read(cx).mailboxes().is_empty());
         div()
             .size_full()
             .flex()
@@ -1062,6 +1086,14 @@ impl ChatView {
                     .text_color(cx.theme().muted_foreground)
                     .child(SharedString::from(bot.purpose.clone())),
             )
+            .when(no_mail, |this| {
+                this.child(
+                    Button::new("connect-mail-first")
+                        .primary()
+                        .label(tr("连接邮箱", "Connect mailbox"))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::ConnectMail))),
+                )
+            })
             .child(
                 div()
                     .pt_2()

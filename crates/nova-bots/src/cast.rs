@@ -13,7 +13,12 @@ use nova_providers::{Answer, Extras, ProviderConfig, RequestError, Tool, Tools, 
 use nova_web::{Sites, Web};
 use serde_json::{Value, json};
 
-use crate::{Ability, Bot, Draft, draft::DRAFT_RULES, parse_draft};
+use crate::{
+    Ability, Bot, Draft,
+    draft::DRAFT_RULES,
+    mail::{self, Mail, Mailbox},
+    parse_draft,
+};
 
 /// 一条回复里最多传这么多次话，免得几个 bot 聊个没完。
 const MAX_RELAYS: usize = 12;
@@ -48,6 +53,8 @@ pub struct Cast {
     pub now: String,
     /// 去哪里搜资料。
     pub sites: Sites,
+    /// 用户连接好的邮箱。
+    pub mail: Vec<Mailbox>,
 }
 
 impl Cast {
@@ -66,6 +73,7 @@ pub fn run(cast: Cast, bot: &str, history: &[Message]) -> EventStream {
         let web = Web::new(cast.sites.clone(), said(&cast, &member.bot, &history));
         let job = Arc::new(Job {
             web,
+            mail: Mail::new(cast.mail.clone()),
             cast,
             past: past(&history),
             files: history
@@ -75,8 +83,28 @@ pub fn run(cast: Cast, bot: &str, history: &[Message]) -> EventStream {
                 .collect(),
             relays: AtomicUsize::new(0),
         });
+        let history: Vec<_> = history.iter().map(with_cards).collect();
         answer(job, member, Vec::new(), &history, &tx).await
     })
+}
+
+/// 回复下面的卡片也告诉模型，否则用户说“再短一点”“发了吗”时它不知道在说什么。
+fn with_cards(message: &Message) -> Message {
+    let mut message = message.clone();
+    for note in &message.notes {
+        let NoteKind::Card { kind, data } = &note.kind else {
+            continue;
+        };
+        let about = match kind.as_str() {
+            BOT_CARD => "a proposed bot, which the user may or may not have saved",
+            mail::MAIL_CARD => "a mail draft; it was sent only if \"sent\" has a time",
+            _ => continue,
+        };
+        message.text.push_str(&format!(
+            "\n\n[Card shown below this reply, {about}: {data}]"
+        ));
+    }
+    message
 }
 
 /// 之前传过的话，同一个对话里再找同一个 bot 时让它记得。
@@ -120,6 +148,7 @@ fn said(cast: &Cast, bot: &Bot, history: &[Message]) -> String {
 /// 一条回复的全过程共用的东西。
 struct Job {
     web: Web,
+    mail: Mail,
     cast: Cast,
     past: Vec<(String, String, String, String)>,
     /// 用户在这个对话里给过的文件。
@@ -387,6 +416,9 @@ impl Tools for Kit {
         if self.bot.can(Ability::Web) {
             tools.extend(web_tools());
         }
+        if self.bot.can(Ability::Mail) {
+            tools.extend(mail::tools(&self.job.cast.mail));
+        }
         // 只有直接和用户说话的时候才提议。
         if self.bot.can(Ability::Design) && self.chain.is_empty() {
             tools.push((
@@ -421,7 +453,7 @@ impl Tools for Kit {
                 text("query")
             ),
             OPEN => format!("- {} {}", tr("打开", "Opening"), text("url")),
-            _ => String::new(),
+            _ => mail::describe(name, arguments),
         }
     }
 
@@ -442,6 +474,9 @@ impl Tools for Kit {
                 }
                 SEARCH => web.search_pages(text("query")).await,
                 OPEN => web.open(text("url"), &self.bot.sources).await,
+                mail::LIST | mail::READ | mail::DRAFT if self.bot.can(Ability::Mail) => {
+                    self.job.mail.call(name, arguments, &self.tx).await
+                }
                 _ => "Error: no such tool.".into(),
             }
         })

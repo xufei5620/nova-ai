@@ -1066,9 +1066,10 @@ impl Workspace {
     ) {
         let (mut backend, store) = (self.backend.clone(), self.store.clone());
         if let Some(bot) = &bot {
-            let bots = self.bots.read(cx).shared();
+            let bots = self.bots.read(cx);
             backend = Rc::new(BotBackend::new(
-                bots,
+                bots.shared(),
+                bots.shared_mail(),
                 bot.clone(),
                 self.models.clone(),
                 backend,
@@ -1334,6 +1335,11 @@ impl Workspace {
                 self.page = Page::Bots;
                 self.bots_view
                     .update(cx, |view, cx| view.save_chat(history, window, cx));
+            }
+            ChatEvent::ConnectMail => {
+                self.page = Page::Bots;
+                self.bots_view
+                    .update(cx, |view, cx| view.show_mail(window, cx));
             }
             ChatEvent::ReviewBot(bot) => self.edit_bot(Some((**bot).clone()), window, cx),
             ChatEvent::EditBot(id) => {

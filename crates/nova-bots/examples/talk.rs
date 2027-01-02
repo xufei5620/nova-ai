@@ -32,6 +32,7 @@ fn main() {
         language: "Simplified Chinese".into(),
         now: var("NOVA_NOW", "Saturday 2027-01-02 12:00"),
         sites: Sites::default(),
+        mail: Vec::new(),
     };
     let mut args = env::args().skip(1);
     let bot = args.next().expect("bot");

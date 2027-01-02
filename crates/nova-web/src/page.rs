@@ -67,7 +67,7 @@ fn decode(body: &[u8], kind: &str) -> String {
         let rest = text.split("charset=").nth(1)?;
         let rest = rest.trim_start_matches(['"', '\'', ' ']);
         let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
-        Encoding::for_label(rest[..end.unwrap_or(rest.len())].as_bytes())
+        Encoding::for_label(&rest.as_bytes()[..end.unwrap_or(rest.len())])
     };
     let head = String::from_utf8_lossy(&body[..body.len().min(2048)]).to_ascii_lowercase();
     let encoding = label(kind).or_else(|| label(&head)).unwrap_or(UTF_8);

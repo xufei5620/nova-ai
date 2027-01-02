@@ -6,11 +6,12 @@ use nova_bots::{Bot, Cast, Member, Sites, run};
 use nova_core::{Backend, EventStream, Message, tr};
 use nova_providers::ProviderConfig;
 
-use super::SharedBots;
+use super::{SharedBots, SharedMail};
 use crate::model::{Models, Provider, SharedModels};
 
 pub struct BotBackend {
     bots: SharedBots,
+    mail: SharedMail,
     id: String,
     models: SharedModels,
     /// 没有配置模型时由它来说明原因；演示模式下由它来回答。
@@ -18,9 +19,16 @@ pub struct BotBackend {
 }
 
 impl BotBackend {
-    pub fn new(bots: SharedBots, id: String, models: SharedModels, plain: Rc<dyn Backend>) -> Self {
+    pub fn new(
+        bots: SharedBots,
+        mail: SharedMail,
+        id: String,
+        models: SharedModels,
+        plain: Rc<dyn Backend>,
+    ) -> Self {
         Self {
             bots,
+            mail,
             id,
             models,
             plain,
@@ -86,6 +94,7 @@ impl Backend for BotBackend {
                 .strftime("%A %Y-%m-%d %H:%M (%Z)")
                 .to_string(),
             sites: Sites::default(),
+            mail: self.mail.borrow().clone(),
         };
         run(cast, &self.id, history)
     }

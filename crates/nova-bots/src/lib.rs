@@ -6,6 +6,7 @@
 mod bot;
 mod cast;
 mod draft;
+mod mail;
 mod preset;
 mod scan;
 mod skill;
@@ -13,6 +14,7 @@ mod skill;
 pub use bot::{Ability, Bot, Friends, MAX_NAME, ModelChoice, unique_name};
 pub use cast::{BOT_CARD, Cast, Member, run};
 pub use draft::{Draft, draft_prompt, parse_draft};
+pub use mail::{CONNECT_CARD, MAIL_CARD, Mailbox};
 pub use preset::{NOVA, presets};
 pub use scan::{Warning, scan};
 pub use skill::{ImportError, Pack, export, import};

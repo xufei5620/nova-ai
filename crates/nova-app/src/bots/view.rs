@@ -18,6 +18,7 @@ use nova_core::{Backend, Message, tr};
 use super::{
     Bots, avatar, draft,
     form::{BotForm, FormEvent},
+    mail::{MailEvent, MailForm},
 };
 use crate::model::SharedModels;
 
@@ -31,6 +32,7 @@ impl EventEmitter<BotsEvent> for BotsView {}
 enum Screen {
     Home,
     Edit(Entity<BotForm>),
+    Mail(Entity<MailForm>),
     /// 别人分享的，用户看过再决定要不要。
     Import(Box<Pack>),
 }
@@ -114,6 +116,19 @@ impl BotsView {
             form.clone()
                 .update(cx, |form, cx| form.wait_for(draft, window, cx));
         }
+    }
+
+    /// 连接和断开邮箱。
+    pub fn show_mail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bots = self.bots.clone();
+        let form = cx.new(|cx| MailForm::new(bots, window, cx));
+        cx.subscribe(&form, |this, _, event, cx| match event {
+            MailEvent::Close => this.home(cx),
+        })
+        .detach();
+        self.note = None;
+        self.screen = Screen::Mail(form);
+        cx.notify();
     }
 
     fn pick(&mut self, cx: &mut Context<Self>) {
@@ -286,6 +301,14 @@ impl BotsView {
             let (copy, to_copy) = (this.clone(), bot.clone());
             let (share, to_share) = (this.clone(), bot.clone());
             let (delete, to_delete) = (this.clone(), bot.clone());
+            let mailboxes = this.clone();
+            let menu = menu.when(bot.can(Ability::Mail), |menu| {
+                menu.item(item(tr("邮箱账号…", "Mailboxes…"), Lucide::Mail).on_click(
+                    move |_, window, cx| {
+                        let _ = mailboxes.update(cx, |this, cx| this.show_mail(window, cx));
+                    },
+                ))
+            });
             menu.item(item(tr("重命名", "Rename"), Lucide::Pencil).on_click(
                 move |_, window, cx| {
                     let (this, id) = (rename.clone(), to_rename.id.clone());
@@ -650,6 +673,7 @@ impl Render for BotsView {
         let body = match &self.screen {
             Screen::Home => self.render_home(cx),
             Screen::Edit(form) => div().child(form.clone()),
+            Screen::Mail(form) => div().child(form.clone()),
             Screen::Import(pack) => self.render_import(pack, cx),
         };
         div()

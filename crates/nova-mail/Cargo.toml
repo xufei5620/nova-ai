@@ -1,0 +1,18 @@
+[package]
+name = "nova-mail"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+nova-core.workspace = true
+nova-providers.workspace = true
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+mail-parser = { version = "1.1", features = ["full_encoding"] }
+# 连接由这里建立，好让它和收信一样能走系统代理。
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-native-tls"] }
+tokio-native-tls = "0.3"
+tokio = { version = "1", features = ["io-util", "net", "time"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+jiff = "1"

@@ -2,6 +2,7 @@
 
 mod backend;
 mod form;
+mod mail;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -15,6 +16,7 @@ use nova_core::{Backend, Message, SessionEvent, tr};
 use nova_store::Store;
 
 pub use backend::BotBackend;
+pub use mail::SharedMail;
 pub use view::{BotsEvent, BotsView};
 
 /// 所有 bot，自带的在前。后端回答时也读它，所以改了之后下一句话就按新的来。
@@ -28,6 +30,8 @@ pub struct Bots {
     changed: Vec<String>,
     /// 哪个会话是和哪个 bot 聊的。
     sessions: HashMap<String, String>,
+    /// 连接好的邮箱。
+    mail: SharedMail,
     pub error: Option<SharedString>,
 }
 
@@ -54,11 +58,13 @@ impl Bots {
             });
         })
         .detach();
+        Self::load_mail(&store, cx);
         Self {
             store,
             list: Rc::new(RefCell::new(presets())),
             changed: Vec::new(),
             sessions: HashMap::new(),
+            mail: SharedMail::default(),
             error: None,
         }
     }

@@ -23,5 +23,6 @@ pub use extras::{Answer, Extras, Tool, Tools, reply};
 pub use http::{ConfigError, HttpBackend, Protocol, ProviderConfig, runtime, stream};
 pub use images::{DrawingOptions, draw, draw_with};
 pub use models::{ModelList, list_models};
+pub use reqwest::Url;
 pub use route::{RequestError, system_proxy};
 pub use videos::{FilmEvent, FilmOptions, FilmStream, extend, film, follow};
