@@ -1,5 +1,6 @@
 //! 自动更新的界面：设置页的“更新”一节，和侧栏的“重启更新”按钮。
 
+use crate::choice::Choice as _;
 use std::time::Duration;
 
 use crate::links::SafeLinks as _;
@@ -7,7 +8,7 @@ use futures_util::StreamExt as _;
 use gpui_kit::{
     assets::IconName,
     component::{
-        ActiveTheme as _, Disableable as _, Selectable as _,
+        ActiveTheme as _, Disableable as _,
         button::{Button, ButtonVariants as _},
         text::TextView,
     },
@@ -429,7 +430,7 @@ impl Render for Updates {
                                 Mode::Notify => tr("只提醒", "Notify me"),
                                 Mode::Manual => tr("手动", "Manual"),
                             })
-                            .selected(mode == self.mode)
+                            .picked(mode == self.mode, cx)
                             .on_click(cx.listener(move |this, _, _, cx| this.set_mode(mode, cx)))
                     })),
             )
@@ -461,7 +462,7 @@ impl Render for Updates {
                                 Channel::Stable => tr("正式版", "Stable"),
                                 Channel::Beta => tr("测试版", "Beta"),
                             })
-                            .selected(channel == self.channel)
+                            .picked(channel == self.channel, cx)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_channel(channel, cx)
                             }))

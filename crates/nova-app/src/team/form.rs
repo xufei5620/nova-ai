@@ -1,10 +1,11 @@
 //! 开始之前：选文件夹，决定由主 AI 安排还是自己组队。
 
+use crate::choice::Choice as _;
 use std::{collections::HashMap, path::PathBuf};
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
+        ActiveTheme as _, Icon, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputState},
         menu::{DropdownMenu as _, PopupMenuItem},
@@ -231,7 +232,7 @@ impl Form {
             Button::new(id)
                 .small()
                 .label(label)
-                .selected(self.own == own)
+                .picked(self.own == own, cx)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.form.set_own(own, window, cx);
                     cx.notify();

@@ -1,8 +1,9 @@
 //! 编辑一个 bot：名字、帮什么忙、怎么做，以及它能用什么。
 
+use crate::choice::Choice as _;
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _,
+        ActiveTheme as _, Disableable as _, IconName, Sizable as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
@@ -353,7 +354,7 @@ impl BotForm {
             Button::new(id)
                 .small()
                 .label(label)
-                .selected(selected)
+                .picked(selected, cx)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let friends = friends.clone();
                     this.change(|bot| bot.friends = friends, cx)

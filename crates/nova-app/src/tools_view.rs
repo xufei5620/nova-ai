@@ -2,6 +2,7 @@
 //!
 //! 每个工具的下载各走各的线程，离开这一页或同时聊天都不受影响。
 
+use crate::choice::Choice as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -13,8 +14,7 @@ use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt as _;
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-        StyledExt as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         checkbox::Checkbox,
         progress::Progress as Bar,
@@ -643,7 +643,7 @@ impl ToolsView {
                     .ghost()
                     .small()
                     .label(label)
-                    .selected(current == Some(mode))
+                    .picked(current == Some(mode), cx)
                     .disabled(self.switching.is_some())
                     .on_click(
                         cx.listener(move |this, _, _, cx| {

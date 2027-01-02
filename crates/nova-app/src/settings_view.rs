@@ -1,3 +1,4 @@
+use crate::choice::Choice as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     time::Duration,
@@ -866,7 +867,7 @@ impl SettingsView {
                     .children(options.map(|(direct, label)| {
                         Button::new(SharedString::from(format!("{}-direct-{direct}", provider.key())))
                             .label(label)
-                            .selected(direct == current)
+                            .picked(direct == current, cx)
                             .disabled(self.saving)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.set_direct(provider, direct, window, cx)
@@ -1069,7 +1070,7 @@ impl SettingsView {
                     Button::new(provider.key())
                         .icon(provider.icon())
                         .label(provider.label())
-                        .selected(provider == self.provider)
+                        .picked(provider == self.provider, cx)
                         .disabled(self.saving)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.error = None;
@@ -1133,7 +1134,7 @@ impl SettingsView {
                 choices().children(ThemeChoice::ALL.into_iter().map(|theme| {
                     Button::new(("theme", theme as usize))
                         .label(theme.label())
-                        .selected(theme == self.theme)
+                        .picked(theme == self.theme, cx)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.set_theme(theme, window, cx)
                         }))
@@ -1144,7 +1145,7 @@ impl SettingsView {
                 choices().children(LanguageChoice::ALL.into_iter().map(|language| {
                     Button::new(("language", language as usize))
                         .label(language.label())
-                        .selected(language == self.language)
+                        .picked(language == self.language, cx)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.set_language(language, window, cx)
                         }))
@@ -1155,7 +1156,7 @@ impl SettingsView {
                 choices().children(HotkeyChoice::ALL.into_iter().map(|hotkey| {
                     Button::new(("hotkey", hotkey as usize))
                         .label(hotkey.label())
-                        .selected(hotkey == self.hotkey)
+                        .picked(hotkey == self.hotkey, cx)
                         .on_click(cx.listener(move |this, _, _, cx| this.set_hotkey(hotkey, cx)))
                 })),
             )

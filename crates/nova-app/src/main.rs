@@ -7,6 +7,7 @@ mod attachments;
 mod bots;
 mod brand;
 mod chat_view;
+mod choice;
 mod composer;
 mod draft;
 mod draw_request;

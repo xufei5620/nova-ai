@@ -5,6 +5,7 @@ mod files;
 mod paper;
 mod prices;
 
+use crate::choice::Choice as _;
 use std::{
     path::PathBuf,
     sync::{
@@ -17,8 +18,7 @@ use crate::links::SafeLinks as _;
 use futures_util::StreamExt as _;
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-        StyledExt as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
         button::{Button, ButtonVariants as _},
         text::{TextView, TextViewState},
     },
@@ -666,7 +666,7 @@ impl ResearchView {
                     .map(|(option, label)| {
                         Button::new(("research-answer", index * 10 + option))
                             .label(label)
-                            .selected(ask.answers[index] == option)
+                            .picked(ask.answers[index] == option, cx)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.change(|ask| ask.answers[index] = option, cx)
                             }))
@@ -683,7 +683,7 @@ impl ResearchView {
                 Button::new((id, index))
                     .icon(choice.provider.icon())
                     .label(choice.label())
-                    .selected(index == picked)
+                    .picked(index == picked, cx)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let set = |ask: &mut Ask| {
                             if writer {
@@ -902,7 +902,7 @@ impl ResearchView {
         let packs = Pack::ALL.into_iter().enumerate().map(|(index, pack)| {
             Button::new(("research-pack", index))
                 .label(pack.name())
-                .selected(checked.report.pack == pack)
+                .picked(checked.report.pack == pack, cx)
                 .on_click(cx.listener(move |this, _, _, cx| this.set_pack(pack, cx)))
         });
         let found = if checked.report.references == 0 && checked.report.issues.is_empty() {
