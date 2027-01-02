@@ -12,6 +12,27 @@ pub fn text(requests: &[&str], reply: &str, files: &[String], next: &str) -> Str
     recap(requests, reply, files) + &format!("{}\n{next}", tr("接下来要做：", "Next:"))
 }
 
+/// 会话的标题：接着做时用“接下来要做”的内容，没写就用最早的要求，平时是第一行。
+pub fn title(text: &str) -> &str {
+    fn first(text: &str) -> Option<&str> {
+        text.lines().map(str::trim).find(|line| !line.is_empty())
+    }
+    let after = |zh: &str, en: &str| {
+        let found = [zh, en].iter().find_map(|mark| text.split_once(*mark));
+        found.and_then(|(_, rest)| first(rest))
+    };
+    let handed = ["之前的要求：\n", "Earlier requests:\n"];
+    let next = handed
+        .iter()
+        .any(|mark| text.starts_with(mark))
+        .then(|| {
+            after("\n接下来要做：\n", "\nNext:\n")
+                .or_else(|| after("之前的要求：\n", "Earlier requests:\n"))
+        })
+        .flatten();
+    next.or_else(|| first(text)).unwrap_or_default()
+}
+
 /// 到现在为止做了什么。什么都还没做时是空的，否则以空行结尾。
 pub fn recap(requests: &[&str], reply: &str, files: &[String]) -> String {
     let skipped = requests.len().saturating_sub(MAX_REQUESTS);
@@ -60,7 +81,7 @@ fn shorten(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{aside, text};
+    use super::{aside, text, title};
 
     #[test]
     fn keeps_the_first_and_latest_requests() {
@@ -72,6 +93,9 @@ mod tests {
         assert!(!result.contains("要求4") && result.contains("（已截短）"));
         assert!(result.ends_with("改过的文件：\na.txt\n\n接下来要做：\n继续"));
         assert_eq!(text(&[], " ", &[], ""), "接下来要做：\n");
+        assert_eq!(title(&result), "继续");
+        assert_eq!(title(&text(&["做网页"], "", &[], "")), "做网页");
+        assert_eq!(title("\n你好\n再见"), "你好");
         assert_eq!(aside("", "为什么？"), "为什么？");
         assert!(aside("最后的回复：\n好\n\n", "为什么？").ends_with("好\n\n我的问题：\n为什么？"));
     }

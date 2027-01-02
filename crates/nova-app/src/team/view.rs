@@ -33,6 +33,7 @@ use crate::{
     },
     attachments::Source,
     composer::{Worker, composer, send_button, stop_button, worker_picker},
+    handoff,
     model::SharedModels,
     reply_text::shown,
 };
@@ -401,7 +402,7 @@ impl TeamView {
         let (Some(folder), Some(roster)) = (self.form.folder.clone(), self.form.roster(cx)) else {
             return false;
         };
-        let line = goal.lines().next().unwrap_or_default();
+        let line = handoff::title(&goal);
         let summary = SessionSummary {
             id: self.id.clone(),
             title: line.chars().take(TITLE_CHARS).collect(),

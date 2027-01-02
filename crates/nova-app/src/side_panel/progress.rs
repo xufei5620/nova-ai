@@ -50,8 +50,8 @@ fn section(title: String, cx: &App) -> Div {
     )
 }
 
-/// 计划的每一步，对话和右侧栏里长得一样。
-pub fn plan_steps(plan: &[PlanStep], cx: &App) -> Div {
+/// 计划的每一步，对话和右侧栏里长得一样。停下以后，没做完的不再显示进行中。
+pub fn plan_steps(plan: &[PlanStep], running: bool, cx: &App) -> Div {
     let muted = cx.theme().muted_foreground;
     div()
         .flex()
@@ -61,8 +61,8 @@ pub fn plan_steps(plan: &[PlanStep], cx: &App) -> Div {
         .children(plan.iter().map(|step| {
             let icon = match step.status {
                 PlanStepStatus::Completed => IconName::CircleCheck,
-                PlanStepStatus::InProgress => IconName::LoaderCircle,
-                PlanStepStatus::Pending => IconName::Minus,
+                PlanStepStatus::InProgress if running => IconName::LoaderCircle,
+                PlanStepStatus::InProgress | PlanStepStatus::Pending => IconName::Minus,
             };
             div()
                 .flex()
@@ -119,7 +119,7 @@ pub fn render(progress: Progress, cx: &App) -> AnyElement {
         .count();
     let plan = (!progress.plan.is_empty()).then(|| {
         let title = format!("{} {done}/{}", tr("计划", "Plan"), progress.plan.len());
-        section(title, cx).child(plan_steps(&progress.plan, cx))
+        section(title, cx).child(plan_steps(&progress.plan, progress.running, cx))
     });
     // 新的在最上面，不用往下翻。
     let steps = (!progress.steps.is_empty()).then(|| {
@@ -130,6 +130,9 @@ pub fn render(progress: Progress, cx: &App) -> AnyElement {
         section(title.into(), cx).children(progress.steps.into_iter().rev().take(MAX_STEPS).map(
             |step| {
                 let (label, color) = match step.state {
+                    StepState::Running if !progress.running => {
+                        (tr("没做完", "Not finished"), muted)
+                    }
                     StepState::Running => (tr("进行中", "Running"), muted),
                     StepState::Waiting => (tr("等你批准", "Waiting for you"), theme.warning),
                     StepState::Done => ("", muted),

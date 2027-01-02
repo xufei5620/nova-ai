@@ -843,8 +843,7 @@ impl ChatView {
             Some(attachment) if m.text.is_empty() => &attachment.name,
             _ => &m.text,
         });
-        let line = text.lines().next().unwrap_or_default();
-        line.chars().take(TITLE_CHARS).collect()
+        handoff::title(text).chars().take(TITLE_CHARS).collect()
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {

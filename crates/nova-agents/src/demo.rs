@@ -23,7 +23,7 @@ pub fn connect_demo(cwd: PathBuf) -> (AgentHandle, UnboundedReceiver<AgentEvent>
             cwd,
             events,
             next: 0,
-            chosen: ["default", "large", "medium"].map(Into::into),
+            chosen: ["default", "large", "medium", "off"].map(Into::into),
         };
         demo.emit(AgentEvent::Ready {
             id: "demo".into(),
@@ -52,7 +52,7 @@ struct Demo {
     events: UnboundedSender<AgentEvent>,
     next: u64,
     /// 权限、模型和思考强度现在的值。
-    chosen: [String; 3],
+    chosen: [String; 4],
 }
 
 impl Demo {
@@ -84,6 +84,7 @@ impl Demo {
                     ("default", "Manual"),
                     ("acceptEdits", "Accept edits"),
                     ("plan", "Plan"),
+                    ("bypassPermissions", "Bypass permissions"),
                 ],
             ),
             option(
@@ -98,6 +99,7 @@ impl Demo {
                 "thought_level",
                 &[("medium", "Medium"), ("high", "High")],
             ),
+            option(3, "fast-mode", "speed", &[("off", "Off"), ("fast", "Fast")]),
         ]
     }
 
@@ -117,7 +119,9 @@ impl Demo {
     }
 
     fn set_option(&mut self, id: &str, value: String) {
-        let index = ["mode", "model", "effort"].iter().position(|o| *o == id);
+        let index = ["mode", "model", "effort", "fast-mode"]
+            .iter()
+            .position(|o| *o == id);
         self.chosen[index.unwrap_or(0)] = value;
         self.emit(AgentEvent::Options(self.options()));
     }
@@ -295,7 +299,8 @@ impl Demo {
             }]),
             ..Default::default()
         };
-        let allowed = self.chosen[0] == "acceptEdits" || {
+        let free = ["acceptEdits", "bypassPermissions"];
+        let allowed = free.contains(&self.chosen[0].as_str()) || {
             let Some(allowed) = self.ask(edit.clone(), inbox) else {
                 return TurnEnd::Cancelled;
             };

@@ -1148,7 +1148,7 @@ impl AgentView {
             .map(|attachment| attachment.name.clone())
             .chain(names)
             .collect();
-        let line = prompt.text.lines().next().unwrap_or_default();
+        let line = handoff::title(&prompt.text);
         let title = if line.is_empty() { &files[0] } else { line };
         let summary = SessionSummary {
             id: self.id.clone(),
@@ -2881,7 +2881,9 @@ impl AgentView {
         for index in group.filter(|_| open) {
             rows.extend(match &self.log.entries()[index] {
                 Entry::Tool(tool) => Some(self.render_tool(index, tool, cx).into_any_element()),
-                Entry::Plan { steps } => Some(side_panel::plan_steps(steps, cx).into_any_element()),
+                Entry::Plan { steps } => {
+                    Some(side_panel::plan_steps(steps, self.running, cx).into_any_element())
+                }
                 _ => self.render_thought(index, only_thoughts, cx),
             });
         }
@@ -3022,7 +3024,7 @@ impl AgentView {
                             .id("plan-steps")
                             .max_h(px(200.))
                             .overflow_y_scroll()
-                            .child(side_panel::plan_steps(plan, cx)),
+                            .child(side_panel::plan_steps(plan, self.running, cx)),
                     )
                 })
                 .into_any_element(),
@@ -3137,6 +3139,9 @@ impl AgentView {
             tr("出错停下了", "Stopped by an error").into()
         } else {
             took.map(|took| format!("{} {took}", tr("这一轮结束了，用时", "Finished in")))
+                .or_else(|| {
+                    (!turn.is_empty()).then(|| tr("这一轮已经停了", "This turn has stopped").into())
+                })
                 .unwrap_or_default()
         };
         let plan = turn.iter().rev().find_map(|entry| match entry {

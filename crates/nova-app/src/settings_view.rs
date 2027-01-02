@@ -15,7 +15,7 @@ use gpui_kit::{
     *,
 };
 use nova_core::tr;
-use nova_providers::{ConfigError, ModelList, ProviderConfig, RequestError, list_models};
+use nova_providers::{ModelList, ProviderConfig, RequestError, list_models};
 use nova_store::{Store, load_api_key, save_api_key};
 
 use crate::{
@@ -638,7 +638,13 @@ impl SettingsView {
                     } else {
                         Some(typed.clone())
                     };
-                    let key = key.ok_or_else(|| ConfigError::EmptyKey.to_string())?;
+                    let key = key.ok_or_else(|| {
+                        tr(
+                            "这个接口地址还没有存过密钥，请填写 API 密钥",
+                            "No key is saved for this address yet. Enter an API key",
+                        )
+                        .to_string()
+                    })?;
                     let config =
                         ProviderConfig::new(provider.protocol(), &key_url, &key_model, &key)
                             .map_err(|e| e.to_string())?;

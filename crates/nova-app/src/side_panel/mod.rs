@@ -601,7 +601,7 @@ impl SidePanel {
         }
     }
 
-    fn render_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tabs(&self, covers: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = self.pages.iter().enumerate().map(|(index, page)| {
             let active = index == self.active;
             let name = div().max_w(px(140.)).truncate().child(self.label(page, cx));
@@ -676,9 +676,13 @@ impl SidePanel {
                     })),
             )
             .child(
+                // 窗口太窄时右侧栏会盖住对话，写明怎么回去。
                 Button::new("close-panel")
                     .ghost()
                     .small()
+                    .when(covers, |button| {
+                        button.label(tr("回到对话", "Back to chat"))
+                    })
                     .icon(IconName::PanelRight)
                     .tooltip(tr("收起右侧栏", "Hide the side panel"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(cx))),
@@ -853,7 +857,7 @@ impl Render for SidePanel {
             .flex()
             .flex_col()
             .bg(cx.theme().background)
-            .child(self.render_tabs(cx))
+            .child(self.render_tabs(window.viewport_size().width < SIDE_BY_SIDE, cx))
             .child(div().flex_1().min_h_0().child(body))
     }
 }
