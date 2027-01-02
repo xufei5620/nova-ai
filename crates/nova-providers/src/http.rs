@@ -328,12 +328,73 @@ pub fn unreadable() -> String {
 
 #[derive(Deserialize)]
 pub struct ApiError {
+    #[serde(default)]
     pub message: String,
+    /// 各家写法不同，可能是文字、数字或没有。
+    code: Option<Value>,
 }
 
+impl ApiError {
+    /// 常见的几种原因，用普通人看得懂的话说。别的没有。
+    fn plain(&self) -> Option<&'static str> {
+        let code = self.code.as_ref().and_then(Value::as_str);
+        let text = format!("{} {}", code.unwrap_or_default(), self.message).to_lowercase();
+        let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
+        if has(&["pre_consume_token_quota", "token quota is not enough"]) {
+            Some(tr(
+                "这个密钥的额度用完了，请换一个密钥，或者提高它的额度",
+                "This API key has used up its quota. Use another key or raise its limit",
+            ))
+        } else if has(&[
+            "insufficient_user_quota",
+            "user quota is not enough",
+            "用户额度不足",
+            "insufficient balance",
+            "credit balance is too low",
+        ]) {
+            Some(tr(
+                "账户余额不够了，充值后再试一次",
+                "Your account balance is too low. Top up and try again",
+            ))
+        } else if has(&["no available channel", "无可用渠道", "分组中未配置"]) {
+            Some(tr(
+                "这个模型现在用不了，请换一个模型，或者过一会儿再试",
+                "This model is not available right now. Choose another one or try again later",
+            ))
+        } else if has(&["overloaded"]) {
+            Some(tr(
+                "模型服务现在太忙，请过一会儿再试",
+                "The model service is too busy right now. Try again in a while",
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// 给人看的原因。
+    pub fn reason(self) -> String {
+        match self.plain() {
+            Some(plain) => plain.into(),
+            None => short(&self.message),
+        }
+    }
+}
+
+/// 去掉排查用的请求编号，太长的截短。
+fn short(message: &str) -> String {
+    let message = match message.rsplit_once("(request id:") {
+        Some((before, after)) if after.trim_end().ends_with(')') => before.trim_end(),
+        _ => message,
+    };
+    message.chars().take(300).collect()
+}
+
+/// 大多包在 `error` 里，做视频的接口有的直接放在最外层。
 #[derive(Deserialize)]
-struct ErrorBody {
-    error: ApiError,
+#[serde(untagged)]
+enum ErrorBody {
+    Nested { error: ApiError },
+    Flat(ApiError),
 }
 
 /// 一次回复里最多查这么多轮，最后一轮只能回答。
@@ -571,7 +632,13 @@ pub async fn describe_status(response: Response) -> String {
         .await
         .ok()
         .and_then(|body| serde_json::from_str::<ErrorBody>(&body).ok())
-        .map(|body| body.error.message.chars().take(300).collect::<String>());
+        .map(|body| match body {
+            ErrorBody::Nested { error } | ErrorBody::Flat(error) => error,
+        });
+    if let Some(plain) = detail.as_ref().and_then(ApiError::plain) {
+        return plain.into();
+    }
+    let detail = detail.map(|error| short(&error.message));
     let summary = match status {
         StatusCode::UNAUTHORIZED => tr("API 密钥无效", "The API key is not valid").to_string(),
         StatusCode::PAYMENT_REQUIRED => tr("账户余额不足", "Insufficient account balance").into(),
@@ -596,7 +663,9 @@ pub async fn describe_status(response: Response) -> String {
     };
     match detail {
         // 服务端的 401 提示可能带有部分密钥，不显示。
-        Some(detail) if status != StatusCode::UNAUTHORIZED => format!("{summary}: {detail}"),
+        Some(detail) if status != StatusCode::UNAUTHORIZED && !detail.is_empty() => {
+            format!("{summary}: {detail}")
+        }
         _ => summary,
     }
 }
@@ -881,6 +950,35 @@ pub mod tests {
             collect(config, &[Message::user("一")]),
             [SessionEvent::Failed("请求被拒绝 (400): no model".into())]
         );
+    }
+
+    #[test]
+    fn explains_common_refusals_plainly() {
+        let ask = |status: &str, body: &str| {
+            let (url, _requests) = serve_once(status, body);
+            let backend = HttpBackend::new(
+                ProviderConfig::new(Protocol::OpenAi, &url, "m", "test-key").unwrap(),
+            );
+            let events: Vec<_> = block_on(backend.start(&[Message::user("hi")]).collect());
+            match events.into_iter().next_back() {
+                Some(SessionEvent::Failed(reason)) => reason,
+                other => panic!("应当失败 {other:?}"),
+            }
+        };
+        let broke = r#"{"error":{"message":"用户额度不足, 剩余额度: ＄-0.05 (request id: 2027)","type":"x","param":"","code":"insufficient_user_quota"}}"#;
+        let reason = ask("403 Forbidden", broke);
+        assert!(
+            reason.contains("余额不够") && !reason.contains("2027"),
+            "{reason}"
+        );
+        let flat = r#"{"code":"insufficient_user_quota","message":"no","data":null}"#;
+        assert!(ask("403 Forbidden", flat).contains("余额不够"));
+        let busy = r#"{"error":{"message":"system cpu overloaded (current: 99.3%)","code":null}}"#;
+        assert!(ask("503 Service Unavailable", busy).contains("太忙"));
+        // 不认识的原样显示，只去掉请求编号。
+        let odd = r#"{"error":{"message":"bad size (request id: 2027)","code":400}}"#;
+        let reason = ask("400 Bad Request", odd);
+        assert!(reason.ends_with("(400): bad size"), "{reason}");
     }
 
     #[test]
