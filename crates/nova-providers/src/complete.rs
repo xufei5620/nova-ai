@@ -1,13 +1,32 @@
-use nova_core::{Message, SessionEvent, tr};
+//! 问一次、等回复写完。给不需要聊天界面的功能用，例如 nova-harness。
+//! 自己解析回复，不经过聊天用的那一套，所以聊天那边怎么改都不影响这里。
+
+use nova_core::tr;
 use serde_json::{Value, json};
 
 use crate::{
-    Protocol, ProviderConfig, Usage, anthropic,
-    http::{Progress, open, runtime},
+    Protocol, ProviderConfig, anthropic,
+    http::{describe_status, runtime},
     openai,
-    route::RequestError,
+    route::{RequestError, Route},
     sse::SseDecoder,
 };
+
+/// 接口报告的用量，单位是 token。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub input: u64,
+    /// 包含思考过程。
+    pub output: u64,
+}
+
+impl Usage {
+    /// 接口分几次给出累计值，取较大的。
+    fn merge(&mut self, later: Usage) {
+        self.input = self.input.max(later.input);
+        self.output = self.output.max(later.output);
+    }
+}
 
 /// 一次问答的结果。出错时，已经收到的文字和用量仍然保留，因为钱已经花了。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,13 +51,13 @@ pub fn complete(config: &ProviderConfig, prompt: &str, max_output: u32) -> Compl
 }
 
 fn request_body(config: &ProviderConfig, prompt: &str, max_output: u32) -> Value {
-    let history = [Message::user(prompt)];
-    match config.protocol {
+    let messages = [json!({ "role": "user", "content": prompt })];
+    match config.protocol() {
         Protocol::OpenAi => {
-            let mut body = openai::request_body(&config.model, &history);
+            let mut body = openai::request_body(config.model(), &messages, &[], false);
             body["stream_options"] = json!({ "include_usage": true });
             // OpenAI 的新模型只认新名字，其他兼容接口大多只认旧名字。
-            let official = config.endpoint.host_str() == Some("api.openai.com");
+            let official = config.chat_endpoint().host_str() == Some("api.openai.com");
             let limit = if official {
                 "max_completion_tokens"
             } else {
@@ -48,7 +67,7 @@ fn request_body(config: &ProviderConfig, prompt: &str, max_output: u32) -> Value
             body
         }
         Protocol::Anthropic => {
-            let mut body = anthropic::request_body(&config.model, &history);
+            let mut body = anthropic::request_body(config.model(), &messages, &[], false);
             let most = body["max_tokens"].as_u64().unwrap_or(u64::MAX);
             body["max_tokens"] = json!(most.min(max_output.into()));
             body
@@ -56,12 +75,131 @@ fn request_body(config: &ProviderConfig, prompt: &str, max_output: u32) -> Value
     }
 }
 
+/// 一段回复里和这里有关的内容。
+#[derive(Default)]
+struct Piece {
+    text: String,
+    usage: Usage,
+    model: Option<String>,
+    /// 回复不完整的原因。
+    error: Option<String>,
+    finished: bool,
+    closed: bool,
+}
+
+type Parse = fn(&str) -> Result<Piece, String>;
+
+fn cut_off() -> String {
+    tr("回复太长，被截断了", "The reply was cut off for length").into()
+}
+
+fn count(value: &Value) -> u64 {
+    value.as_u64().unwrap_or(0)
+}
+
+fn parse_openai(data: &str) -> Result<Piece, String> {
+    let mut piece = Piece::default();
+    if data.trim() == "[DONE]" {
+        piece.closed = true;
+        return Ok(piece);
+    }
+    let value: Value = serde_json::from_str(data).map_err(|_| crate::http::unreadable())?;
+    if let Some(message) = value["error"]["message"].as_str() {
+        return Err(message.into());
+    }
+    piece.model = value["model"].as_str().map(str::to_owned);
+    if let Some(choice) = value["choices"].get(0) {
+        piece.text = choice["delta"]["content"]
+            .as_str()
+            .unwrap_or_default()
+            .into();
+        match choice["finish_reason"].as_str() {
+            Some("length") => piece.error = Some(cut_off()),
+            Some(_) => piece.finished = true,
+            None => {}
+        }
+    }
+    let usage = &value["usage"];
+    piece.usage = Usage {
+        input: count(&usage["prompt_tokens"]),
+        output: count(&usage["completion_tokens"]),
+    };
+    Ok(piece)
+}
+
+fn parse_anthropic(data: &str) -> Result<Piece, String> {
+    let mut piece = Piece::default();
+    let value: Value = serde_json::from_str(data).map_err(|_| crate::http::unreadable())?;
+    // 读缓存和写缓存的部分也是输入。
+    let input = |usage: &Value| {
+        [
+            "input_tokens",
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+        ]
+        .iter()
+        .map(|key| count(&usage[*key]))
+        .sum()
+    };
+    match value["type"].as_str() {
+        Some("message_start") => {
+            let message = &value["message"];
+            piece.model = message["model"].as_str().map(str::to_owned);
+            piece.usage = Usage {
+                input: input(&message["usage"]),
+                output: count(&message["usage"]["output_tokens"]),
+            };
+        }
+        Some("content_block_delta") if value["delta"]["type"] == "text_delta" => {
+            piece.text = value["delta"]["text"].as_str().unwrap_or_default().into();
+        }
+        Some("message_delta") => {
+            piece.usage = Usage {
+                input: input(&value["usage"]),
+                output: count(&value["usage"]["output_tokens"]),
+            };
+            match value["delta"]["stop_reason"].as_str() {
+                Some("max_tokens" | "model_context_window_exceeded") => {
+                    piece.error = Some(cut_off());
+                }
+                Some(_) => piece.finished = true,
+                None => {}
+            }
+        }
+        Some("message_stop") => piece.closed = true,
+        Some("error") => {
+            let message = value["error"]["message"].as_str();
+            return Err(message.map_or_else(crate::http::unreadable, str::to_owned));
+        }
+        _ => {}
+    }
+    Ok(piece)
+}
+
 async fn receive(
     config: &ProviderConfig,
     body: &Value,
     completion: &mut Completion,
 ) -> Result<(), RequestError> {
-    let (route, mut response, parse) = open(config, body).await?;
+    let endpoint = config.chat_endpoint();
+    let route = Route::to(endpoint, config.is_direct())?;
+    let request = route.client.post(endpoint.clone()).json(body);
+    let (request, parse): (_, Parse) = match config.protocol() {
+        Protocol::OpenAi => (request.bearer_auth(config.api_key()), parse_openai),
+        Protocol::Anthropic => (
+            request
+                .header("x-api-key", config.api_key())
+                .header("anthropic-version", anthropic::VERSION),
+            parse_anthropic,
+        ),
+    };
+    let mut response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => return Err(route.explain(error).await),
+    };
+    if !response.status().is_success() {
+        return Err(describe_status(response).await.into());
+    }
     let mut decoder = SseDecoder::default();
     let mut finished = false;
     let mut failure = None;
@@ -72,24 +210,19 @@ async fn receive(
             Err(error) => return Err(route.explain(error).await),
         };
         for data in decoder.push(&bytes) {
-            let progress: Progress = parse(&data)?;
-            for event in progress.events {
-                if let SessionEvent::TextDelta(delta) = event {
-                    completion.text.push_str(&delta);
-                }
+            let piece = parse(&data)?;
+            completion.text.push_str(&piece.text);
+            if piece.usage != Usage::default() {
+                completion.usage.get_or_insert_default().merge(piece.usage);
             }
-            if progress.usage != Usage::default() {
-                let usage = completion.usage.get_or_insert_default();
-                usage.merge(progress.usage);
-            }
-            completion.model = progress
+            completion.model = piece
                 .model
                 .filter(|model| !model.is_empty())
                 .or(completion.model.take());
-            finished |= progress.finished;
+            finished |= piece.finished;
             // 用量可能在结束原因之后才到，所以先记下，不马上返回。
-            failure = failure.or(progress.error);
-            if progress.closed {
+            failure = failure.or(piece.error);
+            if piece.closed {
                 finished = true;
                 break 'reply;
             }

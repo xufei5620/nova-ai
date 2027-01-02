@@ -50,6 +50,15 @@ pub(crate) fn run(
     command: &mut std::process::Command,
     timeout: Duration,
 ) -> std::io::Result<Output> {
+    run_while(command, timeout, &|| true)
+}
+
+/// 同 [`run`]，运行期间反复调用 `wanted`，返回 `false` 就结束它。
+pub(crate) fn run_while(
+    command: &mut std::process::Command,
+    timeout: Duration,
+    wanted: &dyn Fn() -> bool,
+) -> std::io::Result<Output> {
     hide_console(command);
     let mut child = command
         .stdin(Stdio::null())
@@ -64,10 +73,15 @@ pub(crate) fn run(
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if Instant::now() >= deadline {
+        let late = Instant::now() >= deadline;
+        if late || !wanted() {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(std::io::ErrorKind::TimedOut.into());
+            return Err(if late {
+                std::io::ErrorKind::TimedOut.into()
+            } else {
+                std::io::ErrorKind::Interrupted.into()
+            });
         }
         thread::sleep(Duration::from_millis(10));
     };

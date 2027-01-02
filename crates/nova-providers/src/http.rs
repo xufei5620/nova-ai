@@ -1,8 +1,8 @@
 use std::{fmt, sync::OnceLock, time::Duration};
 
 use nova_core::{
-    AttachmentContent, Backend, EventSender, EventStream, ImageKind, Message, Role, SessionEvent,
-    event_channel, tr,
+    AttachmentContent, Backend, EventSender, EventStream, ImageKind, Message, PageImage, Role,
+    SessionEvent, event_channel, tr,
 };
 use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
@@ -10,7 +10,9 @@ use serde_json::Value;
 use tokio::runtime::Runtime;
 
 use crate::{
-    anthropic, openai,
+    anthropic,
+    files::{Call, Files, Found},
+    openai,
     route::{RequestError, Route},
     sse::SseDecoder,
 };
@@ -70,9 +72,9 @@ pub fn endpoint(protocol: Protocol, base_url: &str, path: &str) -> Result<Url, C
 
 #[derive(Clone)]
 pub struct ProviderConfig {
-    pub(crate) protocol: Protocol,
-    pub(crate) endpoint: Url,
-    pub(crate) model: String,
+    protocol: Protocol,
+    endpoint: Url,
+    model: String,
     api_key: String,
     /// 不走系统代理。
     direct: bool,
@@ -121,6 +123,31 @@ impl ProviderConfig {
         Self { direct, ..self }
     }
 
+    /// 同一个接口的画图地址。Anthropic 没有画图接口。
+    pub(crate) fn images_endpoint(&self) -> Option<Url> {
+        let path = self.endpoint.path().strip_suffix("/chat/completions")?;
+        let mut url = self.endpoint.clone();
+        url.set_path(&format!("{path}/images/generations"));
+        Some(url)
+    }
+
+    pub(crate) fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    /// 聊天接口的完整地址。
+    pub(crate) fn chat_endpoint(&self) -> &Url {
+        &self.endpoint
+    }
+
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    pub(crate) fn is_direct(&self) -> bool {
+        self.direct
+    }
+
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -147,25 +174,34 @@ impl HttpBackend {
 
 impl Backend for HttpBackend {
     fn start(&self, history: &[Message]) -> EventStream {
-        let (tx, rx) = event_channel();
         let config = self.config.clone();
         let history = history.to_vec();
-        runtime().spawn(async move {
-            tokio::select! {
-                result = run(&config, &history, &tx) => {
-                    let event = match result {
-                        Ok(()) => SessionEvent::Completed,
-                        Err(error) if error.proxy => SessionEvent::ProxyFailed(error.reason),
-                        Err(error) => SessionEvent::Failed(error.reason),
-                    };
-                    let _ = tx.unbounded_send(event);
-                }
-                // 接收方离开后立即断开连接，不等下一段数据。
-                _ = cancelled(&tx) => {}
-            }
-        });
-        rx
+        stream(|tx| async move { run(&config, &history, &tx).await })
     }
+}
+
+/// 在网络线程上执行一次请求，结束时发出完成或失败。丢弃返回的流就是取消。
+pub fn stream<F>(request: impl FnOnce(EventSender) -> F) -> EventStream
+where
+    F: Future<Output = Result<(), RequestError>> + Send + 'static,
+{
+    let (tx, rx) = event_channel();
+    let request = request(tx.clone());
+    runtime().spawn(async move {
+        tokio::select! {
+            result = request => {
+                let event = match result {
+                    Ok(()) => SessionEvent::Completed,
+                    Err(error) if error.proxy => SessionEvent::ProxyFailed(error.reason),
+                    Err(error) => SessionEvent::Failed(error.reason),
+                };
+                let _ = tx.unbounded_send(event);
+            }
+            // 接收方离开后立即断开连接，不等下一段数据。
+            _ = cancelled(&tx) => {}
+        }
+    });
+    rx
 }
 
 pub fn runtime() -> &'static Runtime {
@@ -193,24 +229,59 @@ pub enum Part<'a> {
 }
 
 /// 附件放在正文前面。没有内容的消息不发送，各家接口都会拒绝它。
-pub fn parts(history: &[Message]) -> impl Iterator<Item = (Role, Vec<Part<'_>>)> {
-    history.iter().filter_map(|message| {
-        let mut parts: Vec<_> = message
-            .attachments
-            .iter()
-            .map(|attachment| match &attachment.content {
-                AttachmentContent::Text(text) => Part::Text(format!(
+/// 模型画过的图片只说明有这么一张：接口不接受回复里带图片，不少聊天模型也看不了图。
+pub fn parts<'a>(
+    history: &'a [Message],
+    files: &mut Files<'a>,
+) -> Vec<(&'a Message, Vec<Part<'a>>)> {
+    let question = history.iter().rfind(|message| message.role == Role::User);
+    let question = question.map_or("", |message| &message.text);
+    let mut index = 0;
+    let mut messages = Vec::new();
+    for message in history {
+        if message.role == Role::Assistant && !message.attachments.is_empty() {
+            let note = "[An image was generated for the request above.]".to_string();
+            messages.push((message, vec![Part::Text(note)]));
+            continue;
+        }
+        let mut parts = Vec::new();
+        for attachment in &message.attachments {
+            match &attachment.content {
+                AttachmentContent::Text(text) => parts.push(Part::Text(format!(
                     "<file name=\"{}\">\n{text}\n</file>",
                     attachment.name.replace('"', "'")
-                )),
-                AttachmentContent::Image(kind, data) => Part::Image(*kind, data),
-            })
-            .collect();
+                ))),
+                AttachmentContent::Image(kind, data) => parts.push(Part::Image(*kind, data)),
+                AttachmentContent::Document(_) => {
+                    let (text, images) = files.show(index, question);
+                    index += 1;
+                    parts.push(Part::Text(text));
+                    parts.extend(images.iter().flat_map(page));
+                }
+            }
+        }
         if !message.text.trim().is_empty() {
             parts.push(Part::Text(message.text.clone()));
         }
-        (!parts.is_empty()).then_some((message.role, parts))
-    })
+        if !parts.is_empty() {
+            messages.push((message, parts));
+        }
+    }
+    messages
+}
+
+/// 扫描页的样子，前面写上页码。
+pub fn page(image: &PageImage) -> [Part<'_>; 2] {
+    let label = format!("Page {}:", image.page);
+    [Part::Text(label), Part::Image(ImageKind::Jpeg, &image.data)]
+}
+
+/// 收集一次回复。模型要求查文件时，这些内容要原样发回去。
+pub trait Reply: Send {
+    fn push(&mut self, data: &str) -> Result<Progress, String>;
+    fn calls(&self) -> Vec<Call>;
+    /// 写进下一次请求的消息：模型的要求，以及查到的结果。
+    fn answer(self: Box<Self>, found: Vec<Found>) -> Vec<Value>;
 }
 
 /// 解析一段数据后得到的进展。
@@ -223,29 +294,7 @@ pub struct Progress {
     pub closed: bool,
     /// 回复不完整的原因。之前的内容仍然保留。
     pub error: Option<&'static str>,
-    /// 到目前为止的用量。没有给出的部分是 0。
-    pub usage: Usage,
-    /// 接口说是哪个模型在回答，不一定等于请求的那个。
-    pub model: Option<String>,
 }
-
-/// 接口报告的用量，单位是 token。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Usage {
-    pub input: u64,
-    /// 包含思考过程。
-    pub output: u64,
-}
-
-impl Usage {
-    /// 接口分几次给出累计值，取较大的。
-    pub(crate) fn merge(&mut self, later: Usage) {
-        self.input = self.input.max(later.input);
-        self.output = self.output.max(later.output);
-    }
-}
-
-pub(crate) type Parse = fn(&str) -> Result<Progress, String>;
 
 pub fn unreadable() -> String {
     tr(
@@ -265,30 +314,22 @@ struct ErrorBody {
     error: ApiError,
 }
 
-/// 发出请求，等到开始回复为止。
-pub(crate) async fn open(
-    config: &ProviderConfig,
-    body: &Value,
-) -> Result<(Route, Response, Parse), RequestError> {
-    let route = Route::to(&config.endpoint, config.direct)?;
-    let request = route.client.post(config.endpoint.clone()).json(body);
-    let (request, parse): (RequestBuilder, Parse) = match config.protocol {
-        Protocol::OpenAi => (request.bearer_auth(&config.api_key), openai::parse),
-        Protocol::Anthropic => (
-            request
-                .header("x-api-key", &config.api_key)
-                .header("anthropic-version", anthropic::VERSION),
-            anthropic::parse,
-        ),
-    };
-    let response = match request.send().await {
-        Ok(response) => response,
-        Err(error) => return Err(route.explain(error).await),
-    };
-    if !response.status().is_success() {
-        return Err(describe_status(response).await.into());
+/// 一次回复里最多查这么多轮，最后一轮只能回答。
+const MAX_ROUNDS: usize = 24;
+
+struct Failure {
+    error: RequestError,
+    /// 接口拒绝了请求的内容，换一种写法也许可以。
+    rejected: bool,
+}
+
+impl<T: Into<RequestError>> From<T> for Failure {
+    fn from(error: T) -> Self {
+        Self {
+            error: error.into(),
+            rejected: false,
+        }
     }
-    Ok((route, response, parse))
 }
 
 async fn run(
@@ -296,13 +337,121 @@ async fn run(
     history: &[Message],
     tx: &EventSender,
 ) -> Result<(), RequestError> {
-    let body = match config.protocol {
-        Protocol::OpenAi => openai::request_body(&config.model, history),
-        Protocol::Anthropic => anthropic::request_body(&config.model, history),
+    let route = Route::to(&config.endpoint, config.direct)?;
+    let mut files = Files::new(history, &config.model);
+    let mut first = None;
+    let result = loop {
+        match converse(&route, config, history, &mut files, tx).await {
+            // 有的接口不支持工具，有的模型不能看图，改成只发文字再试一次。
+            Err(failure) if failure.rejected && first.is_none() && files.is_demanding() => {
+                first = Some(failure.error);
+                files = Files::new(history, &config.model);
+                files.plain();
+            }
+            Err(failure) => break Err(first.unwrap_or(failure.error)),
+            Ok(()) => break Ok(()),
+        }
     };
-    let (route, mut response, parse) = open(config, &body).await?;
+    if result.is_ok()
+        && let Some(note) = files.coverage()
+    {
+        let _ = tx.unbounded_send(SessionEvent::TextDelta(note));
+    }
+    result
+}
+
+/// 一直到模型给出回答，中间按它的要求查文件。
+async fn converse<'a>(
+    route: &Route,
+    config: &ProviderConfig,
+    history: &'a [Message],
+    files: &mut Files<'a>,
+    tx: &EventSender,
+) -> Result<(), Failure> {
+    let mut messages = match config.protocol {
+        Protocol::OpenAi => openai::messages(&config.model, history, files),
+        Protocol::Anthropic => anthropic::messages(history, files),
+    };
+    let tools = if files.tools {
+        files.definitions()
+    } else {
+        Vec::new()
+    };
+    let mut shown = Shown::default();
+    for round in 1.. {
+        let last = round >= MAX_ROUNDS;
+        let request = route.client.post(config.endpoint.clone());
+        let (request, mut reply): (RequestBuilder, Box<dyn Reply>) = match config.protocol {
+            Protocol::OpenAi => (
+                request
+                    .bearer_auth(&config.api_key)
+                    .json(&openai::request_body(
+                        &config.model,
+                        &messages,
+                        &tools,
+                        last,
+                    )),
+                Box::new(openai::Reply::new(&config.model)),
+            ),
+            Protocol::Anthropic => (
+                request
+                    .header("x-api-key", &config.api_key)
+                    .header("anthropic-version", anthropic::VERSION)
+                    .json(&anthropic::request_body(
+                        &config.model,
+                        &messages,
+                        &tools,
+                        last,
+                    )),
+                Box::new(anthropic::Reply::default()),
+            ),
+        };
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) => return Err(route.explain(error).await.into()),
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let rejected = matches!(status.as_u16(), 400 | 404 | 415 | 422) && round == 1;
+            let error = describe_status(response).await.into();
+            return Err(Failure { error, rejected });
+        }
+        receive(route, response, reply.as_mut(), &mut shown, tx).await?;
+        let calls = reply.calls();
+        if calls.is_empty() || last {
+            return Ok(());
+        }
+        let mut found = Vec::new();
+        for call in &calls {
+            let gap = if shown.thoughts { "\n" } else { "" };
+            shown.thoughts = true;
+            let line = format!("{gap}{}", files.describe(call));
+            let _ = tx.unbounded_send(SessionEvent::ReasoningDelta(line));
+            found.push(tokio::task::block_in_place(|| files.run(call)));
+        }
+        messages.extend(reply.answer(found));
+    }
+    Ok(())
+}
+
+/// 前面几轮显示过什么。后一轮接着显示时要另起一段。
+#[derive(Default)]
+struct Shown {
+    text: bool,
+    thoughts: bool,
+}
+
+/// 接收一次回复。
+async fn receive(
+    route: &Route,
+    mut response: Response,
+    reply: &mut dyn Reply,
+    shown: &mut Shown,
+    tx: &EventSender,
+) -> Result<(), RequestError> {
     let mut decoder = SseDecoder::default();
     let mut finished = false;
+    let mut now = Shown::default();
     loop {
         let bytes = match response.chunk().await {
             Ok(Some(bytes)) => bytes,
@@ -310,8 +459,23 @@ async fn run(
             Err(error) => return Err(route.explain(error).await),
         };
         for data in decoder.push(&bytes) {
-            let progress = parse(&data)?;
+            let progress = reply.push(&data)?;
             for event in progress.events {
+                let (gap, now, earlier) = match &event {
+                    SessionEvent::TextDelta(_) => (
+                        SessionEvent::TextDelta("\n\n".into()),
+                        &mut now.text,
+                        &mut shown.text,
+                    ),
+                    _ => (
+                        SessionEvent::ReasoningDelta("\n\n".into()),
+                        &mut now.thoughts,
+                        &mut shown.thoughts,
+                    ),
+                };
+                if !std::mem::replace(now, true) && std::mem::replace(earlier, true) {
+                    let _ = tx.unbounded_send(gap);
+                }
                 let _ = tx.unbounded_send(event);
             }
             if let Some(error) = progress.error {
@@ -383,8 +547,10 @@ pub mod tests {
 
     use futures_executor::block_on;
     use futures_util::StreamExt;
+    use nova_core::DocumentKind;
 
     use super::*;
+    use crate::files::tests::{long, message};
 
     fn read_request(stream: &mut TcpStream) -> String {
         let mut raw = Vec::new();
@@ -411,19 +577,131 @@ pub mod tests {
 
     /// 启动只应答一次的本地服务，返回地址和收到的请求。
     pub fn serve_once(status: &str, body: &str) -> (String, mpsc::Receiver<String>) {
+        serve_each(&[(status, body)])
+    }
+
+    /// 依次用这些内容应答。
+    fn serve_each(replies: &[(&str, &str)]) -> (String, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
             "http://127.0.0.1:{}/v1/",
             listener.local_addr().unwrap().port()
         );
-        let reply = format!("HTTP/1.1 {status}\r\nconnection: close\r\n\r\n{body}");
+        let reply = |(status, body): &(&str, &str)| {
+            format!("HTTP/1.1 {status}\r\nconnection: close\r\n\r\n{body}")
+        };
+        let replies: Vec<_> = replies.iter().map(reply).collect();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            tx.send(read_request(&mut stream)).unwrap();
-            stream.write_all(reply.as_bytes()).unwrap();
+            for reply in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                tx.send(read_request(&mut stream)).unwrap();
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
         });
         (url, rx)
+    }
+
+    fn body(request: &str) -> Value {
+        serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+
+    fn texts(events: &[SessionEvent]) -> String {
+        let text = |event: &SessionEvent| match event {
+            SessionEvent::TextDelta(text) => Some(text.clone()),
+            _ => None,
+        };
+        events.iter().filter_map(text).collect()
+    }
+
+    #[test]
+    fn openai_models_look_things_up() {
+        let (url, requests) = serve_each(&[
+            (
+                "200 OK",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"我查一下。\",\"reasoning_content\":\"想\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"extra_content\":{\"x\":1},\"function\":{\"name\":\"search_file\",\"arguments\":\"{\\\"file\\\":\\\"a.pdf\\\",\"}}]}}]}\n\n\
+                 data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"words\\\":[\\\"押金\\\"]}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+            ),
+            (
+                "200 OK",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"11600 元\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            ),
+        ]);
+        let config = ProviderConfig::new(Protocol::OpenAi, &url, "m", "k").unwrap();
+        let events = collect(config, &[message("a.pdf", DocumentKind::Pdf, long(), 0)]);
+        assert!(events.contains(&SessionEvent::ReasoningDelta(
+            "\n- 在文件里查找 a.pdf: 押金".into()
+        )));
+        let text = texts(&events);
+        assert!(
+            text.starts_with("我查一下。\n\n11600 元\n\n---\n*"),
+            "{text}"
+        );
+        assert_eq!(
+            body(&requests.recv().unwrap())["tools"][0]["type"],
+            "function"
+        );
+        let second = body(&requests.recv().unwrap());
+        let call = &second["messages"][1];
+        assert_eq!(call["reasoning_content"], "想");
+        assert_eq!(call["tool_calls"][0]["extra_content"]["x"], 1);
+        assert_eq!(second["messages"][2]["tool_call_id"], "c1");
+        let found = second["messages"][2]["content"].as_str().unwrap();
+        assert!(found.contains("押金为 11600 元"), "{found}");
+    }
+
+    #[test]
+    fn claude_models_look_at_pages() {
+        let (url, requests) = serve_each(&[
+            (
+                "200 OK",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"\"}}\n\n\
+                 data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"想\"}}\n\n\
+                 data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"s\"}}\n\n\
+                 data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"view_pages\",\"input\":{}}}\n\n\
+                 data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"pages\\\":[3]}\"}}\n\n\
+                 data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+            (
+                "200 OK",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"有章\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+        ]);
+        let config = ProviderConfig::new(Protocol::Anthropic, &url, "claude-opus-5-6", "k");
+        let history = [message("a.pdf", DocumentKind::Pdf, "短".into(), 12)];
+        assert_eq!(texts(&collect(config.unwrap(), &history)), "有章");
+        requests.recv().unwrap();
+        let second = body(&requests.recv().unwrap());
+        let call = &second["messages"][1]["content"];
+        assert_eq!(
+            (&call[0]["thinking"], &call[0]["signature"]),
+            (&"想".into(), &"s".into())
+        );
+        assert_eq!(call[1]["input"]["pages"][0], 3);
+        let result = &second["messages"][2]["content"][0];
+        assert_eq!(result["tool_use_id"], "c1");
+        assert_eq!(result["content"][2]["type"], "image");
+    }
+
+    #[test]
+    fn falls_back_when_tools_are_not_supported() {
+        let (url, requests) = serve_each(&[
+            ("400 Bad Request", "{\"error\":{\"message\":\"no tools\"}}"),
+            (
+                "200 OK",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"好\"},\"finish_reason\":\"stop\"}]}\n\n",
+            ),
+        ]);
+        let config = ProviderConfig::new(Protocol::OpenAi, &url, "m", "k").unwrap();
+        let events = collect(config, &[message("a.pdf", DocumentKind::Pdf, long(), 0)]);
+        assert!(texts(&events).starts_with("好\n\n---"), "{events:?}");
+        requests.recv().unwrap();
+        let second = body(&requests.recv().unwrap());
+        assert!(second["tools"].is_null());
+        let text = second["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("押金为 11600 元"));
     }
 
     fn serve(

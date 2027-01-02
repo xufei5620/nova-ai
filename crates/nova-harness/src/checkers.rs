@@ -1,4 +1,4 @@
-//! 自带的两个检查者：程序查出处，另一家 AI 查说法。
+//! 自带的两个检查者：程序查出处，再由一个 AI 独立核对说法。由哪家来核对是用户选的，可以和写的是同一家。
 
 use nova_core::tr;
 use serde::Deserialize;
@@ -75,14 +75,14 @@ fn locate(index: &Index, point: &Point) -> Result<Vec<Place>, String> {
     Ok(places)
 }
 
-/// 让另一家 AI 对照原文逐条核对。
+/// 写完以后，再让一个 AI 对照原文逐条核对。它只看到讲解和原文，看不到写的过程。
 pub struct SecondOpinion;
 
 impl Checker for SecondOpinion {
     fn manifest(&self) -> Manifest {
         Manifest {
             id: "nova.second-opinion",
-            name: tr("另一家 AI 核对", "Second opinion"),
+            name: tr("独立核对", "Independent check"),
             needs: &[Need::Document, Need::Ask(Role::Checker)],
         }
     }
