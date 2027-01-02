@@ -19,6 +19,7 @@ use gpui_kit::{
     *,
 };
 use nova_agents::AgentKind;
+use nova_bots::Bot;
 use nova_core::{Attachment, Backend, Message, tr};
 use nova_store::{AgentRecord, Project, SessionSummary, Store, WorkKind};
 
@@ -27,6 +28,7 @@ use crate::{
     account::{self, AccountEvent},
     account_view::{AccountView, AccountViewEvent},
     agent::{AgentEventKind, AgentHost, AgentView, Downloads, Restored, Services},
+    bots::{BotBackend, Bots, BotsEvent, BotsView},
     chat_view::{ChatEvent, ChatView, Projects},
     composer::{Worker, folder_project, is_folder},
     messages_view::MessagesView,
@@ -56,6 +58,7 @@ enum Page {
     Account,
     Messages,
     Research,
+    Bots,
 }
 
 pub struct Workspace {
@@ -87,6 +90,8 @@ pub struct Workspace {
     opened: bool,
     settings_loaded: bool,
     research: Entity<ResearchView>,
+    bots: Entity<Bots>,
+    bots_view: Entity<BotsView>,
     sidebar: Sidebar,
     /// 从项目里新建、还没发过消息的会话，和它们的项目。
     planned: HashMap<String, String>,
@@ -170,6 +175,15 @@ impl Workspace {
         let research = cx.new(|_| ResearchView::new(models.clone()));
         cx.subscribe_in(&research, window, Self::show_drawn)
             .detach();
+        let bots = cx.new(|cx| Bots::new(store.clone(), cx));
+        cx.observe(&bots, |_, _, cx| cx.notify()).detach();
+        let bots_view =
+            cx.new(|cx| BotsView::new(bots.clone(), models.clone(), backend.clone(), cx));
+        cx.subscribe_in(&bots_view, window, |this, _, event, window, cx| {
+            let BotsEvent::Start(id) = event;
+            this.start_bot(id, window, cx);
+        })
+        .detach();
         let mut this = Self {
             works,
             images,
@@ -192,6 +206,8 @@ impl Workspace {
             opened: false,
             settings_loaded: false,
             research,
+            bots,
+            bots_view,
             sidebar: Sidebar::default(),
             planned: HashMap::new(),
             notice: notice.map(Into::into),
@@ -313,6 +329,7 @@ impl Workspace {
                 .any(|studio| studio.read(cx).has_draft(cx))
             || self.teams.values().any(|team| team.read(cx).has_draft(cx))
             || self.research.read(cx).has_unsaved()
+            || self.bots_view.read(cx).has_unsaved(cx)
     }
 
     fn restart_to_update(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -469,6 +486,7 @@ impl Workspace {
         for agent in self.agents.values() {
             agent.update(cx, |agent, cx| agent.language_changed(window, cx));
         }
+        self.bots.update(cx, |bots, cx| bots.language_changed(cx));
         for studio in [&self.images, &self.videos] {
             studio.update(cx, |studio, cx| studio.language_changed(window, cx));
         }
@@ -692,7 +710,10 @@ impl Workspace {
 
     fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 已经在一个还没发过消息的新会话里，就不再新建。
-        if let Some(id) = self.unused(self.chats.keys()) {
+        // 和 bot 开的那种不算，它由 bot 来回答。
+        let plain = self.chats.iter();
+        let plain = plain.filter(|(_, chat)| chat.read(cx).bot_id().is_none());
+        if let Some(id) = self.unused(plain.map(|(id, _)| id)) {
             self.activate(id, window, cx);
             self.plan_project(None, cx);
             return;
@@ -890,6 +911,14 @@ impl Workspace {
         team
     }
 
+    fn edit_bot(&mut self, bot: Option<Bot>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(bot) = bot {
+            self.page = Page::Bots;
+            self.bots_view
+                .update(cx, |view, cx| view.edit(bot, window, cx));
+        }
+    }
+
     /// 还没发过消息的会话。
     fn unused<'a>(&self, mut open: impl Iterator<Item = &'a String>) -> Option<String> {
         open.find(|id| self.sessions.iter().all(|s| s.id != **id))
@@ -1010,7 +1039,43 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (backend, store) = (self.backend.clone(), self.store.clone());
+        let bot = self.bots.read(cx).of_session(&id).map(str::to_string);
+        self.show_chat_with(id, messages, bot, window, cx);
+    }
+
+    /// 和一个 bot 开新对话。之前开了没说话的不留着。
+    fn start_bot(&mut self, bot: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let empty = self.chats.iter().find(|(id, chat)| {
+            let chat = chat.read(cx);
+            chat.bot_id() == Some(bot) && self.sessions.iter().all(|s| s.id != **id)
+        });
+        if let Some(id) = empty.map(|(id, _)| id.clone()) {
+            return self.activate(id, window, cx);
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.show_chat_with(id, Vec::new(), Some(bot.into()), window, cx);
+    }
+
+    fn show_chat_with(
+        &mut self,
+        id: String,
+        messages: Vec<Message>,
+        bot: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut backend, store) = (self.backend.clone(), self.store.clone());
+        if let Some(bot) = &bot {
+            let bots = self.bots.read(cx);
+            backend = Rc::new(BotBackend::new(
+                bots.shared(),
+                bots.shared_mail(),
+                bot.clone(),
+                self.models.clone(),
+                backend,
+            ));
+        }
+        let bots = self.bots.clone();
         let models = Self::model_menu(&self.models, cx);
         let downloads = Downloads::shared(&self.agent_host, &self.store, cx);
         let this = cx.weak_entity();
@@ -1019,9 +1084,13 @@ impl Workspace {
             this.map_or_else(Vec::new, |this| this.read(cx).project_choices(cx))
         });
         let chat = cx.new(|cx| {
-            ChatView::new(id.clone(), messages, backend, store, window, cx)
+            let view = ChatView::new(id.clone(), messages, backend, store, window, cx)
                 .with_models(models)
-                .with_projects(projects, downloads, cx)
+                .with_projects(projects, downloads, cx);
+            match bot {
+                Some(bot) => view.with_bot(bots, bot, cx),
+                None => view,
+            }
         });
         cx.subscribe_in(&chat, window, Self::on_chat_event).detach();
         self.chats.insert(id.clone(), chat);
@@ -1265,6 +1334,22 @@ impl Workspace {
             }
             ChatEvent::ChoosePlace(project) => self.choose_place(chat, project.clone(), window, cx),
             ChatEvent::SaveFailed(error) => self.save_failed(error),
+            ChatEvent::SaveAsBot(history) => {
+                let history = history.clone();
+                self.page = Page::Bots;
+                self.bots_view
+                    .update(cx, |view, cx| view.save_chat(history, window, cx));
+            }
+            ChatEvent::ConnectMail => {
+                self.page = Page::Bots;
+                self.bots_view
+                    .update(cx, |view, cx| view.show_mail(window, cx));
+            }
+            ChatEvent::ReviewBot(bot) => self.edit_bot(Some((**bot).clone()), window, cx),
+            ChatEvent::EditBot(id) => {
+                let bot = self.bots.read(cx).get(id);
+                self.edit_bot(bot, window, cx);
+            }
             ChatEvent::Drawn {
                 picture,
                 prompt,
@@ -1301,6 +1386,7 @@ impl Render for Workspace {
                 .or_else(|| chat.map(|chat| chat.clone().into_any_element()))
                 .or_else(|| agent.map(|agent| agent.clone().into_any_element())),
             (Page::Studio(kind), _) => Some(self.studio(kind).clone().into_any_element()),
+            (Page::Bots, _) => Some(self.bots_view.clone().into_any_element()),
             (Page::Research, _) => Some(self.research.clone().into_any_element()),
             (Page::Account, Some((account, _))) => Some(account.clone().into_any_element()),
             (Page::Messages, Some((_, messages))) => Some(messages.clone().into_any_element()),
@@ -1479,6 +1565,82 @@ mod tests {
         click(window.into(), "new-chat", cx);
         view.read_with(cx, |view, _| {
             assert_eq!(view.active, fresh, "空会话不重复新建")
+        });
+    }
+
+    /// 聊满意了存成 bot，再用它开新对话；重开软件后还认得是和谁聊的。
+    #[gpui_kit::test]
+    fn saves_a_chat_as_a_bot_and_runs_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let store = Store::in_memory().unwrap();
+        drop(store.create_session(SessionSummary {
+            id: "a".into(),
+            title: "周报".into(),
+        }));
+        drop(store.save_message("a", 0, &Message::user("写周报")));
+        drop(store.save_message("a", 1, &Message::assistant("三点")));
+        let (window, view) = open(store.clone(), cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| {
+                view.page == Page::Settings && view.sessions.len() == 1
+            })
+        });
+        click(window.into(), "session-a", cx);
+        wait(cx, |cx| view.read_with(cx, |view, _| view.active == "a"));
+        // 列表要先量出消息有多高，才画得出里面的按钮。
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        click(window.into(), "save-as-bot", cx);
+        view.read_with(cx, |view, _| assert_eq!(view.page, Page::Bots));
+        // 演示模型整理不出做法，由用户自己填。
+        wait(cx, |cx| {
+            let drafting = cx.update_window(window.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find("bot-save-start").is_some()
+            });
+            drafting.unwrap()
+        });
+        let bot = nova_bots::Bot {
+            name: "周报".into(),
+            instructions: "写三点".into(),
+            ..Default::default()
+        };
+        let id = view.update(cx, |view, cx| {
+            view.bots.update(cx, |bots, cx| bots.save(bot, cx))
+        });
+        view.update(cx, |view, cx| {
+            view.bots_view.update(cx, |_, cx| {
+                cx.emit(crate::bots::BotsEvent::Start(id.clone()))
+            })
+        });
+        cx.run_until_parked();
+        let chat = view.read_with(cx, |view, cx| {
+            let chat = view.chats[&view.active].clone();
+            assert_eq!(chat.read(cx).bot_id(), Some(id.as_str()));
+            chat
+        });
+        // “新建”要给普通对话，不能回到这个还没说话的 bot 对话。
+        click(window.into(), "new-chat", cx);
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.chats[&view.active].read(cx).bot_id(), None)
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            chat.update(cx, |chat, cx| chat.send_text("开始", window, cx));
+        })
+        .unwrap();
+        wait(cx, |cx| !chat.read_with(cx, |chat, _| chat.is_running()));
+        let sessions = futures_executor::block_on(store.bot_sessions());
+        let sessions = sessions.unwrap().unwrap();
+        assert_eq!(sessions.len(), 1);
+
+        let (_, again) = open(store, cx);
+        wait(cx, |cx| {
+            again.read_with(cx, |view, cx| {
+                view.bots.read(cx).of_session(&sessions[0].0) == Some(&id)
+            })
         });
     }
 

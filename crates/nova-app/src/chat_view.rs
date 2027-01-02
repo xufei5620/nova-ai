@@ -1,3 +1,6 @@
+mod check;
+mod mail;
+
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -20,9 +23,10 @@ use gpui_kit::{
     *,
 };
 use nova_agents::AgentKind;
+use nova_bots::{Ability, BOT_CARD, Bot, CHECK_CARD, CONNECT_CARD, Draft, MAIL_CARD, QUOTES_CARD};
 use nova_core::{
-    Attachment, AttachmentContent, Backend, ChatSession, Message, MessageStatus, Picture, Role,
-    SessionEvent, Shape, tr,
+    Attachment, AttachmentContent, Backend, ChatSession, Message, MessageStatus, Note, NoteKind,
+    Picture, Role, SessionEvent, Shape, tr,
 };
 use nova_documents::Control;
 use nova_store::{Project, SessionSummary, Store};
@@ -30,6 +34,7 @@ use nova_store::{Project, SessionSummary, Store};
 use crate::{
     agent::Downloads,
     attachments::{ImageCache, Source, card, from_clipboard},
+    bots::{Bots, avatar},
     composer::{
         PlaceChoice, Worker, composer, folder_project, place_picker, send_button, stop_button,
         worker_picker,
@@ -58,6 +63,8 @@ fn placeholder() -> &'static str {
 }
 
 pub enum ChatEvent {
+    /// 去连接邮箱。
+    ConnectMail,
     /// 用户发出了一条消息。第一条消息决定标题。
     Sent(SessionSummary),
     SaveFailed(String),
@@ -93,6 +100,11 @@ pub enum ChatEvent {
     },
     /// 发第一条消息之前，用户选了在哪里做。
     ChoosePlace(Option<Project>),
+    /// 把这个对话的做法存成 bot。
+    SaveAsBot(Vec<Message>),
+    /// 看一看再决定要不要存的 bot，由 bot 提议。
+    ReviewBot(Box<Bot>),
+    EditBot(String),
 }
 
 /// 有哪些项目可以选。
@@ -116,6 +128,8 @@ impl Drop for Reading {
 }
 
 pub struct ChatView {
+    /// 正在发或没发出去的邮件草稿。
+    mail: HashMap<mail::Place, mail::Sending>,
     id: String,
     store: Store,
     backend: Rc<dyn Backend>,
@@ -149,6 +163,10 @@ pub struct ChatView {
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     panel: Entity<SidePanel>,
+    /// 在和哪个 bot 聊，以及它的编号。普通聊天没有。
+    bot: Option<(Entity<Bots>, String)>,
+    /// 点开看全文的传话，消息和它里面的第几件事。
+    relays_shown: Vec<(usize, usize)>,
     /// 右侧栏里的侧边聊天才有：主对话的近况，每次提问时带上。
     aside: Option<Recap>,
     /// 丢弃即取消：流随任务一起释放，后端随之停止。
@@ -219,6 +237,9 @@ impl ChatView {
                 state
             }),
             panel,
+            bot: None,
+            relays_shown: Vec::new(),
+            mail: HashMap::new(),
             aside: None,
             reply: None,
             _subscription: subscription,
@@ -235,6 +256,17 @@ impl ChatView {
     pub fn beside(mut self, recap: Recap) -> Self {
         self.aside = Some(recap);
         self
+    }
+
+    /// 由 bot 来回答。后端要用对应的 [`crate::bots::BotBackend`]。
+    pub fn with_bot(mut self, bots: Entity<Bots>, id: String, cx: &mut Context<Self>) -> Self {
+        cx.observe(&bots, |_, _, cx| cx.notify()).detach();
+        self.bot = Some((bots, id));
+        self
+    }
+
+    pub fn bot_id(&self) -> Option<&str> {
+        self.bot.as_ref().map(|(_, id)| id.as_str())
     }
 
     /// 新对话可以选项目，也能看到正在后台准备什么。
@@ -290,6 +322,7 @@ impl ChatView {
                 && contents.any(|content| !matches!(content, AttachmentContent::Image(..)))
         });
         wants_picture(text)
+            && self.bot.is_none()
             && self.aside.is_none()
             && self.attachments.is_empty()
             && self.reading.is_empty()
@@ -551,6 +584,10 @@ impl ChatView {
         let count = self.session.messages().len();
         if count == 2 {
             drop(self.store.create_session(summary.clone()));
+            if let Some((bots, bot)) = &self.bot {
+                drop(self.store.set_session_bot(&self.id, bot));
+                bots.update(cx, |bots, _| bots.set_session(&self.id, bot));
+            }
             self.panel.update(cx, |panel, cx| panel.keep(cx));
         }
         self.save(count - 2, cx);
@@ -568,7 +605,7 @@ impl ChatView {
         });
     }
 
-    #[cfg(test)]
+    /// 替用户发一句话。
     pub fn send_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.to_string();
         self.input
@@ -585,6 +622,10 @@ impl ChatView {
         self.panel
             .update(cx, |panel, cx| panel.close_figures(figure_id(len, 0), cx));
         self.reasoning_shown.retain(|index, _| *index < len);
+        self.relays_shown.retain(|(index, _)| *index < len);
+        // 正在发的留着，免得重复发。
+        self.mail
+            .retain(|(index, _), state| *index < len || matches!(state, mail::Sending::Busy));
         self.scroller
             .update(cx, |scroller, cx| scroller.splice(len..old, 0, cx));
         drop(self.store.truncate_messages(&self.id, len));
@@ -829,7 +870,8 @@ impl ChatView {
                     SessionEvent::TextDelta(delta) => text.push_str(&delta),
                     SessionEvent::ReasoningDelta(_)
                     | SessionEvent::Attachment(_)
-                    | SessionEvent::Undelivered { .. } => {}
+                    | SessionEvent::Undelivered { .. }
+                    | SessionEvent::Note(_) => {}
                     SessionEvent::Completed => break,
                     SessionEvent::Failed(_) | SessionEvent::ProxyFailed(_) => return,
                 }
@@ -883,6 +925,200 @@ impl ChatView {
         self.scroller.update(cx, |scroller, cx| {
             scroller.remeasure_items(index..index + 1, cx);
         });
+    }
+
+    /// 有用户满意的回复才谈得上“照着做”。和 bot 聊、侧边聊天时不用再存。
+    fn can_become_bot(&self, message: &Message) -> bool {
+        self.bot.is_none()
+            && self.aside.is_none()
+            && message.status == MessageStatus::Done
+            && !message.text.trim().is_empty()
+    }
+
+    fn toggle_relay(&mut self, index: usize, at: usize, cx: &mut Context<Self>) {
+        match self.relays_shown.iter().position(|key| *key == (index, at)) {
+            Some(known) => drop(self.relays_shown.remove(known)),
+            None => self.relays_shown.push((index, at)),
+        }
+        self.remeasure(index, cx);
+        cx.notify();
+    }
+
+    /// bot 之间传的话放在回复上面，要用户处理的卡片放在下面。
+    fn render_notes(
+        &self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> (Vec<AnyElement>, Vec<AnyElement>) {
+        let (mut relays, mut cards) = (Vec::new(), Vec::new());
+        let message = &self.session.messages()[index];
+        let running = message.status == MessageStatus::Streaming;
+        for (at, Note { id, kind }) in message.notes.iter().enumerate() {
+            match kind {
+                NoteKind::Relay {
+                    from,
+                    to,
+                    text,
+                    answer,
+                } => {
+                    let open = self.relays_shown.contains(&(index, at));
+                    let relay = Relay {
+                        people: (from, to),
+                        text,
+                        answer: answer.as_ref(),
+                        running,
+                        open,
+                    };
+                    let toggle = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.toggle_relay(index, at, cx)
+                    });
+                    relays.push(relay.render(index * 100 + at, toggle, cx));
+                }
+                NoteKind::Card { kind, data } if kind == BOT_CARD => {
+                    if let Ok(draft) = serde_json::from_str::<Draft>(data) {
+                        cards.push(self.render_proposal(index * 100 + at, draft, cx));
+                    }
+                }
+                NoteKind::Card { kind, data } if kind == MAIL_CARD => {
+                    if let Ok(draft) = serde_json::from_str(data) {
+                        let place = (index, id.clone());
+                        cards.push(self.render_mail(index * 100 + at, place, draft, cx));
+                    }
+                }
+                NoteKind::Card { kind, data } if kind == QUOTES_CARD => {
+                    if let Ok(quotes) = serde_json::from_str(data) {
+                        cards.push(check::render_quotes(&quotes, cx));
+                    }
+                }
+                NoteKind::Card { kind, data } if kind == CHECK_CARD => {
+                    if let Ok(checked) = serde_json::from_str(data) {
+                        let last = index + 1 == self.session.messages().len();
+                        cards.push(self.render_checked(index, checked, running, last, cx));
+                    }
+                }
+                NoteKind::Card { kind, .. } if kind == CONNECT_CARD => {
+                    cards.push(self.render_connect_mail(index * 100 + at, cx));
+                }
+                // 更新的版本做的卡片，这里不认识。
+                NoteKind::Card { .. } => {}
+            }
+        }
+        (relays, cards)
+    }
+
+    fn render_proposal(&self, id: usize, draft: Draft, cx: &mut Context<Self>) -> AnyElement {
+        let bot = draft.into_bot();
+        div()
+            .p_3()
+            .flex()
+            .items_center()
+            .gap_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(avatar(&bot, px(36.), cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(SharedString::from(bot.name.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(SharedString::from(bot.purpose.clone())),
+                    ),
+            )
+            .child(
+                Button::new(("review-bot", id))
+                    .small()
+                    .primary()
+                    .label(tr("看一下并保存", "Review and save"))
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.emit(ChatEvent::ReviewBot(Box::new(bot.clone())))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// 输入框里写明在和谁聊，点了去改它的做法。
+    fn render_bot_chip(&self, bot: Option<&Bot>, cx: &mut Context<Self>) -> AnyElement {
+        let button = Button::new("chat-bot").ghost().small();
+        match bot {
+            Some(bot) => {
+                let id = bot.id.clone();
+                button
+                    .icon(Icon::new(gpui_kit::assets::IconName::Bot))
+                    .label(bot.name.clone())
+                    .tooltip(tr("看看或修改它的做法", "View or change how it works"))
+                    .on_click(
+                        cx.listener(move |_, _, _, cx| cx.emit(ChatEvent::EditBot(id.clone()))),
+                    )
+            }
+            None => button.disabled(true).label(tr(
+                "这个 bot 已经删除，改由普通聊天回答",
+                "This bot was deleted; the normal chat answers",
+            )),
+        }
+        .into_any_element()
+    }
+
+    /// 和 bot 刚开始聊时显示它是谁、能做什么，例子可以直接点。
+    fn render_bot_intro(&self, bot: &Bot, cx: &mut Context<Self>) -> AnyElement {
+        let starters = bot.starters.iter().enumerate().map(|(index, text)| {
+            let text = text.clone();
+            Button::new(("starter", index))
+                .label(text.clone())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let files = std::mem::take(&mut this.attachments);
+                    this.set_draft(text.clone(), files, window, cx);
+                    this.focus_input(window, cx);
+                }))
+        });
+        let no_mail = bot.can(Ability::Mail)
+            && self
+                .bot
+                .as_ref()
+                .is_some_and(|(bots, _)| bots.read(cx).mailboxes().is_empty());
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_4()
+            .child(avatar(bot, px(56.), cx))
+            .child(div().text_xl().child(SharedString::from(bot.name.clone())))
+            .child(
+                div()
+                    .max_w(px(480.))
+                    .text_center()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(bot.purpose.clone())),
+            )
+            .when(no_mail, |this| {
+                this.child(
+                    Button::new("connect-mail-first")
+                        .primary()
+                        .label(tr("连接邮箱", "Connect mailbox"))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatEvent::ConnectMail))),
+                )
+            })
+            .child(
+                div()
+                    .pt_2()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .children(starters),
+            )
+            .into_any_element()
     }
 
     /// 把画好的图交给“图片”页面。
@@ -1214,6 +1450,22 @@ impl ChatView {
                             .on_click(cx.listener(|this, _, _, cx| this.regenerate(cx))),
                     )
                 })
+                .when(last && self.can_become_bot(message), |this| {
+                    this.child(
+                        Button::new("save-as-bot")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(gpui_kit::assets::IconName::BotMessageSquare))
+                            .label(tr("存成 bot", "Save as bot"))
+                            .tooltip(tr(
+                                "满意的话，以后都这样做，下次直接用",
+                                "Happy with it? Do it the same way every time",
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.emit(ChatEvent::SaveAsBot(this.session.messages().to_vec()))
+                            })),
+                    )
+                })
         });
         let author = message.model.clone().map(|model| {
             div()
@@ -1231,8 +1483,10 @@ impl ChatView {
             && !rendered.is_parsing()
             && rendered.rendered_text().as_str().trim().is_empty();
         let text = state.clone();
+        let (relays, cards) = self.render_notes(index, cx);
         row.gap_1()
             .children(author)
+            .children(relays)
             .children(reasoning)
             .child(
                 TextView::new(&text)
@@ -1244,6 +1498,7 @@ impl ChatView {
             .children(invisible.then(|| SharedString::from(message.text.clone())))
             .children(pictures)
             .children(drawn)
+            .children(cards)
             .children(note.map(|note| {
                 div()
                     .flex()
@@ -1256,6 +1511,102 @@ impl ChatView {
             }))
             .children(direct)
             .children(actions)
+            .into_any_element()
+    }
+}
+
+/// 一个 bot 给另一个传的话。
+struct Relay<'a> {
+    people: (&'a str, &'a str),
+    text: &'a str,
+    answer: Option<&'a Result<String, String>>,
+    /// 整条回复还在写。
+    running: bool,
+    open: bool,
+}
+
+impl Relay<'_> {
+    fn render(
+        self,
+        id: usize,
+        toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let (from, to) = self.people;
+        let state = match self.answer {
+            Some(Ok(_)) => Icon::new(IconName::Check)
+                .small()
+                .text_color(theme.success)
+                .into_any_element(),
+            Some(Err(_)) => Icon::new(IconName::TriangleAlert)
+                .small()
+                .text_color(theme.warning)
+                .into_any_element(),
+            None if self.running => Spinner::new().small().into_any_element(),
+            // 中途停下的，不会再有回答。
+            None => Icon::new(IconName::Minus).small().into_any_element(),
+        };
+        let said = |who: &str, text: &str| {
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_color(theme.muted_foreground)
+                        .child(SharedString::from(who.to_string())),
+                )
+                .child(SharedString::from(text.to_string()))
+        };
+        let answer = self.answer.map(|answer| match answer {
+            Ok(text) | Err(text) => said(to, text),
+        });
+        let open = self.open;
+        div()
+            .id(("relay", id))
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .text_sm()
+            .child(
+                div()
+                    .id(("relay-head", id))
+                    .cursor_pointer()
+                    .on_click(toggle)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(state)
+                    .child(SharedString::from(format!("{from} → {to}")))
+                    .when(!open, |this| {
+                        let first = self.text.lines().next().unwrap_or_default();
+                        this.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.muted_foreground)
+                                .child(SharedString::from(first.to_string())),
+                        )
+                    })
+                    .when(open, |this| this.child(div().flex_1()))
+                    .child(
+                        Icon::new(match open {
+                            true => IconName::ChevronDown,
+                            false => IconName::ChevronRight,
+                        })
+                        .small()
+                        .text_color(theme.muted_foreground),
+                    ),
+            )
+            .when(open, |this| {
+                this.child(said(from, self.text)).children(answer)
+            })
             .into_any_element()
     }
 }
@@ -1333,7 +1684,12 @@ impl Render for ChatView {
         let fresh = self.session.messages().is_empty();
         // 侧边聊天只用来问一句，不换人干活，也没有自己的右侧栏。
         let aside = self.aside.is_some();
-        if !aside {
+        let with_bot = self.bot.is_some();
+        let bot = self.bot.as_ref();
+        let bot = bot.and_then(|(bots, id)| bots.read(cx).get(id));
+        if with_bot {
+            left.push(self.render_bot_chip(bot.as_ref(), cx));
+        } else if !aside {
             let this = cx.weak_entity();
             let picker = worker_picker(Worker::Chat, move |worker, window, cx| {
                 if worker != Worker::Chat {
@@ -1342,7 +1698,10 @@ impl Render for ChatView {
             });
             left.push(picker.into_any_element());
         }
-        let models = self.models.as_ref().map(ModelMenu::button);
+        // 指定了模型的 bot 不跟着聊天用的走，换模型要去改 bot。
+        let fixed = bot.as_ref().is_some_and(|bot| bot.model.is_some());
+        let models = self.models.as_ref().filter(|_| !fixed);
+        let models = models.map(ModelMenu::button);
         let right = models.into_iter().chain([action.into_any_element()]);
         let reading = self.reading.iter().map(|reading| {
             let id = reading.id;
@@ -1407,17 +1766,21 @@ impl Render for ChatView {
             .appearance(false)
             .aria_label(tr("消息", "Message"))
             .on_paste(move |item, _, cx| paste_view.update(cx, |this, cx| this.paste(item, cx)));
-        let place = self.projects.clone().filter(|_| fresh).map(|projects| {
-            let this = cx.weak_entity();
-            place_picker(
-                self.project.clone(),
-                true,
-                move |cx| projects(cx),
-                move |place, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.choose_place(place, cx));
-                },
-            )
-        });
+        let place = self
+            .projects
+            .clone()
+            .filter(|_| fresh && !with_bot)
+            .map(|projects| {
+                let this = cx.weak_entity();
+                place_picker(
+                    self.project.clone(),
+                    true,
+                    move |cx| projects(cx),
+                    move |place, _, cx| {
+                        let _ = this.update(cx, |this, cx| this.choose_place(place, cx));
+                    },
+                )
+            });
         let downloads = self.downloads.as_ref().filter(|_| fresh);
         let downloads = downloads.and_then(|downloads| Downloads::render_line(downloads, cx));
         let input = composer(place, attached, input, left, right.collect(), cx);
@@ -1450,7 +1813,11 @@ impl Render for ChatView {
                 );
                 this.child(div().flex_1().min_h_0().child(side_panel::hint(about, cx)))
             })
-            .when(fresh && !aside, |this| {
+            .when_some(bot.filter(|_| fresh), |this, bot| {
+                let intro = self.render_bot_intro(&bot, cx);
+                this.child(div().flex_1().min_h_0().child(intro))
+            })
+            .when(fresh && !aside && !with_bot, |this| {
                 this.justify_center().child(
                     div()
                         .text_center()
@@ -1619,6 +1986,103 @@ mod tests {
     fn settle(cx: &mut TestAppContext) {
         cx.executor().advance_clock(FRAME * 2);
         cx.run_until_parked();
+    }
+
+    /// 只发一次，发出后重开对话也记得。没发出去时说明原因，可以再点。
+    #[gpui_kit::test]
+    fn sends_a_mail_draft_once(cx: &mut TestAppContext) {
+        use crate::chat_view::{Bots, Duration, MAIL_CARD, Note, NoteKind, mail};
+        use std::io::{BufRead as _, BufReader, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = sent.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut out = stream.unwrap();
+                let mut body = false;
+                write!(out, "220 hi\r\n").unwrap();
+                for line in BufReader::new(out.try_clone().unwrap()).lines() {
+                    let line = line.unwrap();
+                    let answer = match line.as_str() {
+                        "." => {
+                            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            body = false;
+                            "250 ok"
+                        }
+                        _ if body => continue,
+                        "DATA" => {
+                            body = true;
+                            "354 go"
+                        }
+                        line if line.starts_with("EHLO") => "250 AUTH PLAIN",
+                        line if line.starts_with("AUTH") => "235 ok",
+                        _ => "250 ok",
+                    };
+                    let _ = write!(out, "{answer}\r\n");
+                }
+            }
+        });
+        let draft = nova_mail::Draft {
+            account: "me@example.com".into(),
+            to: vec!["you@example.com".into()],
+            subject: "好".into(),
+            body: "好的".into(),
+            ..Default::default()
+        };
+        let mut message = reply("写好了");
+        message.notes = vec![Note {
+            id: "mail-1".into(),
+            kind: NoteKind::Card {
+                kind: MAIL_CARD.into(),
+                data: serde_json::to_string(&draft).unwrap(),
+            },
+        }];
+        let Fixture { view, store, .. } = open(vec![Message::user("回信"), message], cx);
+        let bots = cx.update(|cx| cx.new(|cx| Bots::new(store.clone(), cx)));
+        view.update(cx, |view, _| view.bot = Some((bots.clone(), "mail".into())));
+        let place = || (1, "mail-1".to_string());
+        // 邮箱已经断开。
+        view.update(cx, |view, cx| view.send_mail(place(), cx));
+        view.read_with(cx, |view, _| {
+            assert!(matches!(
+                view.mail.get(&place()),
+                Some(mail::Sending::Failed(_))
+            ))
+        });
+        let mailbox = nova_bots::Mailbox {
+            account: nova_mail::Account {
+                address: "me@example.com".into(),
+                smtp_host: "127.0.0.1".into(),
+                smtp_port: port,
+                plain: true,
+                ..Default::default()
+            },
+            password: "x".into(),
+        };
+        bots.update(cx, |bots, cx| bots.add_mailbox(mailbox, cx));
+        view.update(cx, |view, cx| {
+            view.send_mail(place(), cx);
+            view.send_mail(place(), cx);
+        });
+        let is_sent = |message: &Message| match &message.notes[0].kind {
+            NoteKind::Card { data, .. } => serde_json::from_str::<nova_mail::Draft>(data)
+                .unwrap()
+                .sent
+                .is_some(),
+            _ => false,
+        };
+        for _ in 0..1000 {
+            cx.run_until_parked();
+            if view.read_with(cx, |view, _| is_sent(&view.session.messages()[1])) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        view.update(cx, |view, cx| view.send_mail(place(), cx));
+        cx.run_until_parked();
+        assert!(is_sent(&saved(&store)[1]));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[gpui_kit::test]

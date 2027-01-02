@@ -51,19 +51,34 @@ pub struct Index {
 
 impl Index {
     pub fn new(document: &Document) -> Self {
-        let pages = document
-            .pages
-            .iter()
-            .map(|page| {
-                let (text, origin) = normalize(&page.text);
-                IndexedPage {
-                    number: page.number,
-                    text,
-                    origin,
-                }
-            })
-            .collect();
-        Self { pages }
+        Self::of_pages(
+            document
+                .pages
+                .iter()
+                .map(|page| (page.number, page.text.as_str())),
+        )
+    }
+
+    /// 每一项是页码和那一页的文字。
+    pub fn of_pages<'a>(pages: impl IntoIterator<Item = (usize, &'a str)>) -> Self {
+        let pages = pages.into_iter().map(|(number, text)| {
+            let (text, origin) = normalize(text);
+            IndexedPage {
+                number,
+                text,
+                origin,
+            }
+        });
+        Self {
+            pages: pages.collect(),
+        }
+    }
+
+    /// 指定的那一页里有没有。同一句话可能在摘要和正文里各出现一次。
+    pub fn is_on(&self, quote: &str, page: usize) -> bool {
+        let (wanted, _) = normalize(quote);
+        let mut pages = self.pages.iter().filter(|known| known.number == page);
+        !wanted.is_empty() && pages.any(|page| page.text.contains(&wanted))
     }
 
     /// 返回第一处。引文要在同一页里连续出现。

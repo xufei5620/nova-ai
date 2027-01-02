@@ -1,7 +1,9 @@
 use std::{path::Path, sync::mpsc, thread};
 
 use futures_channel::oneshot;
-use nova_core::{Attachment, AttachmentContent, Document, ImageKind, Message, MessageStatus, Role};
+use nova_core::{
+    Attachment, AttachmentContent, Document, ImageKind, Message, MessageStatus, Note, Role,
+};
 use rusqlite::{Connection, OptionalExtension as _, Row, params};
 
 pub type Error = rusqlite::Error;
@@ -111,8 +113,8 @@ impl Store {
             let (status, error) = encode_status(&message.status);
             tx.execute(
                 "INSERT OR REPLACE INTO messages
-                 (session, idx, role, text, reasoning, status, error, model)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (session, idx, role, text, reasoning, status, error, model, notes)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     session,
                     index as i64,
@@ -121,7 +123,8 @@ impl Store {
                     message.reasoning,
                     status,
                     error,
-                    message.model
+                    message.model,
+                    encode_notes(&message.notes)
                 ],
             )?;
             tx.execute(
@@ -258,7 +261,7 @@ impl Store {
                  WHERE session = ?1 AND idx = ?2 ORDER BY pos",
             )?;
             db.prepare(
-                "SELECT role, text, reasoning, status, error, idx, model FROM messages
+                "SELECT role, text, reasoning, status, error, idx, model, notes FROM messages
                  WHERE session = ?1 ORDER BY idx",
             )?
             .query_map(params![session], |row| {
@@ -268,6 +271,7 @@ impl Store {
                     reasoning: row.get(2)?,
                     status: decode_status(&row.get::<_, String>(3)?, row.get(4)?),
                     model: row.get(6)?,
+                    notes: decode_notes(row.get(7)?),
                     attachments: attachments
                         .query_map(params![session, row.get::<_, i64>(5)?], decode_attachment)?
                         .collect::<Result<_, _>>()?,
@@ -387,7 +391,30 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
         )?;
         tx.commit()?;
     }
+    if version < 9 {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "ALTER TABLE messages ADD COLUMN notes TEXT;
+             ALTER TABLE sessions ADD COLUMN bot TEXT;
+             CREATE TABLE bots (
+                 id TEXT PRIMARY KEY, data TEXT NOT NULL, position INTEGER NOT NULL);
+             PRAGMA user_version = 9;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
+}
+
+fn encode_notes(notes: &[Note]) -> Option<String> {
+    (!notes.is_empty())
+        .then(|| serde_json::to_string(notes).ok())
+        .flatten()
+}
+
+/// 读不懂的（例如更新的版本写的）当作没有，不影响看正文。
+fn decode_notes(notes: Option<String>) -> Vec<Note> {
+    let notes = notes.and_then(|notes| serde_json::from_str(&notes).ok());
+    notes.unwrap_or_default()
 }
 
 /// 文本附件的 `kind`；图片存 MIME 类型。
@@ -517,7 +544,8 @@ mod tests {
         migrate(&mut db).unwrap();
         db.execute_batch(
             "DROP TABLE attachments; DROP TABLE agent_entries; DROP TABLE agent_sessions;
-             DROP TABLE works;
+             DROP TABLE works; DROP TABLE bots;
+             ALTER TABLE messages DROP COLUMN notes; ALTER TABLE sessions DROP COLUMN bot;
              ALTER TABLE messages DROP COLUMN model; DROP TABLE projects;
              ALTER TABLE sessions DROP COLUMN pinned;
              ALTER TABLE sessions DROP COLUMN archived;

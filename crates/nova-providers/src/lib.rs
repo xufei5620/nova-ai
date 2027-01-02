@@ -3,6 +3,7 @@
 mod account;
 mod anthropic;
 mod complete;
+mod extras;
 mod files;
 mod http;
 mod images;
@@ -18,8 +19,11 @@ pub use account::{
     Link, NoDownload, NovaKey,
 };
 pub use complete::{Completion, Usage, complete};
-pub use http::{ConfigError, HttpBackend, Protocol, ProviderConfig};
+pub use extras::{Answer, Extras, Tool, Tools, reply};
+pub use files::pages;
+pub use http::{ConfigError, HttpBackend, Protocol, ProviderConfig, runtime, stream};
 pub use images::{DrawingOptions, draw, draw_with, fetch_drawn};
 pub use models::{ModelList, list_models};
-pub use route::RequestError;
+pub use reqwest::Url;
+pub use route::{RequestError, system_proxy};
 pub use videos::{FilmEvent, FilmOptions, FilmStream, extend, film, follow};

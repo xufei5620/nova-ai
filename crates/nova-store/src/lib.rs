@@ -1,6 +1,7 @@
 //! 本地存储。会话和普通设置存 SQLite，API 密钥只存系统凭据管理器。
 
 mod agents;
+mod bots;
 mod places;
 mod secrets;
 mod store;

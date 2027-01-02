@@ -4,6 +4,7 @@ mod account;
 mod account_view;
 mod agent;
 mod attachments;
+mod bots;
 mod brand;
 mod chat_view;
 mod composer;

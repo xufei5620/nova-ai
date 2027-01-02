@@ -39,6 +39,15 @@ pub struct Found {
     pub images: Vec<PageImage>,
 }
 
+impl Found {
+    pub fn text(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
 pub struct Files<'a> {
     files: Vec<File<'a>>,
     vision: bool,
@@ -583,6 +592,23 @@ impl File<'_> {
 fn is_mark(line: &str) -> bool {
     let bracket = ["[第 ", "[Page ", "[Slide ", "[工作表", "[Sheet"];
     line.starts_with('#') || bracket.iter().any(|start| line.starts_with(start))
+}
+
+/// 把读好的文档按页分开。没有页码的（例如 Word）算一整页，页码是 0。
+pub fn pages(text: &str) -> Vec<(usize, String)> {
+    let mut pages = vec![(0, String::new())];
+    for line in text.lines() {
+        match page_number(line) {
+            Some(number) => pages.push((number, String::new())),
+            None => {
+                let (_, page) = pages.last_mut().expect("至少有一页");
+                page.push_str(line);
+                page.push('\n');
+            }
+        }
+    }
+    pages.retain(|(_, text)| !text.trim().is_empty());
+    pages
 }
 
 fn page_number(line: &str) -> Option<usize> {

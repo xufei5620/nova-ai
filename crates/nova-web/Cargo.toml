@@ -1,0 +1,19 @@
+[package]
+name = "nova-web"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+nova-core.workspace = true
+nova-documents.workspace = true
+nova-providers.workspace = true
+# 配置和 nova-providers 一致。
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "gzip", "socks", "system-proxy"] }
+tokio = { version = "1", features = ["net", "time"] }
+futures-util = "0.3"
+# 取出网页的正文，去掉菜单、广告和评论。
+dom_smoothie = "0.20"
+dom_query = "0.30"
+feed-rs = "3.1"
+encoding_rs = "0.8"
