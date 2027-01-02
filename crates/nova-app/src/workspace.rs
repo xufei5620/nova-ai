@@ -32,10 +32,19 @@ use crate::{
     side_panel::{self, SideChats},
     team::{self, TeamEvent, TeamView},
     update::{self, UpdatesEvent},
+    window_place,
 };
 
 fn search_label() -> &'static str {
     tr("搜索对话", "Search chats")
+}
+
+/// 左侧栏右边显示什么。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// 当前的会话。
+    Session,
+    Settings,
 }
 
 pub struct Workspace {
@@ -57,7 +66,7 @@ pub struct Workspace {
     active: String,
     settings: Entity<SettingsView>,
     models: SharedModels,
-    show_settings: bool,
+    page: Page,
     sidebar: Sidebar,
     /// 从项目里新建、还没发过消息的会话，和它们的项目。
     planned: HashMap<String, String>,
@@ -82,10 +91,11 @@ impl Workspace {
                 SettingsEvent::Loaded(_) | SettingsEvent::Saved => {}
             }
             // 智能体任务不需要 API 密钥，已经打开时不跳到设置页。
-            this.show_settings = matches!(event, SettingsEvent::Loaded(false))
+            let unset = matches!(event, SettingsEvent::Loaded(false))
                 && !this.agents.contains_key(&this.active)
                 && !this.teams.contains_key(&this.active);
-            if !this.show_settings {
+            this.page = if unset { Page::Settings } else { Page::Session };
+            if !unset {
                 this.focus_chat(window, cx);
             }
             cx.notify();
@@ -103,7 +113,7 @@ impl Workspace {
             cx.subscribe_in(&updates, window, |this, _, event, window, cx| match event {
                 UpdatesEvent::RestartRequested => this.restart_to_update(window, cx),
                 UpdatesEvent::Failed => {
-                    this.show_settings = true;
+                    this.page = Page::Settings;
                     cx.notify();
                 }
                 UpdatesEvent::Idle => this.update_while_idle(window, cx),
@@ -124,7 +134,7 @@ impl Workspace {
             active: String::new(),
             settings,
             models,
-            show_settings: false,
+            page: Page::Session,
             sidebar: Sidebar::default(),
             planned: HashMap::new(),
             notice: notice.map(Into::into),
@@ -140,6 +150,8 @@ impl Workspace {
         });
         this.new_chat(window, cx);
         this.load_sessions(cx);
+        window_place::remember(this.store.clone(), window, cx);
+        this.cancel_selection_on_escape(cx);
         Downloads::shared(&this.agent_host, &this.store, cx)
             .update(cx, |downloads, cx| downloads.prepare_ahead(cx));
         // 侧边栏里“几分钟前”要跟着时间变。
@@ -212,8 +224,9 @@ impl Workspace {
     /// 没人在用电脑时更新。只要有一点没做完的事就等下次。
     fn update_while_idle(&self, window: &mut Window, cx: &mut Context<Self>) {
         let unfinished = self.is_busy(cx)
+            || self.settings.read(cx).is_installing(cx)
             || self.has_draft(cx)
-            || self.show_settings
+            || self.page == Page::Settings
             || window.has_active_dialog(cx);
         if !unfinished {
             Self::restart(!window.is_window_active(), cx);
@@ -265,7 +278,7 @@ impl Workspace {
             }),
             open_settings: Rc::new(move |_, cx| {
                 let _ = settings.update(cx, |this, cx| {
-                    this.show_settings = true;
+                    this.page = Page::Settings;
                     cx.notify();
                 });
             }),
@@ -787,7 +800,7 @@ impl Workspace {
 
     fn activate(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.active = id;
-        self.show_settings = false;
+        self.page = Page::Session;
         self.focus_chat(window, cx);
         cx.notify();
     }
@@ -991,7 +1004,7 @@ impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = self.render_sidebar(cx);
         let content = match (self.chats.get(&self.active), self.agents.get(&self.active)) {
-            _ if self.show_settings => self.settings.clone().into_any_element(),
+            _ if self.page == Page::Settings => self.settings.clone().into_any_element(),
             _ if self.teams.contains_key(&self.active) => {
                 self.teams[&self.active].clone().into_any_element()
             }
@@ -1046,7 +1059,7 @@ mod tests {
     use nova_core::{DemoBackend, Message};
     use nova_store::{AgentRecord, Project, SessionSummary, Store};
 
-    use super::{ChatEvent, Workspace, folder_project};
+    use super::{ChatEvent, Page, Workspace, folder_project};
     use crate::agent::{AgentView, DemoHost};
 
     fn open(store: Store, cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Workspace>) {
@@ -1149,12 +1162,14 @@ mod tests {
         drop(store.save_message("a", 0, &Message::user("你好")));
         let (window, view) = open(store, cx);
         wait(cx, |cx| {
-            view.read_with(cx, |view, _| view.show_settings && view.sessions.len() == 1)
+            view.read_with(cx, |view, _| {
+                view.page == Page::Settings && view.sessions.len() == 1
+            })
         });
 
         click(window.into(), "session-a", cx);
         wait(cx, |cx| view.read_with(cx, |view, _| view.active == "a"));
-        view.read_with(cx, |view, _| assert!(!view.show_settings));
+        view.read_with(cx, |view, _| assert!(view.page != Page::Settings));
 
         click(window.into(), "new-chat", cx);
         let fresh = view.read_with(cx, |view, _| view.active.clone());
@@ -1170,18 +1185,20 @@ mod tests {
     fn opens_settings_from_the_account_menu(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         let (window, view) = open(Store::in_memory().unwrap(), cx);
-        wait(cx, |cx| view.read_with(cx, |view, _| view.show_settings));
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.page == Page::Settings)
+        });
         for collapsed in [false, true] {
             view.update(cx, |view, cx| {
                 view.sidebar.collapsed = collapsed;
-                view.show_settings = false;
+                view.page = Page::Session;
                 cx.notify();
             });
             click(window.into(), "account", cx);
             cx.run_until_parked();
-            view.read_with(cx, |view, _| assert!(!view.show_settings));
+            view.read_with(cx, |view, _| assert!(view.page != Page::Settings));
             cx.simulate_keystrokes(window.into(), "down enter");
-            view.read_with(cx, |view, _| assert!(view.show_settings));
+            view.read_with(cx, |view, _| assert!(view.page == Page::Settings));
         }
     }
 
@@ -1192,7 +1209,9 @@ mod tests {
         let store = Store::in_memory().unwrap();
         cx.update(|cx| crate::update::tests::init_ready(store.clone(), cx));
         let (window, view) = open(store, cx);
-        wait(cx, |cx| view.read_with(cx, |view, _| view.show_settings));
+        wait(cx, |cx| {
+            view.read_with(cx, |view, _| view.page == Page::Settings)
+        });
         let chat = view.read_with(cx, |view, _| view.chats[&view.active].clone());
 
         cx.update_window(window.into(), |_, window, cx| {
@@ -1536,12 +1555,20 @@ mod tests {
             (vec![], ids(&["chat"]), ids(&["task"]), ids(&["other"]))
         );
 
+        // 多选有“取消”按钮，也能用 Esc 退出。
+        for escape in [true, false] {
+            view.update(cx, |view, cx| view.select_several(true, cx));
+            cx.run_until_parked();
+            match escape {
+                true => cx.simulate_keystrokes(window.into(), "escape"),
+                false => click(window.into(), "selected-cancel", cx),
+            }
+            view.read_with(cx, |view, _| assert!(view.sidebar.selected.is_none()));
+        }
+
         // 收起的分区和排序方式重新打开后还在；选中的会话一起移动。
         click(window.into(), "@recent", cx);
-        view.update(cx, |view, cx| {
-            view.sidebar.selected = Some(Vec::new());
-            cx.notify();
-        });
+        view.update(cx, |view, cx| view.select_several(true, cx));
         click(window.into(), "session-task", cx);
         view.update(cx, |view, cx| {
             assert_eq!(view.sidebar.selected, Some(vec!["task".into()]));

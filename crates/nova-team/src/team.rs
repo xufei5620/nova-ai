@@ -500,7 +500,7 @@ fn title(text: &str) -> String {
 
 /// 实际用的是哪一家的模型。工具可以改接别家的模型，所以先看模型的名字。
 pub fn vendor(agent: &str, model: &str) -> Option<&'static str> {
-    const NAMES: [(&str, &str); 14] = [
+    const NAMES: [(&str, &str); 16] = [
         ("claude", "anthropic"),
         ("opus", "anthropic"),
         ("sonnet", "anthropic"),
@@ -515,6 +515,8 @@ pub fn vendor(agent: &str, model: &str) -> Option<&'static str> {
         ("glm", "zhipu"),
         ("kimi", "moonshot"),
         ("minimax", "minimax"),
+        ("hunyuan", "tencent"),
+        ("doubao", "bytedance"),
     ];
     let model = model.to_lowercase();
     let mut named = NAMES.iter().filter(|(name, _)| model.contains(name));

@@ -1,5 +1,5 @@
-//! 编程智能体。通过 ACP（Agent Client Protocol）驱动 Claude Code、Codex、Grok Build 和
-//! DeepSeek，不依赖界面框架。它们都是外部进程。
+//! 编程智能体。通过 ACP（Agent Client Protocol）驱动 Claude Code、Codex、Grok Build、
+//! DeepSeek、WorkBuddy 和 Antigravity，不依赖界面框架。它们都是外部进程。
 
 mod adapt;
 mod client;

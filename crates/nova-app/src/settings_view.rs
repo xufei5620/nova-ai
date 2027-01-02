@@ -5,7 +5,7 @@ use std::{
 
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, IconName, Selectable as _,
+        ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
         select::{SearchableVec, Select, SelectEvent, SelectState},
@@ -22,6 +22,7 @@ use crate::{
     language::LanguageChoice,
     model::{Provider, SharedModels},
     theme::ThemeChoice,
+    tools_view::ToolsView,
 };
 
 const PROVIDER: &str = "provider";
@@ -63,7 +64,19 @@ struct Saved {
     model: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    General,
+    Tools,
+}
+
+/// 窗口比这窄时，页面的切换放到上面，把宽度留给内容。
+const WIDE: Pixels = px(1000.);
+
 pub struct SettingsView {
+    page: Page,
+    /// 一直留着，离开设置后下载也继续。
+    tools: Entity<ToolsView>,
     store: Store,
     models: SharedModels,
     /// 表单正在编辑的提供商，不一定是正在使用的。
@@ -120,6 +133,57 @@ async fn read(store: &Store, key: &str) -> Option<String> {
 }
 
 impl SettingsView {
+    /// 正在装 AI 工具，这时不要自动重启。
+    pub fn is_installing(&self, cx: &App) -> bool {
+        self.tools.read(cx).is_busy()
+    }
+
+    fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        if page == Page::Tools {
+            self.tools.update(cx, |tools, cx| tools.refresh(cx));
+        }
+        cx.notify();
+    }
+
+    fn pages(&self, wide: bool, cx: &mut Context<Self>) -> Div {
+        let pages = [
+            (
+                Page::General,
+                IconName::Settings,
+                tr("常规和模型", "General"),
+            ),
+            (
+                Page::Tools,
+                IconName::LayoutDashboard,
+                tr("AI 工具", "AI tools"),
+            ),
+        ];
+        div()
+            .flex()
+            .gap_1()
+            .map(|this| match wide {
+                true => this.flex_col().w(px(150.)).flex_none().pt_8().pl_4(),
+                false => this.pt_4().px_8(),
+            })
+            .children(pages.map(|(page, icon, label)| {
+                Button::new(("settings-page", page as usize))
+                    .ghost()
+                    .justify_start()
+                    .selected(self.page == page)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Icon::new(icon).small())
+                            .child(label),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_page(page, cx)))
+            }))
+    }
+
     pub fn new(
         store: Store,
         models: SharedModels,
@@ -127,7 +191,12 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let provider = Provider::default();
+        let folder = crate::data_dir()
+            .unwrap_or_else(|| std::env::temp_dir().join("nova-ai"))
+            .join("tools");
         let mut this = Self {
+            page: Page::General,
+            tools: cx.new(|cx| ToolsView::new(folder, cx)),
             store,
             models,
             provider,
@@ -762,7 +831,31 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wide = window.viewport_size().width >= WIDE;
+        let content = match self.page {
+            Page::General => self.general(cx).into_any_element(),
+            Page::Tools => self.tools.clone().into_any_element(),
+        };
+        // 每页各记各的滚动位置。
+        let scroll = div()
+            .id(("settings-scroll", self.page as usize))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .child(content);
+        div()
+            .size_full()
+            .flex()
+            .when(!wide, |this| this.flex_col())
+            .child(self.pages(wide, cx))
+            .child(scroll)
+    }
+}
+
+impl SettingsView {
+    fn general(&self, cx: &mut Context<Self>) -> Div {
         let field = |label: &'static str, input: Input| {
             div()
                 .flex()
@@ -773,7 +866,7 @@ impl Render for SettingsView {
         };
         let heading = |text: &'static str| div().text_xl().child(text);
         let choices = || div().flex().flex_wrap().gap_2();
-        let content = div()
+        div()
             .p_8()
             .flex()
             .flex_col()
@@ -885,12 +978,7 @@ impl Render for SettingsView {
                         )
                     }),
             )
-            .children(crate::update::get(cx));
-        div()
-            .id("settings-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .child(content)
+            .children(crate::update::get(cx))
     }
 }
 

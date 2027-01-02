@@ -35,8 +35,10 @@ nova-documents.workspace = true
 nova-providers.workspace = true
 nova-store.workspace = true
 nova-team.workspace = true
+nova-tools.workspace = true
 nova-update.workspace = true
 futures-channel = "0.3"
+futures-executor = "0.3"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -52,7 +54,6 @@ windows-sys = { version = "0.61", features = ["Win32_Graphics_Dwm", "Win32_UI_Wi
 wry = "0.57"
 
 [dev-dependencies]
-futures-executor = "0.3"
 tokio = { version = "1", features = ["sync"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 
