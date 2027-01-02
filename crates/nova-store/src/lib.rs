@@ -4,8 +4,10 @@ mod agents;
 mod places;
 mod secrets;
 mod store;
+mod works;
 
 pub use agents::AgentRecord;
 pub use places::{Place, Project};
 pub use secrets::{load_api_key, save_api_key};
 pub use store::{Error, SessionSummary, Store};
+pub use works::{Work, WorkKind, WorkState};

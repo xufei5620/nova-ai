@@ -345,6 +345,18 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
         tx.execute_batch("ALTER TABLE sessions ADD COLUMN used INTEGER; PRAGMA user_version = 6;")?;
         tx.commit()?;
     }
+    if version < 9 {
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE works (
+                 id TEXT PRIMARY KEY, kind TEXT NOT NULL, title TEXT NOT NULL,
+                 prompt TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+                 detail TEXT NOT NULL, root TEXT NOT NULL, task TEXT, file TEXT,
+                 state TEXT NOT NULL, error TEXT, created INTEGER NOT NULL);
+             PRAGMA user_version = 9;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
