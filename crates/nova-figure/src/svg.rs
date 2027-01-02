@@ -57,7 +57,11 @@ const CONTAINERS: [&str; 29] = [
     "tspan",
 ];
 
+/// 标明一个部分是程序按数据画的，AI 不能改。
+pub const DATA: &str = "data-nova";
+
 const ATTRIBUTES: &[&str] = &[
+    DATA,
     "alignment-baseline",
     "baseline-shift",
     "clip-path",
@@ -712,7 +716,7 @@ impl Writer<'_> {
     }
 }
 
-fn escape(text: &str, out: &mut String) {
+pub fn escape(text: &str, out: &mut String) {
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),

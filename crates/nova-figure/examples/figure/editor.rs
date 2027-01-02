@@ -1,6 +1,11 @@
 //! 左边是图，右边是选中部分的内容，下面让 AI 画图或改图。
 
-use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui_kit::{
     component::{
@@ -13,7 +18,10 @@ use gpui_kit::{
     *,
 };
 use nova_core::{Backend, tr};
-use nova_figure::{Area, AskError, Color, Figure, Fonts, Key, Reply, Scene, edit_part, generate};
+use nova_figure::{
+    Area, AskError, ChartSpec, Color, Figure, Fonts, Key, Reply, Scene, Table, choose_chart,
+    draw_chart, edit_part, generate,
+};
 
 /// 图片按两倍大小画，缩放和高分屏上都清楚。
 const DRAW_WIDTH: f32 = 2400.;
@@ -63,6 +71,8 @@ pub struct Editor {
     figure: Figure,
     undo: Vec<Figure>,
     redo: Vec<Figure>,
+    /// 现在这张图用的表格。没有选中部分时，AI 按它重新选图的样子。
+    table: Option<Table>,
     /// 正在连续输入的那一栏，中间的每个字不单独算一步撤销。
     typing: Option<(Key, &'static str)>,
     drawn: Option<Drawn>,
@@ -82,6 +92,7 @@ pub struct Editor {
 impl Editor {
     pub fn new(
         figure: Figure,
+        table: Option<Table>,
         backend: Option<Rc<dyn Backend>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -104,6 +115,7 @@ impl Editor {
             figure,
             undo: Vec::new(),
             redo: Vec::new(),
+            table,
             typing: None,
             drawn: None,
             drawing: None,
@@ -267,6 +279,7 @@ impl Editor {
         };
         let part = self.selected;
         let figure = self.figure.clone();
+        let table = self.table.clone();
         self.status = match part {
             Some(_) => tr(
                 "AI 正在改选中的部分…",
@@ -283,12 +296,24 @@ impl Editor {
             let result = match part {
                 Some(part) => edit_part(&*backend, &figure, part, &request)
                     .await
-                    .map(|figure| (Some(figure), Vec::new())),
+                    .map(|figure| (Some(figure), None)),
+                None if table.is_some() => {
+                    let table = table.expect("刚刚检查过");
+                    choose_chart(&*backend, &table, &request)
+                        .await
+                        .and_then(|spec| draw_chart(&table, &spec).map_err(AskError::Chart))
+                        .map(|chart| (Some(chart.figure), missing_notice(chart.missing)))
+                }
                 None => generate(&*backend, &request, &fonts)
                     .await
                     .map(|reply| match reply {
-                        Reply::Figure(figure, issues) => (Some(*figure), issues),
-                        Reply::NeedsData => (None, Vec::new()),
+                        Reply::Figure(figure, issues) => {
+                            let issue = issues.first();
+                            let notice = issue
+                                .map(|issue| format!("{}: {issue}", tr("请检查", "Please check")));
+                            (Some(*figure), notice)
+                        }
+                        Reply::NeedsData => (None, None),
                     }),
             };
             let _ = this.update_in(cx, |this, window, cx| {
@@ -301,19 +326,24 @@ impl Editor {
 
     fn finish(
         &mut self,
-        result: Result<(Option<Figure>, Vec<nova_figure::Issue>), AskError>,
+        result: Result<(Option<Figure>, Option<String>), AskError>,
         part: Option<Key>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok((Some(figure), issues)) => {
+            Ok((Some(figure), notice)) => {
                 self.remember(None);
                 self.figure = figure;
                 self.request
                     .update(cx, |input, cx| input.set_value("", window, cx));
-                self.status = match issues.first() {
-                    Some(issue) => format!("{}: {issue}", tr("请检查", "Please check")).into(),
+                self.status = match notice {
+                    Some(notice) => notice.into(),
+                    None if self.table.is_some() => tr(
+                        "完成。数字都来自表格",
+                        "Done. All numbers come from the table",
+                    )
+                    .into(),
                     None => tr(
                         "完成。注释由 AI 写，用之前请核对",
                         "Done. The notes were written by AI; check them before use",
@@ -325,8 +355,8 @@ impl Editor {
             }
             Ok((None, _)) => {
                 self.status = tr(
-                    "这种图要用真实数据画，AI 不会编数字",
-                    "This kind of chart needs real data; the AI will not make up numbers",
+                    "这种图要用真实数据画，AI 不会编数字。请点“打开”选一张 CSV 表格",
+                    "This kind of chart needs real data; the AI will not make up numbers. Open a CSV table first",
                 )
                 .into();
             }
@@ -349,29 +379,12 @@ impl Editor {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let read = cx
-                .background_spawn(async move {
-                    let text = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-                    Figure::parse(&text).map_err(|error| error.to_string())
-                })
-                .await;
+            let read = cx.background_spawn(async move { load(&path) }).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match read {
-                    Ok(figure) => {
-                        let removed: Vec<_> = figure.removed().iter().cloned().collect();
-                        this.status = if removed.is_empty() {
-                            "".into()
-                        } else {
-                            format!(
-                                "{}: {}",
-                                tr(
-                                    "为了安全去掉了一些内容",
-                                    "Some content was removed for safety"
-                                ),
-                                removed.join("、")
-                            )
-                            .into()
-                        };
+                    Ok((figure, table, notice)) => {
+                        this.status = notice.into();
+                        this.table = table;
                         this.remember(None);
                         this.figure = figure;
                         this.select(None, window, cx);
@@ -755,6 +768,53 @@ impl Render for Editor {
             .child(self.render_request(cx))
             .children(self.render_note(cx))
     }
+}
+
+/// 打开 SVG 或表格。最后一项是要告诉用户的话。
+pub fn load(path: &Path) -> Result<(Figure, Option<Table>, String), String> {
+    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+    if path
+        .extension()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("svg"))
+    {
+        let figure = Figure::parse(&String::from_utf8_lossy(&bytes)).map_err(|e| e.to_string())?;
+        let removed: Vec<_> = figure.removed().iter().cloned().collect();
+        let notice = match removed.is_empty() {
+            true => String::new(),
+            false => format!(
+                "{}: {}",
+                tr(
+                    "为了安全去掉了一些内容",
+                    "Some content was removed for safety"
+                ),
+                removed.join("、")
+            ),
+        };
+        return Ok((figure, None, notice));
+    }
+    let table = Table::read(&bytes).map_err(|error| error.to_string())?;
+    let spec = ChartSpec::guess(&table).ok_or(tr(
+        "表格里没有可以画的数字列",
+        "The table has no column of numbers to draw",
+    ))?;
+    let chart = draw_chart(&table, &spec).map_err(|error| error.to_string())?;
+    let notice = missing_notice(chart.missing).unwrap_or_else(|| {
+        tr(
+            "已按表格画好。想换样子，可以在下面说",
+            "Drawn from the table. Describe below how you want it to look",
+        )
+        .into()
+    });
+    Ok((chart.figure, Some(table), notice))
+}
+
+/// 空着的格子不能悄悄略过。
+fn missing_notice(count: usize) -> Option<String> {
+    let text = tr(
+        "个格子没有数字，没有画出来",
+        "cells have no number and were not drawn",
+    );
+    (count > 0).then(|| format!("{count} {text}"))
 }
 
 fn to_image(picture: nova_figure::Picture) -> Arc<RenderImage> {

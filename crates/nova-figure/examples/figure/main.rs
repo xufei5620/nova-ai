@@ -1,6 +1,6 @@
 //! 可编辑矢量图的小样：点选、看注释、改字、改颜色、让 AI 只改一处、导出。
 //!
-//! `cargo run --release -p nova-figure --example figure [-- 图.svg]`
+//! `cargo run --release -p nova-figure --example figure [-- 图.svg 或 表格.csv]`
 //!
 //! 让 AI 画图和改图要用环境变量给出接口，写法见 `draw.rs`。没有时其他功能照常可用。
 
@@ -36,8 +36,11 @@ fn backend() -> Option<Rc<dyn Backend>> {
 fn main() {
     let opened = env::args()
         .nth(1)
-        .and_then(|path| Figure::parse(&std::fs::read_to_string(path).ok()?).ok());
-    let figure = opened.unwrap_or_else(|| Figure::parse(SAMPLE).expect("样例是好的"));
+        .and_then(|path| editor::load(path.as_ref()).ok());
+    let (figure, table) = match opened {
+        Some((figure, table, _)) => (figure, table),
+        None => (Figure::parse(SAMPLE).expect("样例是好的"), None),
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
@@ -49,7 +52,7 @@ fn main() {
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Nova 矢量图小样");
-                cx.new(|cx| Editor::new(figure, backend(), window, cx))
+                cx.new(|cx| Editor::new(figure, table, backend(), window, cx))
             })
             .detach_and_log_err(cx);
             cx.on_window_closed(|cx, _| cx.quit()).detach();

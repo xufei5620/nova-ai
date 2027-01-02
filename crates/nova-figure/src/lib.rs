@@ -5,12 +5,16 @@
 //! 所以导出的文件在浏览器里把鼠标放上去也能看到名字。
 
 mod ai;
+mod chart;
 mod css;
 mod figure;
 mod render;
 mod svg;
+mod table;
 
-pub use ai::{AskError, Reply, edit_part, generate};
+pub use ai::{AskError, Reply, choose_chart, edit_part, generate};
+pub use chart::{Chart, ChartError, ChartKind, ChartSpec, draw_chart};
 pub use figure::{Color, Figure, Part, TextRun};
 pub use render::{Area, Fonts, Hit, Issue, Picture, RenderError, Scene};
 pub use svg::{Key, ParseError};
+pub use table::{Table, TableError};

@@ -6,7 +6,7 @@ use std::{
     str::FromStr,
 };
 
-use crate::svg::{self, Element, Ids, Key, Node, ParseError, write_reference};
+use crate::svg::{self, DATA, Element, Ids, Key, Node, ParseError, write_reference};
 
 const MARKERS: [&str; 3] = ["marker-start", "marker-mid", "marker-end"];
 
@@ -275,6 +275,14 @@ impl Figure {
         let mut out = Vec::new();
         paints(&self.root, key, false, ("#000000", "none"), &mut out);
         out
+    }
+
+    /// 这个部分，或它里面、外面的部分，是不是程序按数据画的。
+    pub fn is_data(&self, key: Key) -> bool {
+        fn inside(element: &Element) -> bool {
+            element.attr(DATA).is_some() || element.elements().any(inside)
+        }
+        self.inherited(key, DATA).is_some() || self.root.find(key).is_some_and(inside)
     }
 
     pub fn remove(&mut self, key: Key) {
