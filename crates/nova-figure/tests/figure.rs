@@ -2,7 +2,7 @@
 
 use nova_figure::{Color, Figure, Fonts, Issue, Key, ParseError, Scene};
 
-const SAMPLE: &str = include_str!("../examples/figure/sample.svg");
+const SAMPLE: &str = include_str!("sample.svg");
 
 fn sample() -> Figure {
     Figure::parse(SAMPLE).unwrap()

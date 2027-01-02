@@ -247,7 +247,9 @@ impl Prompt {
                     "mimeType": kind.mime(),
                     "data": BASE64_STANDARD.encode(data),
                 }),
-                AttachmentContent::Text(content) => file(content),
+                AttachmentContent::Text(content) | AttachmentContent::Figure(content) => {
+                    file(content)
+                }
                 AttachmentContent::Document(document) => file(&document.text),
             });
         }

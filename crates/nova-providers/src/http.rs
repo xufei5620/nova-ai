@@ -222,6 +222,9 @@ async fn cancelled(tx: &EventSender) {
     }
 }
 
+/// 更大的矢量图不发给模型，太费钱。
+const MAX_FIGURE: usize = 32 * 1024;
+
 /// 一条消息里的一段内容。
 pub enum Part<'a> {
     Text(String),
@@ -240,17 +243,34 @@ pub fn parts<'a>(
     let mut messages = Vec::new();
     for message in history {
         if message.role == Role::Assistant && !message.attachments.is_empty() {
-            let note = "[An image was generated for the request above.]".to_string();
+            let figure =
+                message
+                    .attachments
+                    .iter()
+                    .find_map(|attachment| match &attachment.content {
+                        AttachmentContent::Figure(svg) => Some(svg),
+                        _ => None,
+                    });
+            let note = match figure {
+                // 矢量图就是文字，给模型看，用户才能接着问图里的内容。
+                Some(svg) if svg.len() <= MAX_FIGURE => {
+                    format!("[A figure was drawn for the request above, as SVG:]\n{svg}")
+                }
+                Some(_) => "[A large figure was drawn for the request above.]".into(),
+                None => "[An image was generated for the request above.]".into(),
+            };
             messages.push((message, vec![Part::Text(note)]));
             continue;
         }
         let mut parts = Vec::new();
         for attachment in &message.attachments {
             match &attachment.content {
-                AttachmentContent::Text(text) => parts.push(Part::Text(format!(
-                    "<file name=\"{}\">\n{text}\n</file>",
-                    attachment.name.replace('"', "'")
-                ))),
+                AttachmentContent::Text(text) | AttachmentContent::Figure(text) => {
+                    parts.push(Part::Text(format!(
+                        "<file name=\"{}\">\n{text}\n</file>",
+                        attachment.name.replace('"', "'")
+                    )))
+                }
                 AttachmentContent::Image(kind, data) => parts.push(Part::Image(*kind, data)),
                 AttachmentContent::Document(_) => {
                     let (text, images) = files.show(index, question);

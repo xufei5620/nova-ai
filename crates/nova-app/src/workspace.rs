@@ -28,7 +28,7 @@ use crate::{
     composer::{folder_project, is_folder},
     model::SharedModels,
     model_menu::ModelMenu,
-    research::ResearchView,
+    research::{Drawn, ResearchView},
     settings_view::{SettingsEvent, SettingsView},
     side_panel::{self, SideChats},
     update::{self, UpdatesEvent},
@@ -111,6 +111,8 @@ impl Workspace {
             .detach();
         }
         let research = cx.new(|_| ResearchView::new(models.clone()));
+        cx.subscribe_in(&research, window, Self::show_drawn)
+            .detach();
         let mut this = Self {
             search,
             found: None,
@@ -679,6 +681,42 @@ impl Workspace {
         cx.subscribe_in(&chat, window, Self::on_chat_event).detach();
         self.chats.insert(id.clone(), chat);
         self.activate(id, window, cx);
+    }
+
+    /// 科研页画好的图放进一个新对话，之后可以接着改，也不会丢。
+    fn show_drawn(
+        &mut self,
+        _: &Entity<ResearchView>,
+        drawn: &Drawn,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = SessionSummary {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: drawn.title.clone(),
+        };
+        let messages = vec![drawn.request.clone(), drawn.reply.clone()];
+        drop(self.store.create_session(session.clone()));
+        let saved: Vec<_> = messages
+            .iter()
+            .enumerate()
+            .map(|(index, message)| self.store.save_message(&session.id, index, message))
+            .collect();
+        cx.spawn(async move |this, cx| {
+            for saved in saved {
+                if let Ok(Err(error)) = saved.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.save_failed(&error.to_string());
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+        })
+        .detach();
+        self.move_to_top(&session, cx);
+        self.show_chat(session.id.clone(), messages, window, cx);
+        self.chats[&session.id].update(cx, |chat, cx| chat.open_figure(1, 0, window, cx));
     }
 
     fn activate(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {

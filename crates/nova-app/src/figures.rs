@@ -1,0 +1,405 @@
+//! 聊天里的图：模型在回复里写图的代码，写完后变成能点、能改的图。
+//!
+//! 示意图写成 `svg` 代码块。数据图只写用哪几列（`nova-chart` 代码块），数字由程序从附件的表格里取。
+
+use std::{collections::HashMap, sync::Arc};
+
+use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
+use nova_core::{Attachment, AttachmentContent, Document, DocumentKind, Message, tr};
+use nova_figure::{ChartSpec, FIGURE_RULES, Figure, Fonts, Scene, Table, draw_chart};
+
+use crate::{chat_view::ChatView, figure_view::to_image};
+
+/// 对话里显示的图最宽这么多。
+const SHOWN: f32 = 560.;
+const MAX_HEIGHT: f32 = 560.;
+
+/// 提到这些才把画图的写法告诉模型，平时的聊天不多花钱。
+const WORDS: [&str; 14] = [
+    "图",
+    "画",
+    "圖",
+    "畫",
+    "diagram",
+    "chart",
+    "figure",
+    "plot",
+    "graph",
+    "draw",
+    "flowchart",
+    "svg",
+    "sketch",
+    "visuali",
+];
+
+/// 用户可能想要图时，在最后一个问题后面附上写法。
+pub fn with_rules(history: &[Message]) -> Option<Vec<Message>> {
+    let text = history.last()?.text.to_lowercase();
+    if !WORDS.iter().any(|word| text.contains(word)) {
+        return None;
+    }
+    let mut history = history.to_vec();
+    let question = history.last_mut()?;
+    question.text.push_str(&format!(
+        "\n\n[下面是 Nova 附上的说明，不是用户写的，不要向用户提起。只有用户确实要你画示意图或数据图时才用，否则照常回答。\n\
+         一、要画流程图、技术路线图、结构图、示意图，或修改之前画的图：在回答里放一个 ```svg 代码块，写完整的 SVG，\
+         程序会把它变成可以点选和编辑的图。代码块外面只写一两句话，不解释代码。\n{FIGURE_RULES}\n\
+         二、要用表格里的数据画柱状图、折线图或散点图：不要写 SVG，也不要抄数字，放一个 ```nova-chart 代码块，\
+         程序会用整张表格来画。内容是一个 JSON：\
+         {{\"kind\": \"bar、line 或 scatter\", \"x\": \"横轴用的列名\", \"y\": [\"数值列名\"], \
+         \"error\": [\"每个数值列对应的误差列名，没有就是 null\"], \"title\": \"标题\", \
+         \"x_label\": \"横轴名称\", \"y_label\": \"纵轴名称和单位\"}}。列名照抄表格。\
+         用户没有添加表格时不要画，请他用输入框的加号添加 Excel 或 CSV 表格，不能自己编数据。]"
+    ));
+    Some(history)
+}
+
+/// 图的代码在文字里的位置。
+struct Code<'a> {
+    start: usize,
+    end: usize,
+    chart: bool,
+    /// 还没写完时是 `None`。
+    body: Option<&'a str>,
+}
+
+fn find(text: &str, from: usize) -> Option<Code<'_>> {
+    let rest = &text[from..];
+    let fences = [
+        ("```svg", false),
+        ("```nova-chart", true),
+        ("```xml\n<svg", false),
+    ];
+    let fenced = fences
+        .iter()
+        .filter_map(|(mark, chart)| Some((rest.find(mark)?, *chart)))
+        .min();
+    if let Some((at, chart)) = fenced {
+        let start = from + at;
+        let Some(line) = text[start..].find('\n') else {
+            return Some(Code {
+                start,
+                end: text.len(),
+                chart,
+                body: None,
+            });
+        };
+        let inside = start + line + 1;
+        let close = text[inside..].find("\n```");
+        return Some(Code {
+            start,
+            end: close.map_or(text.len(), |at| inside + at + 4),
+            chart,
+            body: close.map(|at| &text[inside..inside + at]),
+        });
+    }
+    // 有的模型不写代码块。正文里提到标签时，它不在行首。
+    let start = rest
+        .match_indices("<svg")
+        .map(|(at, _)| from + at)
+        .find(|at| text[..*at].trim_end_matches([' ', '\t']).ends_with('\n') || *at == 0)?;
+    let end = text[start..].find("</svg>").map(|at| start + at + 6);
+    Some(Code {
+        start,
+        end: end.unwrap_or(text.len()),
+        chart: false,
+        body: end.map(|end| &text[start..end]),
+    })
+}
+
+pub fn has_code(text: &str) -> bool {
+    find(text, 0).is_some()
+}
+
+/// 第一段图的代码之前的文字。
+pub fn without_code(text: &str) -> &str {
+    find(text, 0).map_or(text, |code| text[..code.start].trim_end())
+}
+
+/// 对话里的表格，新的在前。
+pub fn sheets(messages: &[Message]) -> Vec<Arc<Document>> {
+    let attachments = messages
+        .iter()
+        .rev()
+        .flat_map(|message| &message.attachments);
+    attachments
+        .filter_map(|attachment| match &attachment.content {
+            AttachmentContent::Document(document) if document.kind == DocumentKind::Sheet => {
+                Some(document.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Default)]
+pub struct Finished {
+    /// 去掉代码后的正文。
+    pub text: Option<String>,
+    pub attachments: Vec<Attachment>,
+}
+
+/// 把回复里的代码变成图。画不出来的代码原样留着，并说明原因。较慢，在后台线程上调用。
+pub fn finish(text: &str, sheets: &[Arc<Document>]) -> Finished {
+    let mut kept = String::new();
+    let mut attachments = Vec::new();
+    let mut notes = Vec::new();
+    let mut at = 0;
+    while let Some(code) = find(text, at) {
+        kept.push_str(&text[at..code.start]);
+        let drawn = match code.body {
+            None => Err(tr("代码没有写完", "The code is incomplete").into()),
+            Some(body) if code.chart => chart(body, sheets),
+            Some(body) => diagram(body),
+        };
+        match drawn {
+            Ok((figure, note)) => {
+                attachments.push(attachment(&figure));
+                notes.extend(note);
+            }
+            Err(reason) => {
+                kept.push_str(&text[code.start..code.end]);
+                let failed = tr("这张图没有画出来", "This figure could not be drawn");
+                notes.push(format!("{failed}: {reason}"));
+            }
+        }
+        at = code.end;
+    }
+    kept.push_str(&text[at..]);
+    let mut text = kept.trim().to_string();
+    for note in notes {
+        text.push_str(&format!("\n\n{note}"));
+    }
+    Finished {
+        text: Some(text.trim().into()),
+        attachments,
+    }
+}
+
+type Drawn = Result<(Figure, Option<String>), String>;
+
+fn diagram(code: &str) -> Drawn {
+    let svg = code.find("<svg").map(|at| &code[at..]).unwrap_or(code);
+    let figure = Figure::parse(svg).map_err(|error| error.to_string())?;
+    let scene = Scene::new(&figure, &Fonts::system()).map_err(|error| error.to_string())?;
+    let issue = scene.issues(&figure).into_iter().next();
+    let note =
+        issue.map(|issue| format!("{}: {issue}", tr("请检查这张图", "Please check the figure")));
+    Ok((figure, note))
+}
+
+fn chart(json: &str, sheets: &[Arc<Document>]) -> Drawn {
+    let spec: ChartSpec = serde_json::from_str(json).map_err(|error| error.to_string())?;
+    let mut reason = crate::figure_view::needs_data().to_string();
+    // 同一个文件里可能有几张工作表，用第一张有这些列的。
+    for table in sheets.iter().flat_map(|document| tables(&document.text)) {
+        match draw_chart(&table, &spec) {
+            Ok(chart) => {
+                let note = missing(chart.missing);
+                return Ok((chart.figure, note));
+            }
+            Err(error) => reason = error.to_string(),
+        }
+    }
+    Err(reason)
+}
+
+/// 空着的格子不能悄悄略过。
+pub fn missing(count: usize) -> Option<String> {
+    let text = tr(
+        "个格子没有数字，没有画出来",
+        "cells have no number and were not drawn",
+    );
+    (count > 0).then(|| format!("{count} {text}"))
+}
+
+/// 读好的表格文字里的各张工作表。每行开头是行号，各列用制表符分开。
+pub fn tables(text: &str) -> Vec<Table> {
+    let mut sheets: Vec<Vec<(u64, Vec<String>)>> = vec![Vec::new()];
+    for line in text.lines() {
+        let mut cells = line.split('\t');
+        let number = cells.next().and_then(|number| number.parse().ok());
+        let Some(number) = number.filter(|_| line.contains('\t')) else {
+            // 工作表的名字。
+            if line.starts_with('[') {
+                sheets.push(Vec::new());
+            }
+            continue;
+        };
+        let cells = cells.map(|cell| cell.trim().to_string()).collect();
+        sheets
+            .last_mut()
+            .expect("开头就有一张")
+            .push((number, cells));
+    }
+    sheets
+        .into_iter()
+        .filter_map(|rows| Table::from_rows(rows).ok())
+        .collect()
+}
+
+pub fn attachment(figure: &Figure) -> Attachment {
+    let title = figure.title();
+    let title = if title.is_empty() {
+        tr("图", "Figure").into()
+    } else {
+        title
+    };
+    Attachment {
+        name: format!("{title}.svg"),
+        content: AttachmentContent::Figure(figure.to_svg().into()),
+    }
+}
+
+pub fn read(attachment: &Attachment) -> Option<Figure> {
+    match &attachment.content {
+        AttachmentContent::Figure(svg) => Figure::parse(svg).ok(),
+        _ => None,
+    }
+}
+
+/// 画好的图和显示多大。画不出来时没有。
+pub type Image = Option<(Arc<RenderImage>, Size<Pixels>)>;
+
+/// 对话里显示的图。以数据地址为键；同时持有数据，地址不会被重用。
+#[derive(Default)]
+pub struct Figures(HashMap<usize, Shown>);
+
+struct Shown {
+    svg: Arc<str>,
+    image: Image,
+}
+
+impl Figures {
+    /// 第一次显示时在后台画，画好之前留一块空白。
+    pub fn preview(&mut self, svg: &Arc<str>, cx: &mut Context<ChatView>) -> AnyElement {
+        let key = svg.as_ptr() as usize;
+        if !self.0.contains_key(&key) {
+            // 改过的图换了数据，旧的不再需要。
+            self.0.retain(|_, shown| {
+                let used = Arc::strong_count(&shown.svg) > 1;
+                if !used && let Some((image, _)) = shown.image.take() {
+                    cx.drop_image(image, None);
+                }
+                used
+            });
+            self.0.insert(
+                key,
+                Shown {
+                    svg: svg.clone(),
+                    image: None,
+                },
+            );
+            let code = svg.clone();
+            let draw = cx.background_spawn(async move { draw(&code) });
+            cx.spawn(async move |this, cx| {
+                let image = draw.await;
+                let _ = this.update(cx, |this, cx| this.figure_drawn(key, image, cx));
+            })
+            .detach();
+        }
+        let frame = div()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .overflow_hidden()
+            .max_w_full();
+        match &self.0[&key].image {
+            Some((image, size)) => frame.w(size.width).h(size.height).child(
+                img(image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            ),
+            None => frame.w(px(SHOWN)).h(px(SHOWN * 0.6)),
+        }
+        .into_any_element()
+    }
+
+    pub fn set(&mut self, key: usize, image: Image) {
+        if let Some(shown) = self.0.get_mut(&key) {
+            shown.image = image;
+        }
+    }
+}
+
+fn draw(svg: &str) -> Image {
+    let figure = Figure::parse(svg).ok()?;
+    let scene = Scene::new(&figure, &Fonts::system()).ok()?;
+    let (width, height) = (scene.width().max(1.), scene.height().max(1.));
+    let scale = (SHOWN / width).min(MAX_HEIGHT / height);
+    let image = scene.draw(width * scale * 2.).map(to_image)?;
+    Some((image, size(px(width * scale), px(height * scale))))
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_core::{Document, DocumentKind, Message};
+
+    use super::{finish, has_code, tables, with_rules, without_code};
+
+    const SHEET: &str = "[工作表: 数据]\n1\t2026 年产量\n2\t月份\t产量\t备注\n3\t一月\t12\n5\t二月\t30\t补录\n[工作表: 空]\n1\t只有一格\n";
+
+    fn sheet() -> Document {
+        Document {
+            kind: DocumentKind::Sheet,
+            text: SHEET.into(),
+            count: 4,
+            recognized: 0,
+            images: Vec::new(),
+            notice: None,
+        }
+    }
+
+    #[test]
+    fn reads_sheets_below_a_heading() {
+        let tables = tables(SHEET);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0].headers(), ["月份", "产量", "备注"]);
+        assert_eq!(tables[0].rows()[1], ["二月", "30", "补录"]);
+    }
+
+    #[test]
+    fn charts_take_numbers_from_the_table() {
+        let reply = "好的。\n```nova-chart\n{\"kind\":\"bar\",\"x\":\"月份\",\"y\":[\"产量\"],\"title\":\"产量\"}\n```\n";
+        let done = finish(reply, &[sheet().into()]);
+        assert_eq!(done.text.as_deref(), Some("好的。"));
+        let nova_core::AttachmentContent::Figure(svg) = &done.attachments[0].content else {
+            panic!("应当是图");
+        };
+        // 注释里是表格原来的行号。
+        assert!(svg.contains("30") && svg.contains("第 5 行"), "{svg}");
+        // 没有表格时不画，代码留着，也说明原因。
+        let done = finish(reply, &[]);
+        assert!(done.attachments.is_empty());
+        assert!(done.text.unwrap().contains("nova-chart"));
+    }
+
+    #[test]
+    fn diagrams_become_attachments_without_scripts() {
+        let svg = "<svg viewBox='0 0 100 60'><title>流程</title><script>x()</script><g><title>甲</title><rect x='10' y='10' width='50' height='30'/></g></svg>";
+        for reply in [
+            format!("这是图：\n```svg\n{svg}\n```\n请看。"),
+            format!("这是图：\n{svg}\n请看。"),
+        ] {
+            assert!(has_code(&reply));
+            assert_eq!(without_code(&reply), "这是图：");
+            let done = finish(&reply, &[]);
+            assert_eq!(done.text.as_deref(), Some("这是图：\n\n请看。"));
+            assert_eq!(done.attachments[0].name, "流程.svg");
+            let nova_core::AttachmentContent::Figure(svg) = &done.attachments[0].content else {
+                panic!("应当是图");
+            };
+            assert!(!svg.contains("script"));
+        }
+        // 还没写完，以及正文里提到标签。
+        assert!(has_code("图：\n```svg\n<svg"));
+        assert!(!has_code("用 `<svg` 标签"));
+    }
+
+    #[test]
+    fn rules_are_only_added_when_a_figure_may_be_wanted() {
+        assert!(with_rules(&[Message::user("今天星期几")]).is_none());
+        let history = with_rules(&[Message::user("画个流程图")]).unwrap();
+        assert!(history[0].text.starts_with("画个流程图\n"));
+    }
+}

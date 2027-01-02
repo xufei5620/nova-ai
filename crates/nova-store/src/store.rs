@@ -116,6 +116,7 @@ impl Store {
                 let encoded;
                 let (kind, data): (_, &[u8]) = match &attachment.content {
                     AttachmentContent::Text(text) => (TEXT, text.as_bytes()),
+                    AttachmentContent::Figure(svg) => (FIGURE, svg.as_bytes()),
                     AttachmentContent::Image(kind, data) => (kind.mime(), data),
                     AttachmentContent::Document(document) => {
                         encoded = document.encode();
@@ -351,6 +352,7 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
 /// 文本附件的 `kind`；图片存 MIME 类型。
 const TEXT: &str = "text";
 const DOCUMENT: &str = "document";
+const FIGURE: &str = "image/svg+xml";
 
 fn decode_attachment(row: &Row) -> Result<Attachment, Error> {
     let (kind, data): (String, Vec<u8>) = (row.get(1)?, row.get(2)?);
@@ -360,6 +362,7 @@ fn decode_attachment(row: &Row) -> Result<Attachment, Error> {
         content: match (ImageKind::from_mime(&kind), document.flatten()) {
             (Some(kind), _) => AttachmentContent::Image(kind, data.into()),
             (_, Some(document)) => AttachmentContent::Document(document.into()),
+            _ if kind == FIGURE => AttachmentContent::Figure(String::from_utf8_lossy(&data).into()),
             _ => AttachmentContent::Text(String::from_utf8_lossy(&data).into()),
         },
     })

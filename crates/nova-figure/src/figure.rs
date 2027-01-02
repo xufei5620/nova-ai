@@ -329,6 +329,11 @@ impl Figure {
         self.inherited(key, DATA).is_some() || self.root.find(key).is_some_and(inside)
     }
 
+    /// 图里有没有按数据画的部分。
+    pub fn has_data(&self) -> bool {
+        self.is_data(self.root.key)
+    }
+
     pub fn remove(&mut self, key: Key) {
         self.root.visit_mut(&mut |element| {
             element

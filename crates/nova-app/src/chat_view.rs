@@ -35,6 +35,8 @@ use crate::{
         PlaceChoice, Worker, composer, folder_project, place_picker, send_button, stop_button,
         worker_picker,
     },
+    figure_view::{FigureEvent, FigureView},
+    figures::{self, Figures},
     handoff,
     model_menu::ModelMenu,
     reply_text::shown,
@@ -137,6 +139,7 @@ pub struct ChatView {
     /// 读取时按了发送，读完后从这个窗口发出。
     send_when_read: Option<AnyWindowHandle>,
     images: ImageCache,
+    figures: Figures,
     input: Entity<TextareaState>,
     scroller: Entity<MessageScrollerState>,
     panel: Entity<SidePanel>,
@@ -206,6 +209,7 @@ impl ChatView {
             reading: Vec::new(),
             send_when_read: None,
             images: ImageCache::default(),
+            figures: Figures::default(),
             input,
             scroller: cx.new(|cx| {
                 let mut state = MessageScrollerState::new(count, cx);
@@ -582,6 +586,8 @@ impl ChatView {
             return;
         }
         self.rendered.truncate(len);
+        self.panel
+            .update(cx, |panel, cx| panel.close_figures(figure_id(len, 0), cx));
         self.reasoning_shown.retain(|index, _| *index < len);
         self.scroller
             .update(cx, |scroller, cx| scroller.splice(len..old, 0, cx));
@@ -602,6 +608,8 @@ impl ChatView {
         let index = self.session.messages().len() - 1;
         self.rendered[index] = None;
         self.reasoning_shown.remove(&index);
+        self.panel
+            .update(cx, |panel, cx| panel.close_figures(figure_id(index, 0), cx));
         self.set_model(draw);
         self.save(index, cx);
         self.remeasure(index, cx);
@@ -652,7 +660,10 @@ impl ChatView {
                 }
                 self.backend.start(&history)
             }
-            (None, None) => self.backend.start(history),
+            (None, None) => match figures::with_rules(history) {
+                Some(history) => self.backend.start(&history),
+                None => self.backend.start(history),
+            },
         };
         self.started = Instant::now();
         self.proxy_failed = false;
@@ -671,6 +682,31 @@ impl ChatView {
                 let mut batch = vec![first];
                 while let Some(Some(event)) = events.next().now_or_never() {
                     batch.push(event);
+                }
+                if batch.last() == Some(&SessionEvent::Completed) {
+                    batch.pop();
+                    let finished = this.update(cx, |this, cx| {
+                        this.apply(batch, cx);
+                        this.finish_figures(cx)
+                    });
+                    let Ok(finished) = finished else { return };
+                    let extra = match finished {
+                        Some(finished) => finished.await,
+                        None => figures::Finished::default(),
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(text) = extra.text {
+                            this.session.set_text(text);
+                        }
+                        let mut batch: Vec<_> = extra
+                            .attachments
+                            .into_iter()
+                            .map(SessionEvent::Attachment)
+                            .collect();
+                        batch.push(SessionEvent::Completed);
+                        this.apply(batch, cx);
+                    });
+                    return;
                 }
                 if this.update(cx, |this, cx| this.apply(batch, cx)).is_err() {
                     return;
@@ -703,8 +739,8 @@ impl ChatView {
             return;
         };
         if let Some(state) = &self.rendered[index] {
-            let text = &self.session.messages()[index].text;
-            state.update(cx, |state, cx| state.set_text(&shown(text), cx));
+            let text = self.visible_text(index);
+            state.update(cx, |state, cx| state.set_text(&text, cx));
         }
         if !self.session.is_streaming() || self.last_saved.elapsed() >= SAVE_INTERVAL {
             self.save(index, cx);
@@ -714,6 +750,66 @@ impl ChatView {
         }
         self.remeasure(index, cx);
         cx.notify();
+    }
+
+    /// 回复显示出来的样子。图的代码很长，画好之前先不显示。
+    fn visible_text(&self, index: usize) -> String {
+        let message = &self.session.messages()[index];
+        let text = match message.status {
+            MessageStatus::Streaming => figures::without_code(&message.text),
+            _ => &message.text,
+        };
+        shown(text).into_owned()
+    }
+
+    /// 回复里有图的代码时，在后台把它变成图。
+    fn finish_figures(&self, cx: &mut Context<Self>) -> Option<Task<figures::Finished>> {
+        let message = self.session.messages().last()?;
+        figures::has_code(&message.text).then(|| {
+            let text = message.text.clone();
+            let sheets = figures::sheets(self.session.messages());
+            cx.background_spawn(async move { figures::finish(&text, &sheets) })
+        })
+    }
+
+    pub fn figure_drawn(&mut self, key: usize, image: figures::Image, cx: &mut Context<Self>) {
+        self.figures.set(key, image);
+        // 画好才知道多高。
+        let count = self.session.messages().len();
+        self.scroller
+            .update(cx, |scroller, cx| scroller.remeasure_items(0..count, cx));
+        cx.notify();
+    }
+
+    /// 在右侧栏里改一张图，改了就存回这条消息。
+    pub fn open_figure(
+        &mut self,
+        index: usize,
+        at: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let id = figure_id(index, at);
+        if self.panel.update(cx, |panel, cx| panel.show_figure(id, cx)) {
+            return;
+        }
+        let attachment = self.session.messages().get(index);
+        let attachment = attachment.and_then(|message| message.attachments.get(at));
+        let Some(figure) = attachment.and_then(figures::read) else {
+            return;
+        };
+        let backend = self.backend.clone();
+        let view = cx.new(|cx| FigureView::new(figure, backend, window, cx));
+        cx.subscribe(&view, move |this, view, _: &FigureEvent, cx| {
+            let new = figures::attachment(view.read(cx).figure());
+            if this.session.replace_attachment(index, at, new) {
+                this.save(index, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        self.panel
+            .update(cx, |panel, cx| panel.add_figure(id, view, cx));
     }
 
     /// 让模型给对话起个看得懂的标题。起不出来就保留原来的。
@@ -870,6 +966,7 @@ impl ChatView {
         let (note, working) = match &message.status {
             MessageStatus::Streaming => {
                 let step = match (message.text.is_empty(), message.reasoning.is_empty()) {
+                    _ if figures::has_code(&message.text) => tr("正在画图", "Drawing"),
                     _ if self.is_drawing(message) => tr("正在画图", "Drawing"),
                     (true, true) => tr("等待回复", "Waiting for a reply"),
                     (true, false) => tr("正在思考", "Thinking"),
@@ -976,7 +1073,7 @@ impl ChatView {
         let images: Vec<_> = images
             .filter_map(|(at, attachment)| match &attachment.content {
                 AttachmentContent::Image(kind, data) => Some((at, attachment, *kind, data)),
-                AttachmentContent::Text(_) | AttachmentContent::Document(_) => None,
+                _ => None,
             })
             .collect();
         let pictures: Vec<_> = images
@@ -1017,6 +1114,48 @@ impl ChatView {
                     )
             })
             .collect();
+        let drawn: Vec<_> = message
+            .attachments
+            .iter()
+            .enumerate()
+            .filter_map(|(at, attachment)| match &attachment.content {
+                AttachmentContent::Figure(svg) => Some((at, svg)),
+                _ => None,
+            })
+            .map(|(at, svg)| {
+                let id = figure_id(index, at) as usize;
+                let open = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.open_figure(index, at, window, cx)
+                });
+                let edit = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    this.open_figure(index, at, window, cx)
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_start()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(("figure", id))
+                            .cursor_pointer()
+                            .on_click(open)
+                            .child(self.figures.preview(svg, cx)),
+                    )
+                    .child(
+                        Button::new(("edit-figure", id))
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(gpui_kit::assets::IconName::Shapes))
+                            .label(tr("编辑和导出", "Edit and export"))
+                            .tooltip(tr(
+                                "在右侧栏里点选每个部分，看注释、改文字、导出",
+                                "Select parts, read notes, change text and export in the side panel",
+                            ))
+                            .on_click(edit),
+                    )
+            })
+            .collect();
         let actions = finished.then(|| {
             div()
                 .flex()
@@ -1041,8 +1180,9 @@ impl ChatView {
                 .text_color(cx.theme().muted_foreground)
                 .child(SharedString::from(model))
         });
+        let visible = self.visible_text(index);
         let state = self.rendered[index]
-            .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&shown(&message.text), cx)));
+            .get_or_insert_with(|| cx.new(|cx| TextViewState::markdown(&visible, cx)));
         // 万一渲染出来什么都没有，直接显示原文，不能让回答看起来是空的。
         let rendered = state.read(cx);
         let invisible = !message.text.trim().is_empty()
@@ -1062,6 +1202,7 @@ impl ChatView {
             )
             .children(invisible.then(|| SharedString::from(message.text.clone())))
             .children(pictures)
+            .children(drawn)
             .children(note.map(|note| {
                 div()
                     .flex()
@@ -1080,7 +1221,14 @@ impl ChatView {
 
 /// 回复里有模型画的图。用户消息里的图片是附件，不算。
 fn has_drawing(message: &Message) -> bool {
-    message.role == Role::Assistant && !message.attachments.is_empty()
+    let image =
+        |attachment: &Attachment| matches!(attachment.content, AttachmentContent::Image(..));
+    message.role == Role::Assistant && message.attachments.iter().any(image)
+}
+
+/// 一张图在右侧栏里的编号，越靠后的消息越大。
+fn figure_id(message: usize, at: usize) -> u32 {
+    (message * 100 + at) as u32
 }
 
 /// 去掉模型爱加的引号、句号和“标题：”。
@@ -1633,6 +1781,51 @@ trailer<</Size 7/Root 1 0 R>>
         let sent = backend.0.borrow()[0].0[0].clone();
         assert_eq!((sent.text.as_str(), sent.attachments.len()), ("多少", 1));
         assert!(sent.attachments[0].name.ends_with("账.csv"));
+    }
+
+    #[gpui_kit::test]
+    fn figures_in_replies_can_be_edited(cx: &mut TestAppContext) {
+        let Fixture {
+            window,
+            view,
+            backend,
+            store,
+        } = open(Vec::new(), cx);
+        type_and_enter(window, "画个流程图", cx);
+        // 画图的写法只发给模型，不存进对话。
+        assert!(backend.0.borrow()[0].0[0].text.contains("nova-chart"));
+        let svg = "<svg viewBox='0 0 100 60'><g><title>甲</title><rect x='10' y='10' width='50' height='30'/></g><g><title>乙</title><rect x='70' y='10' width='20' height='30'/></g></svg>";
+        backend.emit(SessionEvent::TextDelta(format!("好。\n```svg\n{svg}\n```")));
+        backend.emit(SessionEvent::Completed);
+        settle(cx);
+        let messages = saved(&store);
+        assert_eq!(messages[0], Message::user("画个流程图"));
+        assert_eq!(messages[1].text, "好。");
+        assert_eq!(messages[1].status, MessageStatus::Done);
+        assert!(super::figures::read(&messages[1].attachments[0]).is_some());
+
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.open_figure(1, 0, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let editor = view.read_with(cx, |view, cx| view.panel.read(cx).figure(100).unwrap());
+        cx.update_window(window.into(), |_, window, cx| {
+            editor.update(cx, |editor, cx| {
+                let key = editor.figure().parts()[0].key;
+                editor.select(Some(key), window, cx);
+                editor.remove(window, cx);
+            });
+        })
+        .unwrap();
+        settle(cx);
+        let figure = super::figures::read(&saved(&store)[1].attachments[0]).unwrap();
+        assert_eq!(figure.parts().len(), 1, "改动存回了对话");
+        // 重新生成后，旧的图不在了，编辑它的标签页也关掉。
+        view.update(cx, |view, cx| view.regenerate(cx));
+        view.read_with(cx, |view, cx| {
+            assert!(view.panel.read(cx).figure(100).is_none())
+        });
     }
 
     #[gpui_kit::test]

@@ -1,11 +1,7 @@
-//! 左边是图，右边是选中部分的内容，下面让 AI 画图或改图。
+//! 可编辑的矢量图：点选、看注释、改字、改颜色、拖动、让 AI 只改一处、导出。
+//! 不管图存在哪里，由用它的一方监听 [`FigureEvent`] 保存。
 
-use std::{
-    cell::Cell,
-    path::{Path, PathBuf},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use gpui_kit::{
     component::{
@@ -13,24 +9,23 @@ use gpui_kit::{
         button::{Button, ButtonVariants as _},
         color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
         input::{Input, InputEvent, InputState, Textarea, TextareaState},
+        menu::{DropdownMenu as _, PopupMenuItem},
     },
     prelude::*,
     *,
 };
 use nova_core::{Backend, tr};
-use nova_figure::{
-    Area, AskError, ChartSpec, Color, Figure, Fonts, Key, Reply, Scene, Table, choose_chart,
-    draw_chart, edit_part, generate,
-};
+use nova_figure::{Area, AskError, Color, Figure, Fonts, Key, Reply, Scene, edit_part, revise};
 
-/// 图片按两倍大小画，缩放和高分屏上都清楚。
-const DRAW_WIDTH: f32 = 2400.;
+/// 还不知道显示多大时，先按这个宽度画。
+const DRAW_WIDTH: f32 = 1200.;
+/// 放得再大也不画得更宽，免得占太多内存。
+const MAX_DRAW_WIDTH: f32 = 4800.;
 /// 论文双栏宽 180 毫米、每英寸 300 点约为 2126 像素，留一些余量。
 const EXPORT_WIDTH: f32 = 3000.;
 const MARGIN: f32 = 24.;
+const WIDE: Pixels = px(720.);
 const MAX_ZOOM: f32 = 8.;
-/// 放大到这么多时，换更清楚的图片。
-const SHARP_ZOOM: f32 = 2.;
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -107,23 +102,32 @@ struct Fields {
     _subscriptions: Vec<Subscription>,
 }
 
-pub struct Editor {
+pub enum FigureEvent {
+    /// 图改过了，要保存。
+    Changed,
+}
+
+impl EventEmitter<FigureEvent> for FigureView {}
+
+pub struct FigureView {
     figure: Figure,
     undo: Vec<Figure>,
     redo: Vec<Figure>,
-    /// 现在这张图用的表格。没有选中部分时，AI 按它重新选图的样子。
-    table: Option<Table>,
     /// 正在连续输入的那一栏，中间的每个字不单独算一步撤销。
     typing: Option<(Key, &'static str)>,
     drawn: Option<Drawn>,
     drawing: Option<Task<()>>,
     placement: Rc<Cell<Placement>>,
+    /// 图片画多宽，和显示的大小一样才清楚。
+    draw_width: f32,
     view: View,
+    /// 够宽时，选中部分的内容放在图的右边，否则放在下面。
+    wide: bool,
     press: Option<Press>,
     selected: Option<Key>,
     hovered: Option<(Key, Point<Pixels>)>,
     fields: Option<Fields>,
-    backend: Option<Rc<dyn Backend>>,
+    backend: Rc<dyn Backend>,
     request: Entity<TextareaState>,
     /// 丢弃即取消。
     asking: Option<Task<()>>,
@@ -131,11 +135,10 @@ pub struct Editor {
     _subscription: Subscription,
 }
 
-impl Editor {
+impl FigureView {
     pub fn new(
         figure: Figure,
-        table: Option<Table>,
-        backend: Option<Rc<dyn Backend>>,
+        backend: Rc<dyn Backend>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -143,10 +146,7 @@ impl Editor {
             TextareaState::new(window, cx)
                 .auto_grow(1, 4)
                 .submit_on_enter(true)
-                .placeholder(tr(
-                    "说说要画什么图；选中一个部分时，只改那一处",
-                    "Describe a figure, or select a part to change only that part",
-                ))
+                .placeholder(placeholder())
         });
         let subscription = cx.subscribe_in(&request, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
@@ -157,12 +157,13 @@ impl Editor {
             figure,
             undo: Vec::new(),
             redo: Vec::new(),
-            table,
             typing: None,
             drawn: None,
             drawing: None,
             placement: Rc::default(),
+            draw_width: DRAW_WIDTH,
             view: View::default(),
+            wide: false,
             press: None,
             selected: None,
             hovered: None,
@@ -177,13 +178,25 @@ impl Editor {
         this
     }
 
+    pub fn figure(&self) -> &Figure {
+        &self.figure
+    }
+
+    pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request.update(cx, |input, cx| {
+            input.set_placeholder(placeholder(), window, cx)
+        });
+    }
+
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        cx.emit(FigureEvent::Changed);
+        self.draw(cx);
+    }
+
     /// 在后台重新排版和画图。新的开始后，没画完的旧的就不要了。
     fn draw(&mut self, cx: &mut Context<Self>) {
         let figure = self.figure.clone();
-        let width = match self.view.zoom > SHARP_ZOOM {
-            true => DRAW_WIDTH * 2.,
-            false => DRAW_WIDTH,
-        };
+        let width = self.draw_width;
         self.drawing = Some(cx.spawn(async move |this, cx| {
             let drawn = cx
                 .background_spawn(async move {
@@ -226,10 +239,10 @@ impl Editor {
         let Some(figure) = from.pop() else { return };
         to.push(std::mem::replace(&mut self.figure, figure));
         self.select(self.selected, window, cx);
-        self.draw(cx);
+        self.changed(cx);
     }
 
-    fn select(&mut self, key: Option<Key>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select(&mut self, key: Option<Key>, window: &mut Window, cx: &mut Context<Self>) {
         self.typing = None;
         let part = key.and_then(|key| self.figure.part(key));
         self.selected = part.as_ref().map(|part| part.key);
@@ -246,6 +259,7 @@ impl Editor {
                     if matches!(event, InputEvent::Change) {
                         this.remember(Some((key, "title")));
                         this.figure.set_title(key, &input.read(cx).value());
+                        cx.emit(FigureEvent::Changed);
                         cx.notify();
                     }
                 }),
@@ -253,6 +267,7 @@ impl Editor {
                     if matches!(event, InputEvent::Change) {
                         this.remember(Some((key, "note")));
                         this.figure.set_note(key, &input.read(cx).value());
+                        cx.emit(FigureEvent::Changed);
                         cx.notify();
                     }
                 }),
@@ -266,7 +281,7 @@ impl Editor {
                         if matches!(event, InputEvent::Change) {
                             this.remember(Some((run.key, "text")));
                             this.figure.set_text(run.key, &input.read(cx).value());
-                            this.draw(cx);
+                            this.changed(cx);
                         }
                     },
                 ));
@@ -287,7 +302,7 @@ impl Editor {
                         this.figure.recolor(key, color, from_hsla(*new));
                         // 每个选色器对应换之前的颜色，换完要重新列一遍。
                         this.select(Some(key), window, cx);
-                        this.draw(cx);
+                        this.changed(cx);
                     },
                 ));
                 colors.push(picker);
@@ -303,12 +318,12 @@ impl Editor {
         cx.notify();
     }
 
-    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.selected else { return };
         self.remember(None);
         self.figure.remove(key);
         self.select(None, window, cx);
-        self.draw(cx);
+        self.changed(cx);
     }
 
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -316,54 +331,49 @@ impl Editor {
         if request.is_empty() || self.asking.is_some() {
             return;
         }
-        let Some(backend) = self.backend.clone() else {
+        let backend = self.backend.clone();
+        if self.selected.is_none() && self.figure.has_data() {
             self.status = tr(
-                "这个小样还没有连接模型，其他功能可以照常试",
-                "This preview is not connected to a model; everything else works",
+                "数据图想换样子，请在对话里说；这里可以改文字和颜色",
+                "To redraw a data chart, ask in the conversation. Text and colors can be changed here",
             )
             .into();
             cx.notify();
             return;
-        };
+        }
         let part = self.selected;
         let figure = self.figure.clone();
-        let table = self.table.clone();
         self.status = match part {
             Some(_) => tr(
                 "AI 正在改选中的部分…",
                 "The AI is changing the selected part…",
             ),
             None => tr(
-                "AI 正在画图，可能要一两分钟…",
-                "The AI is drawing; this can take a minute or two…",
+                "AI 正在改整张图，可能要一两分钟…",
+                "The AI is changing the figure; this can take a minute or two…",
             ),
         }
         .into();
         self.asking = Some(cx.spawn_in(window, async move |this, cx| {
             let fonts = cx.background_spawn(async { Fonts::system() }).await;
-            let result = match part {
-                Some(part) => edit_part(&*backend, &figure, part, &request)
-                    .await
-                    .map(|figure| (Some(figure), None)),
-                None if table.is_some() => {
-                    let table = table.expect("刚刚检查过");
-                    choose_chart(&*backend, &table, &request)
+            let result =
+                match part {
+                    Some(part) => edit_part(&*backend, &figure, part, &request)
                         .await
-                        .and_then(|spec| draw_chart(&table, &spec).map_err(AskError::Chart))
-                        .map(|chart| (Some(chart.figure), missing_notice(chart.missing)))
-                }
-                None => generate(&*backend, &request, &fonts)
-                    .await
-                    .map(|reply| match reply {
-                        Reply::Figure(figure, issues) => {
-                            let issue = issues.first();
-                            let notice = issue
-                                .map(|issue| format!("{}: {issue}", tr("请检查", "Please check")));
-                            (Some(*figure), notice)
-                        }
-                        Reply::NeedsData => (None, None),
-                    }),
-            };
+                        .map(|figure| (Some(figure), None)),
+                    None => revise(&*backend, &figure, &request, &fonts)
+                        .await
+                        .map(|reply| match reply {
+                            Reply::Figure(figure, issues) => {
+                                let issue = issues.first();
+                                let notice = issue.map(|issue| {
+                                    format!("{}: {issue}", tr("请检查", "Please check"))
+                                });
+                                (Some(*figure), notice)
+                            }
+                            Reply::NeedsData => (None, None),
+                        }),
+                };
             let _ = this.update_in(cx, |this, window, cx| {
                 this.asking = None;
                 this.finish(result, part, window, cx);
@@ -387,11 +397,6 @@ impl Editor {
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 self.status = match notice {
                     Some(notice) => notice.into(),
-                    None if self.table.is_some() => tr(
-                        "完成。数字都来自表格",
-                        "Done. All numbers come from the table",
-                    )
-                    .into(),
                     None => tr(
                         "完成。注释由 AI 写，用之前请核对",
                         "Done. The notes were written by AI; check them before use",
@@ -399,51 +404,14 @@ impl Editor {
                     .into(),
                 };
                 self.select(part, window, cx);
-                self.draw(cx);
+                self.changed(cx);
             }
             Ok((None, _)) => {
-                self.status = tr(
-                    "这种图要用真实数据画，AI 不会编数字。请点“打开”选一张 CSV 表格",
-                    "This kind of chart needs real data; the AI will not make up numbers. Open a CSV table first",
-                )
-                .into();
+                self.status = needs_data().into();
             }
             Err(error) => self.status = error.to_string().into(),
         }
         cx.notify();
-    }
-
-    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            let read = cx.background_spawn(async move { load(&path) }).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                match read {
-                    Ok((figure, table, notice)) => {
-                        this.status = notice.into();
-                        this.table = table;
-                        this.remember(None);
-                        this.figure = figure;
-                        this.select(None, window, cx);
-                        this.draw(cx);
-                    }
-                    Err(error) => this.status = error.into(),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn export(&mut self, format: Format, cx: &mut Context<Self>) {
@@ -453,7 +421,9 @@ impl Editor {
             title => title.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], " "),
         };
         let extension = format.name().to_lowercase();
-        let folder = std::env::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let folder = dirs::document_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_default();
         let picked = cx.prompt_for_new_path(&folder, Some(&format!("{name}.{extension}")));
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = picked.await else {
@@ -486,6 +456,30 @@ impl Editor {
                     }
                 }
                 .into();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 放进剪贴板，可以直接粘贴到 Word 或 PPT。
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        let figure = self.figure.clone();
+        cx.spawn(async move |this, cx| {
+            let png = cx.background_spawn(async move {
+                let scene = Scene::new(&figure, &Fonts::system())?;
+                scene.to_png(EXPORT_WIDTH)
+            });
+            let png = png.await;
+            let _ = this.update(cx, |this, cx| {
+                this.status = match png {
+                    Ok(png) => {
+                        let image = Image::from_bytes(ImageFormat::Png, png);
+                        cx.write_to_clipboard(ClipboardItem::new_image(&image));
+                        tr("已复制", "Copied").into()
+                    }
+                    Err(error) => error.to_string().into(),
+                };
                 cx.notify();
             });
         })
@@ -564,7 +558,7 @@ impl Editor {
         if figure.shift(key, area, x.into(), y.into()) {
             self.remember(None);
             self.figure = figure;
-            self.draw(cx);
+            self.changed(cx);
         } else {
             self.status = tr(
                 "这一处是按数据画的，位置不能动",
@@ -591,9 +585,6 @@ impl Editor {
                 offset: position - center - from * ratio,
             };
         }
-        if (old.zoom > SHARP_ZOOM) != (zoom > SHARP_ZOOM) {
-            self.draw(cx);
-        }
         cx.notify();
     }
 
@@ -619,13 +610,14 @@ impl Editor {
         });
         let accent = cx.theme().blue;
         let view = self.view;
+        let (this, draw_width) = (cx.weak_entity(), self.draw_width);
         let dragged = self
             .press
             .filter(|press| press.part.is_some() && press.is_drag())
             .map_or(Point::default(), |press| press.now - press.start);
         let picture = canvas(
             |_, _, _| {},
-            move |bounds, _, window, _| {
+            move |bounds, _, window, cx| {
                 let Some((image, width, height, selected, hovered)) = shown else {
                     return;
                 };
@@ -642,6 +634,15 @@ impl Editor {
                     center,
                     scale,
                 });
+                let wanted = (width * scale * window.scale_factor())
+                    .round()
+                    .min(MAX_DRAW_WIDTH);
+                if wanted != draw_width {
+                    let _ = this.update(cx, |this, cx| {
+                        this.draw_width = wanted;
+                        this.draw(cx);
+                    });
+                }
                 window.with_content_mask(Some(ContentMask { bounds }), |window| {
                     let _ = window.paint_image(frame, frame, Corners::default(), image, 0, false);
                     let mut outline =
@@ -676,7 +677,7 @@ impl Editor {
             .id("figure")
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
             .bg(cx.theme().muted)
             .child(picture)
             .on_mouse_move(
@@ -747,18 +748,20 @@ impl Editor {
 
     fn render_fields(&self, cx: &mut Context<Self>) -> AnyElement {
         let busy = self.asking.is_some();
+        let wide = self.wide;
         let panel = div()
             .id("fields")
-            .w(px(280.))
-            .h_full()
             .flex_none()
             .overflow_y_scroll()
+            .map(|panel| match wide {
+                true => panel.w(px(280.)).h_full().border_l_1(),
+                false => panel.w_full().max_h(relative(0.5)).border_t_1(),
+            })
             .p_3()
             .flex()
             .flex_col()
             .gap_3()
             .text_sm()
-            .border_l_1()
             .border_color(cx.theme().border);
         let muted = cx.theme().muted_foreground;
         let label = |text| div().text_color(muted).child(text);
@@ -814,10 +817,19 @@ impl Editor {
         let button = |id: &'static str, label: &'static str| {
             Button::new(id).ghost().small().label(label).disabled(busy)
         };
-        let exports = [Format::Svg, Format::Png, Format::Pdf].map(|format| {
-            button(format.name(), format.name())
-                .on_click(cx.listener(move |this, _, _, cx| this.export(format, cx)))
-        });
+        let this = cx.weak_entity();
+        let export = button("export", tr("导出", "Export"))
+            .dropdown_caret(true)
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                [Format::Svg, Format::Png, Format::Pdf]
+                    .into_iter()
+                    .fold(menu, |menu, format| {
+                        let this = this.clone();
+                        menu.item(PopupMenuItem::new(format.name()).on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.export(format, cx));
+                        }))
+                    })
+            });
         div()
             .flex()
             .items_center()
@@ -825,10 +837,6 @@ impl Editor {
             .p_2()
             .border_b_1()
             .border_color(cx.theme().border)
-            .child(
-                button("open", tr("打开", "Open"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open(window, cx))),
-            )
             .child(
                 button("undo", tr("撤销", "Undo"))
                     .disabled(busy || self.undo.is_empty())
@@ -844,18 +852,15 @@ impl Editor {
                     .disabled(self.view == View::default())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.view = View::default();
-                        this.draw(cx);
                         cx.notify();
                     })),
             )
             .child(div().flex_1())
             .child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(tr("导出", "Export")),
+                button("copy", tr("复制图片", "Copy image"))
+                    .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
             )
-            .children(exports)
+            .child(export)
     }
 
     fn render_request(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -881,7 +886,7 @@ impl Editor {
                 .primary()
                 .label(match target {
                     Some(_) => tr("改这一处", "Change this part"),
-                    None => tr("画图", "Draw"),
+                    None => tr("改整张图", "Change the figure"),
                 })
                 .on_click(cx.listener(|this, _, window, cx| this.ask(window, cx))),
         };
@@ -912,20 +917,37 @@ impl Editor {
     }
 }
 
-impl Render for Editor {
+impl Render for FigureView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        // 右侧栏可以拖宽，也可以占满窗口。
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let wide = bounds.size.width > WIDE;
+                let _ = this.update(cx, |this, cx| {
+                    if this.wide != wide {
+                        this.wide = wide;
+                        cx.notify();
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        );
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .child(measure.absolute().size_full())
             .child(self.render_toolbar(cx))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
+                    .when(!self.wide, |body| body.flex_col())
                     .child(self.render_figure(cx))
                     .child(self.render_fields(cx)),
             )
@@ -934,54 +956,22 @@ impl Render for Editor {
     }
 }
 
-/// 打开 SVG 或表格。最后一项是要告诉用户的话。
-pub fn load(path: &Path) -> Result<(Figure, Option<Table>, String), String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    if path
-        .extension()
-        .is_some_and(|kind| kind.eq_ignore_ascii_case("svg"))
-    {
-        let figure = Figure::parse(&String::from_utf8_lossy(&bytes)).map_err(|e| e.to_string())?;
-        let removed: Vec<_> = figure.removed().iter().cloned().collect();
-        let notice = match removed.is_empty() {
-            true => String::new(),
-            false => format!(
-                "{}: {}",
-                tr(
-                    "为了安全去掉了一些内容",
-                    "Some content was removed for safety"
-                ),
-                removed.join("、")
-            ),
-        };
-        return Ok((figure, None, notice));
-    }
-    let table = Table::read(&bytes).map_err(|error| error.to_string())?;
-    let spec = ChartSpec::guess(&table).ok_or(tr(
-        "表格里没有可以画的数字列",
-        "The table has no column of numbers to draw",
-    ))?;
-    let chart = draw_chart(&table, &spec).map_err(|error| error.to_string())?;
-    let notice = missing_notice(chart.missing).unwrap_or_else(|| {
-        tr(
-            "已按表格画好。想换样子，可以在下面说",
-            "Drawn from the table. Describe below how you want it to look",
-        )
-        .into()
-    });
-    Ok((chart.figure, Some(table), notice))
+fn placeholder() -> &'static str {
+    tr(
+        "说说想怎么改；选中一个部分时，只改那一处",
+        "Say what to change. With a part selected, only that part changes",
+    )
 }
 
-/// 空着的格子不能悄悄略过。
-fn missing_notice(count: usize) -> Option<String> {
-    let text = tr(
-        "个格子没有数字，没有画出来",
-        "cells have no number and were not drawn",
-    );
-    (count > 0).then(|| format!("{count} {text}"))
+/// 要的是数据图，却没有数据。
+pub fn needs_data() -> &'static str {
+    tr(
+        "这种图要用真实数据画，AI 不会编数字。请先添加一张表格",
+        "This kind of chart needs real data; the AI will not make up numbers. Add a table first",
+    )
 }
 
-fn to_image(picture: nova_figure::Picture) -> Arc<RenderImage> {
+pub fn to_image(picture: nova_figure::Picture) -> Arc<RenderImage> {
     let mut pixels = picture.rgba;
     // 界面框架要的顺序是蓝、绿、红。
     for pixel in pixels.as_chunks_mut::<4>().0 {

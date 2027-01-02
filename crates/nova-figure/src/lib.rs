@@ -13,7 +13,9 @@ mod render;
 mod svg;
 mod table;
 
-pub use ai::{AskError, Reply, ask, choose_chart, edit_part, generate, generate_checked};
+pub use ai::{
+    AskError, FIGURE_RULES, Reply, ask, choose_chart, edit_part, generate, generate_checked, revise,
+};
 pub use chart::{Chart, ChartError, ChartKind, ChartSpec, draw_chart};
 pub use figure::{Color, Figure, Label, Part, TextRun};
 pub use render::{Area, Fonts, Hit, Issue, Picture, RenderError, Scene};

@@ -1,5 +1,6 @@
 //! “科研”页面：看懂一篇论文、检查我的论文。先做能用的入口，样子以后再统一设计。
 
+mod figure;
 mod files;
 mod paper;
 mod prices;
@@ -22,15 +23,19 @@ use nova_harness::{Document, Estimate, Money, Paper, Skill as _, Status, Step, s
 use nova_research::{Manuscript, Pack, Report};
 
 use self::{
+    figure::{FigureForm, FormEvent},
     files::Loaded,
     paper::{Choice, Finished, Update},
 };
 use crate::model::SharedModels;
 
+pub use figure::Drawn;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Feature {
     Paper,
     Manuscript,
+    Figure,
 }
 
 /// 首页上的一张卡片。要加新功能，在 [`CARDS`] 里加一项。
@@ -42,7 +47,7 @@ struct Card {
     feature: Feature,
 }
 
-const CARDS: [Card; 2] = [
+const CARDS: [Card; 3] = [
     Card {
         id: "research-paper",
         icon: IconName::BookOpen,
@@ -62,6 +67,16 @@ const CARDS: [Card; 2] = [
             "Checks citations against the reference list, figure numbering and reference format. No AI, no network, no cost: the file stays on this computer.",
         ),
         feature: Feature::Manuscript,
+    },
+    Card {
+        id: "research-figure",
+        icon: IconName::Frame,
+        title: ("画示意图和数据图", "Draw a figure"),
+        text: (
+            "按论文画流程图，每一处都能看到原文出处；按表格画数据图，数字由程序从表格里取。图里每个部分都能点开改，可以导出。",
+            "Draws a diagram from a paper, with the source sentence behind each part, or a chart whose numbers come straight from your table. Every part can be edited and exported.",
+        ),
+        feature: Feature::Figure,
     },
 ];
 
@@ -120,11 +135,16 @@ enum Screen {
     },
     Done(Box<Done>),
     Checked(Box<Checked>),
+    Figure(Entity<FigureForm>),
 }
+
+impl EventEmitter<Drawn> for ResearchView {}
 
 pub struct ResearchView {
     models: SharedModels,
     screen: Screen,
+    /// 正在看的论文，可以接着按它画图。
+    paper: Option<PathBuf>,
     /// 每换一次页面加一，过时的后台结果靠它丢掉。
     turn: u64,
 }
@@ -156,6 +176,7 @@ impl ResearchView {
         Self {
             models,
             screen: Screen::Home,
+            paper: None,
             turn: 0,
         }
     }
@@ -164,6 +185,20 @@ impl ResearchView {
         self.turn += 1;
         self.screen = screen;
         cx.notify();
+    }
+
+    /// 画图的页面。`paper` 是已经选好的论文。
+    fn draw(&mut self, paper: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let models = self.models.clone();
+        let form = cx.new(|cx| FigureForm::new(models, paper, window, cx));
+        cx.subscribe(&form, |this, _, event, cx| match event {
+            FormEvent::Drawn(drawn) => {
+                this.show(Screen::Home, cx);
+                cx.emit(drawn.clone());
+            }
+        })
+        .detach();
+        self.show(Screen::Figure(form), cx);
     }
 
     fn pick(&mut self, feature: Feature, cx: &mut Context<Self>) {
@@ -195,6 +230,7 @@ impl ResearchView {
             || path.display().to_string(),
             |name| name.to_string_lossy().into(),
         );
+        self.paper = (feature == Feature::Paper).then(|| path.clone());
         self.show(Screen::Reading(name), cx);
         let turn = self.turn;
         cx.spawn(async move |this, cx| {
@@ -206,7 +242,8 @@ impl ResearchView {
                 let screen = match result {
                     Ok(loaded) => match feature {
                         Feature::Paper => this.ask(loaded),
-                        Feature::Manuscript => Self::check(loaded, cx),
+                        // 画图有自己的页面，不走这里。
+                        Feature::Manuscript | Feature::Figure => Self::check(loaded, cx),
                     },
                     Err(error) => Screen::Failed(error),
                 };
@@ -451,7 +488,10 @@ impl ResearchView {
                 .border_color(cx.theme().border)
                 .cursor_pointer()
                 .hover(|style| style.bg(cx.theme().secondary))
-                .on_click(cx.listener(move |this, _, _, cx| this.pick(feature, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| match feature {
+                    Feature::Figure => this.draw(None, window, cx),
+                    _ => this.pick(feature, cx),
+                }))
                 .child(Icon::new(card.icon.clone()).mt_1())
                 .child(
                     div()
@@ -479,8 +519,8 @@ impl ResearchView {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(
-                        "选一件事，再选文件。支持 PDF、扫描件和 Word。",
-                        "Pick a task, then a file. PDF, scans and Word are supported.",
+                        "选一件事，再选文件。支持 PDF、扫描件和 Word，画图还支持表格。",
+                        "Pick a task, then a file. PDF, scans and Word are supported, and tables for figures.",
                     )),
             )
             .children(cards)
@@ -696,7 +736,7 @@ impl ResearchView {
             .child(div().font_semibold().child(tr("验收单", "Receipt")))
             .child(receipt)
             .child(
-                // 以后的按钮加在这一行，例如“画方法流程图”。
+                // 以后的按钮加在这一行。
                 div()
                     .flex()
                     .flex_wrap()
@@ -707,6 +747,13 @@ impl ResearchView {
                             .label(tr("保存讲解和验收单", "Save both as files"))
                             .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                     )
+                    .children(self.paper.clone().map(|paper| {
+                        Button::new("research-draw")
+                            .label(tr("画方法流程图", "Draw the method as a diagram"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.draw(Some(paper.clone()), window, cx)
+                            }))
+                    }))
                     .children(done.saved.clone().map(|saved| {
                         div()
                             .text_sm()
@@ -799,6 +846,7 @@ impl Render for ResearchView {
             Screen::Running { name, step, money } => self.render_running(name, *step, *money, cx),
             Screen::Done(done) => self.render_done(done, cx),
             Screen::Checked(checked) => self.render_checked(checked, cx),
+            Screen::Figure(form) => div().child(form.clone()),
         };
         let back = (!matches!(self.screen, Screen::Home)).then(|| div().child(self.back(cx)));
         div()

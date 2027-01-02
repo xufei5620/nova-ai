@@ -6,7 +6,7 @@ use futures_executor::block_on;
 use nova_core::{Backend, EventStream, Message, SessionEvent, event_channel};
 use nova_figure::{AskError, Figure, Fonts, Issue, Key, Reply, edit_part, generate};
 
-const SAMPLE: &str = include_str!("../examples/figure/sample.svg");
+const SAMPLE: &str = include_str!("sample.svg");
 const CRAMPED: &str = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 200 100'><g><title>a</title>\
     <rect width='50' height='30' fill='#eee'/><text y='20'>放不下的很长的文字</text></g></svg>";
 

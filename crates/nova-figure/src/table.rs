@@ -61,21 +61,29 @@ impl Table {
             .has_headers(false)
             .trim(csv::Trim::All)
             .from_reader(text.as_bytes());
-        let mut records = reader
-            .records()
-            .filter_map(Result::ok)
-            .filter(|record| record.iter().any(|cell| !cell.is_empty()));
-        let headers: Vec<String> = records
-            .next()
-            .ok_or(TableError::Empty)?
-            .iter()
-            .map(Into::into)
+        let records = reader.records().filter_map(Result::ok).map(|record| {
+            let line = record.position().map_or(0, |position| position.line());
+            (line, record.iter().map(Into::into).collect())
+        });
+        Self::from_rows(records)
+    }
+
+    /// 已经读好的各行，前面是原文件里的行号。列名之前可以有只占一格的大标题。
+    pub fn from_rows(
+        rows: impl IntoIterator<Item = (u64, Vec<String>)>,
+    ) -> Result<Self, TableError> {
+        let filled = |row: &Vec<String>| row.iter().filter(|cell| !cell.trim().is_empty()).count();
+        let mut all: Vec<_> = rows
+            .into_iter()
+            .filter(|(_, row)| filled(row) > 0)
             .collect();
+        let header = all.iter().position(|(_, row)| filled(row) > 1).unwrap_or(0);
+        let mut all = all.drain(header..);
+        let (_, headers) = all.next().ok_or(TableError::Empty)?;
         let headers = name_columns(headers);
         let (mut rows, mut lines) = (Vec::new(), Vec::new());
-        for record in records {
-            lines.push(record.position().map_or(0, |position| position.line()));
-            let mut row: Vec<String> = record.iter().map(Into::into).collect();
+        for (line, mut row) in all {
+            lines.push(line);
             row.resize(headers.len(), String::new());
             rows.push(row);
         }

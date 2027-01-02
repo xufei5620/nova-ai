@@ -32,6 +32,7 @@ gpui-kit = { workspace = true, features = [
 nova-agents.workspace = true
 nova-core.workspace = true
 nova-documents.workspace = true
+nova-figure.workspace = true
 nova-harness.workspace = true
 nova-providers.workspace = true
 nova-research.workspace = true

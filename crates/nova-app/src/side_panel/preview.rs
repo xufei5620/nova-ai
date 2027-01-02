@@ -85,7 +85,7 @@ fn read(path: &Path) -> Loaded {
         return Loaded::Image(Arc::new(Image::from_bytes(ImageFormat::Bmp, bytes)));
     }
     match Attachment::from_bytes("", bytes).map(|attachment| attachment.content) {
-        Ok(AttachmentContent::Text(text)) => Loaded::Text(text),
+        Ok(AttachmentContent::Text(text) | AttachmentContent::Figure(text)) => Loaded::Text(text),
         Ok(AttachmentContent::Image(kind, data)) => {
             let format = match kind {
                 ImageKind::Png => ImageFormat::Png,

@@ -226,7 +226,9 @@ impl ImageCache {
                         }),
                 )
             }
-            AttachmentContent::Text(_) => frame.child(card(&attachment.name, None, cx)),
+            AttachmentContent::Text(_) | AttachmentContent::Figure(_) => {
+                frame.child(card(&attachment.name, None, cx))
+            }
             AttachmentContent::Document(document) => {
                 frame.child(card(&attachment.name, Some(document.summary()), cx))
             }

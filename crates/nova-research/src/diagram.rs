@@ -145,7 +145,7 @@ pub async fn draw_diagram(
         return Err(DiagramError::Unreadable);
     };
     let mut figure = *figure;
-    annotate(&mut figure, &outline);
+    annotate(&mut figure, &outline, document.pages.len() > 1);
     let sources = outline
         .items
         .into_iter()
@@ -381,7 +381,8 @@ fn compare(figure: &Figure, outline: &Outline) -> Vec<Issue> {
 }
 
 /// 名字和注释由程序写，不用 AI 画图时写的。
-fn annotate(figure: &mut Figure, outline: &Outline) {
+/// Word 和文本文件读出来只有一整页，这时不写页码。
+fn annotate(figure: &mut Figure, outline: &Outline, paged: bool) {
     let known: HashSet<_> = expected(outline)
         .into_iter()
         .filter_map(|(id, _)| figure.part_by_id(&id))
@@ -405,14 +406,12 @@ fn annotate(figure: &mut Figure, outline: &Outline) {
         write(&stage.id, &stage.name, note);
     }
     for item in &outline.items {
-        let note = format!(
-            "{} {}{}{}{}",
-            item.note.trim(),
-            tr("原文（第 ", "Source (page "),
-            item.page,
-            tr(" 页）：", "): "),
-            item.quote.trim()
-        );
+        let source = match paged {
+            true => tr("原文（第 {n} 页）：", "Source (page {n}): ")
+                .replace("{n}", &item.page.to_string()),
+            false => tr("原文：", "Source: ").into(),
+        };
+        let note = format!("{} {source}{}", item.note.trim(), item.quote.trim());
         write(&item.id, &item.name, note.trim());
     }
     let name = |id: &str| {
