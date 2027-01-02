@@ -3,6 +3,8 @@
 //! `compare draft <论文.pdf> <配置.json> <讲解.json>`：让配置里的 writer 写讲解，只留下出处找得到的，存成 JSON。
 //! `compare check <论文.pdf> <配置.json> <讲解.json> <结果.json>`：不再写，让配置里的 checker 核对这份讲解。
 //!
+//! 环境变量 `PAPER_PAGES=10-19` 只用其中几页。
+//!
 //! 在讲解 JSON 里人为改错几条，再分别让两家核对，就能数出各自抓到几条、错怪几条。
 
 use std::{env, error, fs};
@@ -106,7 +108,17 @@ fn main() -> Result<(), Box<dyn error::Error>> {
     };
     let config: Config = serde_json::from_str(&fs::read_to_string(config)?)?;
     let (writer, checker) = (config.writer.worker()?, config.checker.worker()?);
-    let document = Document::read(fs::read(pdf)?)?;
+    let mut document = Document::read(fs::read(pdf)?)?;
+    // 只用其中几页，例如双语论文里的中文部分：PAPER_PAGES=10-19。页码会从 1 重新数。
+    if let Ok(range) = env::var("PAPER_PAGES") {
+        let (first, last) = range.split_once('-').ok_or("PAPER_PAGES 要写成 10-19")?;
+        let (first, last): (usize, usize) = (first.parse()?, last.parse()?);
+        let pages = document
+            .pages
+            .drain(..)
+            .filter(|page| (first..=last).contains(&page.number));
+        document = Document::from_pages(pages.map(|page| page.text).collect())?;
+    }
     let language = env::var("PAPER_LANGUAGE").unwrap_or("Simplified Chinese".into());
     let quotes: [&dyn Checker; 1] = [&QuoteChecker];
     let both: [&dyn Checker; 2] = [&QuoteChecker, &SecondOpinion];
