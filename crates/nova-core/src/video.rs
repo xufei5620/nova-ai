@@ -6,16 +6,16 @@ pub enum Resolution {
     #[default]
     P480,
     P720,
+    P768,
     P1080,
 }
 
 impl Resolution {
-    pub const ALL: [Self; 3] = [Self::P480, Self::P720, Self::P1080];
-
     pub fn label(self) -> &'static str {
         match self {
             Self::P480 => "480p",
             Self::P720 => "720p",
+            Self::P768 => "768p",
             Self::P1080 => "1080p",
         }
     }
@@ -25,6 +25,7 @@ impl Resolution {
         let short = match self {
             Self::P480 => 480,
             Self::P720 => 720,
+            Self::P768 => 768,
             Self::P1080 => 1080,
         };
         let (width, height) = match ratio {

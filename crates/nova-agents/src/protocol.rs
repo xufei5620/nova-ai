@@ -130,6 +130,8 @@ pub enum ToolStatus {
     InProgress,
     Completed,
     Failed,
+    /// 还没做完，这一轮就停了。只由应用自己标。
+    Stopped,
 }
 
 /// 智能体想要或已经做出的一处文件修改。`old` 为空表示新建文件。

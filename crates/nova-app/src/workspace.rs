@@ -1310,6 +1310,10 @@ impl Workspace {
                 self.use_direct(*drawing, window, cx);
                 chat.update(cx, |chat, cx| chat.regenerate(cx));
             }
+            ChatEvent::OpenSettings => {
+                self.page = Page::Settings;
+                cx.notify();
+            }
             ChatEvent::Titled { id, from, to } => {
                 // 等标题时用户可能已经自己改过名字。
                 if self

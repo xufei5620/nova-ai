@@ -272,6 +272,8 @@ pub struct AgentView {
     /// 这一轮开始的时间，结束后换成用时。
     started_at: Option<Instant>,
     took: Option<Duration>,
+    /// 上一轮是用户点停止结束的。
+    stopped: bool,
     clock: Option<Task<()>>,
     /// 上一轮出错停下了，可以点“继续”。
     failed: bool,
@@ -445,6 +447,7 @@ impl AgentView {
             running: false,
             started_at: None,
             took: None,
+            stopped: false,
             clock: None,
             failed: false,
             prompted: false,
@@ -1264,6 +1267,7 @@ impl AgentView {
             self.started_at = Some(Instant::now());
             self.took = None;
             self.failed = false;
+            self.stopped = false;
             // 每秒更新一次用时。
             self.clock = Some(cx.spawn(async move |this, cx| {
                 loop {
@@ -1439,6 +1443,7 @@ impl AgentView {
         self.prepare = None;
         self.prompted = false;
         self.failed = end == TurnEnd::Failed;
+        self.stopped = end == TurnEnd::Cancelled;
         self.waiting.clear();
         // 等着登录，或者出错后点“继续”时还要重发。
         if self.login.is_none() && !self.failed {
@@ -3042,6 +3047,7 @@ impl AgentView {
             _ if waiting => (tr("等你批准", "Waiting for you"), cx.theme().warning),
             ToolStatus::Completed => ("", cx.theme().muted_foreground),
             ToolStatus::Failed => (tr("没成功", "Did not succeed"), cx.theme().danger),
+            ToolStatus::Stopped => (tr("没做完", "Not finished"), cx.theme().muted_foreground),
             _ => (tr("进行中", "Running"), cx.theme().muted_foreground),
         };
         let detailed = !tool.output.is_empty() || tool.command.is_some();
@@ -3138,7 +3144,12 @@ impl AgentView {
         } else if self.failed {
             tr("出错停下了", "Stopped by an error").into()
         } else {
-            took.map(|took| format!("{} {took}", tr("这一轮结束了，用时", "Finished in")))
+            let label = if self.stopped {
+                tr("已停止，用时", "Stopped after")
+            } else {
+                tr("这一轮结束了，用时", "Finished in")
+            };
+            took.map(|took| format!("{label} {took}"))
                 .or_else(|| {
                     (!turn.is_empty()).then(|| tr("这一轮已经停了", "This turn has stopped").into())
                 })
@@ -3154,6 +3165,7 @@ impl AgentView {
                 _ if waiting => StepState::Waiting,
                 ToolStatus::Completed => StepState::Done,
                 ToolStatus::Failed => StepState::Failed,
+                ToolStatus::Stopped => StepState::Stopped,
                 _ => StepState::Running,
             };
             Step {
@@ -3171,6 +3183,7 @@ impl AgentView {
             running: self.running,
             waiting,
             failed: self.failed,
+            stopped: self.stopped || self.took.is_none(),
             plan: plan.unwrap_or_default(),
             steps: tools.collect(),
         }
