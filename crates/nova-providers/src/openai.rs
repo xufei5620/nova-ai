@@ -260,6 +260,19 @@ mod tests {
         assert_eq!(content[2]["text"], "看");
     }
 
+    /// 接口不接受回复里带图片，只告诉模型画过一张。
+    #[test]
+    fn mentions_drawn_images_without_sending_them() {
+        let drawn = Message {
+            attachments: vec![Attachment::generated(b"\x89PNG".to_vec()).unwrap()],
+            ..Message::assistant("")
+        };
+        let history = [Message::user("画猫"), drawn, Message::user("谢谢")];
+        let messages = messages("m", &history, &mut Files::new(&history, "m"));
+        let content = &messages[1]["content"];
+        assert!(content.as_str().unwrap().contains("image was generated"));
+    }
+
     #[test]
     fn keeps_text_that_arrives_with_the_length_limit() {
         let progress =

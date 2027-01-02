@@ -9,6 +9,8 @@ const QUOTA_EXCEEDED: i64 = -32003;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
+    /// 没有填服务的密钥。
+    Key,
     Quota,
     Busy,
     TooLong,
@@ -26,6 +28,11 @@ pub(crate) fn explain(error: &Value) -> String {
         None => message.to_string(),
     };
     let reason = match classify(error) {
+        Failure::Key => tr(
+            "还没有 DeepSeek 的密钥。请打开设置，在“模型”里选 DeepSeek 并填好密钥，再发一条消息。",
+            "There is no DeepSeek key yet. Open Settings, choose DeepSeek under Model and enter your key, then send a message.",
+        )
+        .into(),
         Failure::Quota => {
             let wait = error["data"]["resetsAt"].as_str().and_then(wait);
             format!(
@@ -68,6 +75,10 @@ pub(crate) fn explain(error: &Value) -> String {
     format!("{reason}\n{detail}")
 }
 
+pub(crate) fn missing_key(error: &Value) -> bool {
+    classify(error) == Failure::Key
+}
+
 fn classify(error: &Value) -> Failure {
     if error["code"] == QUOTA_EXCEEDED {
         return Failure::Quota;
@@ -82,7 +93,9 @@ fn classify(error: &Value) -> Failure {
         .unwrap_or_default();
     let text = format!("{kind} {} {}", error["message"], data["details"]).to_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    if has(&[
+    if has(&["no api key"]) {
+        Failure::Key
+    } else if has(&[
         "billing",
         "limitexceeded",
         "usage limit",
@@ -160,7 +173,7 @@ mod tests {
     use super::{Failure, classify, explain, wait};
 
     #[test]
-    fn recognises_errors_from_both_tools() {
+    fn recognises_common_errors() {
         let kind = |error| classify(&error);
         assert_eq!(kind(json!({"code": -32003})), Failure::Quota);
         assert_eq!(
@@ -180,6 +193,10 @@ mod tests {
         assert_eq!(
             kind(json!({"message": "API Error: fetch failed"})),
             Failure::Network
+        );
+        assert_eq!(
+            kind(json!({"code": -32603, "message": "no API key for provider route \"x\""})),
+            Failure::Key
         );
         assert_eq!(kind(json!({"message": "坏了"})), Failure::Other);
     }

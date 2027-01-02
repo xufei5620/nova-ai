@@ -73,8 +73,9 @@ impl Store {
     pub fn create_session(&self, session: SessionSummary) -> oneshot::Receiver<Result<(), Error>> {
         self.run(move |db| {
             db.execute(
-                "INSERT OR IGNORE INTO sessions (id, title, updated)
-                 VALUES (?1, ?2, (SELECT COALESCE(MAX(updated), 0) + 1 FROM sessions))",
+                "INSERT OR IGNORE INTO sessions (id, title, updated, used)
+                 VALUES (?1, ?2, (SELECT COALESCE(MAX(updated), 0) + 1 FROM sessions),
+                         unixepoch())",
                 params![session.id, session.title],
             )?;
             Ok(())
@@ -135,8 +136,8 @@ impl Store {
                 )?;
             }
             tx.execute(
-                "UPDATE sessions SET updated = (SELECT MAX(updated) + 1 FROM sessions)
-                 WHERE id = ?1",
+                "UPDATE sessions SET updated = (SELECT MAX(updated) + 1 FROM sessions),
+                     used = unixepoch() WHERE id = ?1",
                 params![session],
             )?;
             tx.commit()
@@ -187,6 +188,11 @@ impl Store {
                     params![session],
                 )?;
             }
+            // 右侧栏的样子存在设置里。
+            tx.execute(
+                "DELETE FROM settings WHERE key = 'panel-' || ?1",
+                params![session],
+            )?;
             tx.execute("DELETE FROM sessions WHERE id = ?1", params![session])?;
             tx.commit()
         })
@@ -334,6 +340,11 @@ fn migrate(db: &mut Connection) -> Result<(), Error> {
         )?;
         tx.commit()?;
     }
+    if version < 6 {
+        let tx = db.transaction()?;
+        tx.execute_batch("ALTER TABLE sessions ADD COLUMN used INTEGER; PRAGMA user_version = 6;")?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -466,6 +477,7 @@ mod tests {
              ALTER TABLE sessions DROP COLUMN pinned;
              ALTER TABLE sessions DROP COLUMN archived;
              ALTER TABLE sessions DROP COLUMN project;
+             ALTER TABLE sessions DROP COLUMN used;
              PRAGMA user_version = 1;
              INSERT INTO sessions VALUES ('a', '旧', 1);
              INSERT INTO messages VALUES ('a', 0, 'user', '你好', '', 'done', NULL);",

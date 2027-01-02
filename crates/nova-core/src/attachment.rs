@@ -4,6 +4,8 @@ use crate::tr;
 
 /// 各家接口都能接受的单张图片上限。
 pub const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// 模型画出来的图片的上限。它不会再发给接口，只防止异常数据占满内存。
+pub const MAX_GENERATED_BYTES: usize = 40 * 1024 * 1024;
 pub const MAX_TEXT_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +17,15 @@ pub enum ImageKind {
 }
 
 impl ImageKind {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpg",
+            Self::Gif => "gif",
+            Self::Webp => "webp",
+        }
+    }
+
     pub fn mime(self) -> &'static str {
         match self {
             Self::Png => "image/png",
@@ -240,6 +251,15 @@ impl Attachment {
         Ok(Self {
             name: name.into(),
             content,
+        })
+    }
+
+    /// 模型画出来的图片。认不出格式时返回 `None`。
+    pub fn generated(bytes: Vec<u8>) -> Option<Self> {
+        let kind = ImageKind::detect(&bytes).filter(|_| bytes.len() <= MAX_GENERATED_BYTES)?;
+        Some(Self {
+            name: format!("nova.{}", kind.extension()),
+            content: AttachmentContent::Image(kind, bytes.into()),
         })
     }
 }

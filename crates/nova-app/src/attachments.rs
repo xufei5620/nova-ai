@@ -147,24 +147,63 @@ pub fn from_clipboard(item: &ClipboardItem) -> Option<Vec<Source>> {
 
 /// 已经转换好的图片。以数据地址为键；同时持有数据，地址不会被重用。
 #[derive(Default)]
-pub struct ImageCache(HashMap<usize, (Arc<[u8]>, Arc<Image>)>);
+pub struct ImageCache(HashMap<usize, Cached>);
+
+struct Cached {
+    data: Arc<[u8]>,
+    image: Arc<Image>,
+    /// 生成的图片显示多大。
+    shown: Option<Size<Pixels>>,
+}
+
+/// 生成的图片在对话里最大显示这么大。
+const DRAWN: f32 = 480.;
 
 impl ImageCache {
-    fn get(&mut self, kind: ImageKind, data: &Arc<[u8]>) -> Arc<Image> {
+    fn get(&mut self, kind: ImageKind, data: &Arc<[u8]>) -> &mut Cached {
         let format = match kind {
             ImageKind::Png => ImageFormat::Png,
             ImageKind::Jpeg => ImageFormat::Jpeg,
             ImageKind::Gif => ImageFormat::Gif,
             ImageKind::Webp => ImageFormat::Webp,
         };
-        self.0
-            .entry(data.as_ptr() as usize)
-            .or_insert_with(|| {
-                let image = Image::from_bytes(format, data.to_vec());
-                (data.clone(), Arc::new(image))
-            })
-            .1
-            .clone()
+        self.0.entry(data.as_ptr() as usize).or_insert_with(|| {
+            let image = Image::from_bytes(format, data.to_vec());
+            Cached {
+                data: data.clone(),
+                image: Arc::new(image),
+                shown: None,
+            }
+        })
+    }
+
+    /// 模型生成的图片，按原来的比例放大显示。先从文件头读出尺寸，解码完不会改变消息高度。
+    pub fn drawn(&mut self, kind: ImageKind, data: &Arc<[u8]>, cx: &App) -> Div {
+        let cached = self.get(kind, data);
+        let shown = *cached.shown.get_or_insert_with(|| {
+            let (width, height) = dimensions(&cached.data).unwrap_or((1, 1));
+            let (width, height) = (width.max(1) as f32, height.max(1) as f32);
+            let scale = DRAWN / width.max(height);
+            size(px(width * scale), px(height * scale))
+        });
+        div()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .overflow_hidden()
+            .max_w_full()
+            .w(shown.width)
+            .h(shown.height)
+            .child(
+                img(cached.image.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Contain),
+            )
+    }
+
+    /// 放进剪贴板用的图片。
+    pub fn image(&mut self, kind: ImageKind, data: &Arc<[u8]>) -> Arc<Image> {
+        self.get(kind, data).image.clone()
     }
 
     /// 图片显示缩略图，文本显示文件名。大小固定，图片解码完不会改变消息高度。
@@ -178,11 +217,13 @@ impl ImageCache {
             AttachmentContent::Image(kind, data) => {
                 let (width, height) = if small { (56., 56.) } else { (240., 180.) };
                 frame.w(px(width)).h(px(height)).child(
-                    img(self.get(*kind, data)).size_full().object_fit(if small {
-                        ObjectFit::Cover
-                    } else {
-                        ObjectFit::Contain
-                    }),
+                    img(self.image(*kind, data))
+                        .size_full()
+                        .object_fit(if small {
+                            ObjectFit::Cover
+                        } else {
+                            ObjectFit::Contain
+                        }),
                 )
             }
             AttachmentContent::Text(_) => frame.child(card(&attachment.name, None, cx)),
@@ -206,6 +247,14 @@ pub fn card(name: &str, detail: Option<String>, cx: &App) -> Div {
         .text_sm()
         .child(div().truncate().child(SharedString::from(name.to_string())))
         .children(detail)
+}
+
+fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
 }
 
 #[cfg(test)]

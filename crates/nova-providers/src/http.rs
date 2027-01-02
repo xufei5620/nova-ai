@@ -123,6 +123,22 @@ impl ProviderConfig {
         Self { direct, ..self }
     }
 
+    /// 同一个接口的画图地址。Anthropic 没有画图接口。
+    pub(crate) fn images_endpoint(&self) -> Option<Url> {
+        let path = self.endpoint.path().strip_suffix("/chat/completions")?;
+        let mut url = self.endpoint.clone();
+        url.set_path(&format!("{path}/images/generations"));
+        Some(url)
+    }
+
+    pub(crate) fn api_key(&self) -> &str {
+        &self.api_key
+    }
+
+    pub(crate) fn is_direct(&self) -> bool {
+        self.direct
+    }
+
     pub fn model(&self) -> &str {
         &self.model
     }
@@ -149,25 +165,34 @@ impl HttpBackend {
 
 impl Backend for HttpBackend {
     fn start(&self, history: &[Message]) -> EventStream {
-        let (tx, rx) = event_channel();
         let config = self.config.clone();
         let history = history.to_vec();
-        runtime().spawn(async move {
-            tokio::select! {
-                result = run(&config, &history, &tx) => {
-                    let event = match result {
-                        Ok(()) => SessionEvent::Completed,
-                        Err(error) if error.proxy => SessionEvent::ProxyFailed(error.reason),
-                        Err(error) => SessionEvent::Failed(error.reason),
-                    };
-                    let _ = tx.unbounded_send(event);
-                }
-                // 接收方离开后立即断开连接，不等下一段数据。
-                _ = cancelled(&tx) => {}
-            }
-        });
-        rx
+        stream(|tx| async move { run(&config, &history, &tx).await })
     }
+}
+
+/// 在网络线程上执行一次请求，结束时发出完成或失败。丢弃返回的流就是取消。
+pub fn stream<F>(request: impl FnOnce(EventSender) -> F) -> EventStream
+where
+    F: Future<Output = Result<(), RequestError>> + Send + 'static,
+{
+    let (tx, rx) = event_channel();
+    let request = request(tx.clone());
+    runtime().spawn(async move {
+        tokio::select! {
+            result = request => {
+                let event = match result {
+                    Ok(()) => SessionEvent::Completed,
+                    Err(error) if error.proxy => SessionEvent::ProxyFailed(error.reason),
+                    Err(error) => SessionEvent::Failed(error.reason),
+                };
+                let _ = tx.unbounded_send(event);
+            }
+            // 接收方离开后立即断开连接，不等下一段数据。
+            _ = cancelled(&tx) => {}
+        }
+    });
+    rx
 }
 
 pub fn runtime() -> &'static Runtime {
@@ -195,6 +220,7 @@ pub enum Part<'a> {
 }
 
 /// 附件放在正文前面。没有内容的消息不发送，各家接口都会拒绝它。
+/// 模型画过的图片只说明有这么一张：接口不接受回复里带图片，不少聊天模型也看不了图。
 pub fn parts<'a>(
     history: &'a [Message],
     files: &mut Files<'a>,
@@ -204,6 +230,11 @@ pub fn parts<'a>(
     let mut index = 0;
     let mut messages = Vec::new();
     for message in history {
+        if message.role == Role::Assistant && !message.attachments.is_empty() {
+            let note = "[An image was generated for the request above.]".to_string();
+            messages.push((message, vec![Part::Text(note)]));
+            continue;
+        }
         let mut parts = Vec::new();
         for attachment in &message.attachments {
             match &attachment.content {
