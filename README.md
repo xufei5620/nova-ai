@@ -67,6 +67,7 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 - `crates/nova-core`：会话状态和后端接口，不依赖界面。
 - `crates/nova-providers`：模型接口。
 - `crates/nova-agents`：连接 Claude Code 和 Codex，记录文件快照。
+- `crates/nova-harness`：试验中的 Nova 执行器，目前只有“看懂一篇论文”的命令行试用，界面还没有用到。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-update`：自动更新。
 - `crates/nova-app`：界面。
