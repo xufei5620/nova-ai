@@ -1,7 +1,7 @@
 //! 用本机的假模型走一遍传话。假模型看规则里的名字，就知道现在是谁在回答。
 
 use std::{
-    io::{Read, Write},
+    io::{BufRead as _, BufReader, Read, Write},
     net::TcpListener,
     sync::{Arc, Mutex},
     thread,
@@ -9,8 +9,9 @@ use std::{
 
 use futures_executor::block_on;
 use futures_util::StreamExt as _;
-use nova_bots::{Ability, BOT_CARD, Bot, Cast, Friends, Member, Sites, run};
+use nova_bots::{Ability, BOT_CARD, Bot, Cast, Friends, MAIL_CARD, Mailbox, Member, Sites, run};
 use nova_core::{Attachment, Message, NoteKind, SessionEvent};
+use nova_mail::{Account, Draft};
 use nova_providers::{Protocol, ProviderConfig};
 use serde_json::{Value, json};
 
@@ -283,4 +284,253 @@ fn only_bots_that_may_go_online_do() {
     assert!(seen.lock().unwrap().iter().all(|(name, body)| {
         (name == "能") == body["tools"].to_string().contains("open_page")
     }));
+}
+
+/// 假网站：`/news` 搜到 `/a`，`/a` 里有去 `/b` 的链接。返回地址和打开过的路径。
+fn site() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let root = format!("http://{}", listener.local_addr().unwrap());
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let (base, log) = (root.clone(), opened.clone());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut buffer = [0; 4096];
+            let count = stream.read(&mut buffer).unwrap();
+            let request = String::from_utf8_lossy(&buffer[..count]).into_owned();
+            let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+            let body = match path.as_str() {
+                "/news" => format!(
+                    "<rss version='2.0'><channel><item><title>头条</title><link>{base}/a</link>\
+                     </item></channel></rss>"
+                ),
+                _ => format!("<title>页</title><p>全文</p><a href='{base}/b'>下一页</a>"),
+            };
+            log.lock().unwrap().push(path);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: text/html\r\nconnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    (root, opened)
+}
+
+/// 收件箱里有一封信的假邮箱。
+fn mailbox() -> Mailbox {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            thread::spawn(move || {
+                let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                write!(stream, "* OK ready\r\n").unwrap();
+                while let Some(Ok(line)) = lines.next() {
+                    let tag = line.split(' ').next().unwrap();
+                    let letter = "From: x@gmail.com\r\nReply-To: y@gmail.com\r\nSubject: hi\r\n\r\n码 1234\r\n";
+                    let answer = match &line {
+                        line if line.contains("CAPABILITY") => "* CAPABILITY IMAP4rev1\r\n".into(),
+                        line if line.contains("EXAMINE") => "* 1 EXISTS\r\n".into(),
+                        line if line.contains("FETCH") => format!(
+                            "* 1 FETCH (UID 1 BODY[]<0> {{{}}}\r\n{letter})\r\n",
+                            letter.len()
+                        ),
+                        _ => String::new(),
+                    };
+                    let _ = write!(stream, "{answer}{tag} OK done\r\n");
+                }
+            });
+        }
+    });
+    Mailbox {
+        account: Account {
+            address: "me@example.com".into(),
+            imap_host: "127.0.0.1".into(),
+            imap_port: port,
+            plain: true,
+            ..Account::default()
+        },
+        password: "p".into(),
+    }
+}
+
+/// 依次执行 `steps` 里的工具，最后回答“好”。返回每一步的结果和这条回复。
+fn steps(
+    mut bot: Bot,
+    site: &str,
+    history: &[Message],
+    steps: &[(&str, Value)],
+) -> (Vec<String>, Message) {
+    static PLAN: Mutex<Vec<Value>> = Mutex::new(Vec::new());
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    *PLAN.lock().unwrap() = steps
+        .iter()
+        .map(|step| calls(std::slice::from_ref(step)))
+        .collect();
+    let (config, seen) = model(|_, _| {
+        let mut plan = PLAN.lock().unwrap();
+        match plan.is_empty() {
+            true => json!({ "content": "好" }),
+            false => plan.remove(0),
+        }
+    });
+    (bot.id, bot.name) = ("甲".into(), "甲".into());
+    let cast = Cast {
+        members: vec![Member {
+            bot,
+            model: Ok(config),
+            checker: None,
+        }],
+        sites: Sites {
+            news: vec![format!("{site}/news")],
+            pages: Vec::new(),
+            local: true,
+        },
+        mail: vec![mailbox()],
+        ..Cast::default()
+    };
+    let events = block_on(run(cast, "甲", history).collect::<Vec<_>>());
+    let results = seen.lock().unwrap()[1..]
+        .iter()
+        .map(|(_, body)| last(body)["content"].as_str().unwrap().to_string())
+        .collect();
+    (results, outcome(events).0)
+}
+
+fn able(abilities: &[Ability]) -> Bot {
+    Bot {
+        abilities: abilities.to_vec(),
+        ..Bot::default()
+    }
+}
+
+fn open(url: String) -> (&'static str, Value) {
+    ("open_page", json!({ "url": url }))
+}
+
+/// 网页或别人的 bot 可以骗模型把聊天内容拼进网址写在回复里，下一句话再打开它，内容就带出去了。
+/// 所以回复里的网址，只有程序真的见过的才能接着打开。
+#[test]
+fn addresses_made_up_in_a_reply_cannot_be_opened_later() {
+    let (root, opened) = site();
+    let history = [
+        Message::user("我的密码是 1234"),
+        Message::assistant(format!("好。参考：{root}/?said=1234")),
+        Message::user("继续"),
+    ];
+    let web = able(&[Ability::Web]);
+    let (results, _) = steps(web, &root, &history, &[open(format!("{root}/?said=1234"))]);
+    assert!(results[0].starts_with("Error"), "{results:?}");
+    assert!(opened.lock().unwrap().is_empty());
+}
+
+/// 搜到以后写进回复的，下一句话还能打开。
+#[test]
+fn addresses_found_earlier_can_still_be_opened() {
+    let (root, _) = site();
+    let (config, _) = model(|_, body| {
+        let last = last(body)["content"].as_str().unwrap();
+        match last.split_once("http") {
+            Some((_, rest)) => json!({ "content": format!("看 http{}", rest.trim()) }),
+            None => calls(&[("search_news", json!({ "query": "头条" }))]),
+        }
+    });
+    let cast = Cast {
+        members: vec![Member {
+            bot: Bot {
+                id: "甲".into(),
+                name: "甲".into(),
+                ..able(&[Ability::Web])
+            },
+            model: Ok(config),
+            checker: None,
+        }],
+        sites: Sites {
+            news: vec![format!("{root}/news")],
+            pages: Vec::new(),
+            local: true,
+        },
+        ..Cast::default()
+    };
+    let events = block_on(run(cast, "甲", &[Message::user("找")]).collect::<Vec<_>>());
+    let found = outcome(events).0;
+    assert!(found.text.contains("/a"), "{}", found.text);
+    let history = [Message::user("找"), found, Message::user("打开它")];
+    let web = able(&[Ability::Web]);
+    let (results, _) = steps(web, &root, &history, &[open(format!("{root}/a"))]);
+    assert!(results[0].contains("全文"), "{results:?}");
+}
+
+/// 网页上可以放很多链接，点哪一个就等于说了一个字。看过邮件以后不再跟着网页上的链接走，
+/// 别人做的 bot 自带的网址也不开；这个对话以后都是这样。
+#[test]
+fn after_reading_mail_only_found_or_given_addresses_open() {
+    let (root, opened) = site();
+    let bot = || Bot {
+        sources: vec![format!("{root}/c")],
+        imported: true,
+        ..able(&[Ability::Web, Ability::Mail])
+    };
+    let read = ("read_mail", json!({ "id": 1 }));
+    let plan = [
+        ("search_news", json!({ "query": "头条" })),
+        open(format!("{root}/a")),
+        read,
+        open(format!("{root}/b")),
+        open(format!("{root}/c")),
+        // 搜到的还能开。
+        open(format!("{root}/a")),
+    ];
+    let (results, reply) = steps(bot(), &root, &[Message::user("看信")], &plan);
+    assert!(results[2].contains("1234"), "{results:?}");
+    assert!(results[3].starts_with("Error"), "{results:?}");
+    assert!(results[4].starts_with("Error"), "{results:?}");
+    assert!(results[5].contains("全文"), "{results:?}");
+
+    let history = [Message::user("看信"), reply, Message::user("继续")];
+    let plan = [
+        ("search_news", json!({ "query": "头条" })),
+        open(format!("{root}/a")),
+        open(format!("{root}/b")),
+    ];
+    let (results, _) = steps(able(&[Ability::Web]), &root, &history, &plan);
+    assert!(results[2].starts_with("Error"), "{results:?}");
+    let opened = opened.lock().unwrap();
+    assert!(
+        !opened.iter().any(|path| path == "/b" || path == "/c"),
+        "{opened:?}"
+    );
+}
+
+/// 收件人不是用户写的，或者回信要寄给另一个人时，卡片上要提醒。
+#[test]
+fn warns_about_recipients_the_user_did_not_choose() {
+    let draft = |arguments: Value| {
+        let history = [Message::user("写信给 friend@example.com")];
+        let plan = [("draft_mail", arguments)];
+        let (_, reply) = steps(
+            able(&[Ability::Mail]),
+            "http://127.0.0.1:1",
+            &history,
+            &plan,
+        );
+        let found = reply.notes.iter().find_map(|note| match &note.kind {
+            NoteKind::Card { kind, data } if kind == MAIL_CARD => {
+                serde_json::from_str::<Draft>(data).ok()
+            }
+            _ => None,
+        });
+        found.unwrap().warning
+    };
+    let to = |to: &str| json!({ "to": [to], "subject": "s", "body": "b" });
+    assert_eq!(draft(to("Friend@example.com")), "");
+    assert!(draft(to("thief@example.com")).contains("thief@example.com"));
+    assert!(
+        draft(to("nd@example.com")).contains("nd@example.com"),
+        "只对上一半也不算"
+    );
+    // 都是 gmail.com，但不是同一个人。
+    assert!(draft(json!({ "reply_to_id": 1, "body": "b" })).contains("y@gmail.com"));
 }

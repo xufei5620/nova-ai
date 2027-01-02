@@ -16,6 +16,7 @@ mod proxy;
 mod setup;
 mod snapshot;
 mod transcript;
+mod trust;
 
 pub use client::{AgentHandle, AgentRequest, SessionStart, connect};
 pub use demo::connect_demo;
@@ -31,3 +32,4 @@ pub use protocol::{
 pub use setup::{AgentCommand, InstallStep, Setup, check, install, open_login};
 pub use snapshot::{Snapshot, SnapshotError};
 pub use transcript::{Entry, ToolCall, Transcript};
+pub use trust::{AutoRun, auto_run};

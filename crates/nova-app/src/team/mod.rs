@@ -31,6 +31,8 @@ pub fn disk(host: &dyn AgentHost, id: &str, folder: PathBuf) -> Disk {
 struct MemberHost {
     inner: Arc<dyn AgentHost>,
     store: PathBuf,
+    /// 用户选的文件夹。成员在它的副本里工作，信任过它就不用每个成员再问。
+    folder: PathBuf,
 }
 
 impl AgentHost for MemberHost {
@@ -63,6 +65,10 @@ impl AgentHost for MemberHost {
 
     fn snapshots(&self) -> &Path {
         &self.store
+    }
+
+    fn trusted<'a>(&'a self, _: &'a Path) -> &'a Path {
+        &self.folder
     }
 
     fn snapshot(&self, session: &str, cwd: &Path) -> Snapshot {

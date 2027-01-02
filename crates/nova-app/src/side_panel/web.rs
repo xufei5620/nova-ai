@@ -339,8 +339,12 @@ mod windows {
                     cx.notify();
                 }
                 PageEvent::Arrived(url) => self.set_url(url, window, cx),
-                PageEvent::NewWindow(url) if allowed(&url) => self.open(url, window, cx),
-                PageEvent::NewWindow(_) => {}
+                // 新窗口由网页说了算，只能是网页，不能是本机或别人电脑上的文件。
+                PageEvent::NewWindow(url) => {
+                    if url.starts_with("http") && crate::links::openable(&url).is_some() {
+                        self.open(url, window, cx);
+                    }
+                }
             }
         }
 

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::links::SafeLinks as _;
 use futures_util::StreamExt as _;
 use gpui_kit::{
     assets::IconName,
@@ -483,7 +484,7 @@ impl Render for Updates {
             )))
             .child(hint(self.status_text()))
             .children(notes.map(|notes| {
-                div().text_sm().child(TextView::markdown("update-notes", notes))
+                div().text_sm().child(TextView::markdown("update-notes", notes).safe_links())
             }))
             .children(
                 self.problem

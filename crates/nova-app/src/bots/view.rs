@@ -603,6 +603,24 @@ impl BotsView {
                                     .children(abilities),
                             )
                         })
+                        .when(!bot.sources.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .child(tr("它固定会看的网址：", "Addresses it always reads:"))
+                                    .children(bot.sources.iter().map(|url| {
+                                        div()
+                                            .text_color(muted)
+                                            .child(SharedString::from(url.clone()))
+                                    })),
+                            )
+                        })
+                        .when(bot.check, |this| {
+                            this.child(div().text_sm().child(tr(
+                                "每次写完会再查一遍，多用一些额度。",
+                                "It checks every reply once more, which uses more credit.",
+                            )))
+                        })
                         .child(
                             div()
                                 .id(("import-text", index))

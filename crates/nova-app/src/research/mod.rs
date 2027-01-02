@@ -13,6 +13,7 @@ use std::{
     },
 };
 
+use crate::links::SafeLinks as _;
 use futures_util::StreamExt as _;
 use gpui_kit::{
     component::{
@@ -761,7 +762,7 @@ impl ResearchView {
             .child(
                 div()
                     .text_sm()
-                    .child(TextView::new(&done.receipt).selectable(true)),
+                    .child(TextView::new(&done.receipt).safe_links().selectable(true)),
             );
         div()
             .flex()
@@ -796,7 +797,11 @@ impl ResearchView {
                             .child(SharedString::from(saved))
                     })),
             )
-            .child(TextView::new(&done.explanation).selectable(true))
+            .child(
+                TextView::new(&done.explanation)
+                    .safe_links()
+                    .selectable(true),
+            )
     }
 
     fn render_checked(&self, checked: &Checked, cx: &mut Context<Self>) -> Div {
@@ -843,7 +848,7 @@ impl ResearchView {
                     .child(div().flex().flex_wrap().gap_2().children(packs)),
             )
             .child(div().font_semibold().child(SharedString::from(found)))
-            .child(TextView::new(&checked.shown).selectable(true))
+            .child(TextView::new(&checked.shown).safe_links().selectable(true))
     }
 }
 

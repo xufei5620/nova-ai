@@ -52,14 +52,19 @@ impl Default for Sites {
 /// 一条回复期间的上网。几个 bot 共用，一个搜到的另一个也能打开。
 pub struct Web {
     sites: Sites,
-    /// 用户写过的话，里面出现的网址可以打开。
+    /// 用户写过的话（小写），里面出现的网址可以打开。
     said: String,
     seen: Mutex<Seen>,
 }
 
 #[derive(Default)]
 struct Seen {
-    urls: HashSet<String>,
+    /// 搜到的，以及之前的回复里列出过的。
+    found: HashSet<String>,
+    /// 网页和订阅源里的链接。
+    linked: HashSet<String>,
+    /// 看过邮件这类私人内容。
+    private: bool,
     /// 打开过的长网页，接着看后面时不用再下载。
     pages: HashMap<String, (String, Vec<char>)>,
     visits: usize,
@@ -85,10 +90,32 @@ impl Web {
         }
     }
 
-    fn remember(&self, urls: impl IntoIterator<Item = String>) {
-        let mut seen = self.seen();
-        let urls = urls.into_iter().filter_map(|url| Url::parse(&url).ok());
-        seen.urls.extend(urls.map(|url| key(&url)));
+    /// 之前的回复里列出过的网址，可以接着打开。
+    pub fn remember(&self, urls: impl IntoIterator<Item = String>) {
+        self.seen().found.extend(keys(urls));
+    }
+
+    /// 从现在起不再跟着网页上的链接走。网页可以放一千个链接，点哪一个就等于把看到的私人内容
+    /// 说出去几个字。
+    pub fn keep_private(&self) {
+        self.seen().private = true;
+    }
+
+    pub fn is_private(&self) -> bool {
+        self.seen().private
+    }
+
+    /// `text` 里的网址，哪些是真的搜到或读到过的。别的可能是模型拼出来的。
+    pub fn cited(&self, text: &str) -> Vec<String> {
+        let text = text.to_lowercase();
+        let seen = self.seen();
+        let known = seen.found.union(&seen.linked);
+        let mut cited: Vec<_> = known
+            .filter(|known| Url::parse(known).is_ok_and(|url| mentions(&text, &bare(&url))))
+            .cloned()
+            .collect();
+        cited.sort();
+        cited
     }
 
     /// 能不能打开：用户写过，是这个 bot 的固定网站，或者刚才搜到、读到过。
@@ -96,7 +123,10 @@ impl Web {
         let key = key(url);
         let bare = bare(url);
         let seen = self.seen();
-        seen.urls.contains(&key)
+        seen.found.contains(&key)
+            || (!seen.private && seen.linked.contains(&key))
+            // 下载过的接着看后面，不会再去网站。
+            || seen.pages.contains_key(&key)
             || sources
                 .iter()
                 .filter_map(|source| address(source))
@@ -188,7 +218,7 @@ impl Web {
         // 解析大网页要一会儿，不占着网络线程。
         let read = tokio::task::spawn_blocking(move || read(&page)).await;
         let read = read.unwrap_or_else(|_| Err("the page could not be read".into()))?;
-        self.remember(read.links);
+        self.seen().linked.extend(keys(read.links));
         Ok((at, read.text.chars().collect()))
     }
 
@@ -204,6 +234,11 @@ fn address(text: &str) -> Option<Url> {
         true => Url::parse(text).ok(),
         false => Url::parse(&format!("https://{text}")).ok(),
     }
+}
+
+fn keys(urls: impl IntoIterator<Item = String>) -> impl Iterator<Item = String> {
+    let urls = urls.into_iter().filter_map(|url| Url::parse(&url).ok());
+    urls.map(|url| key(&url))
 }
 
 /// 比较两个网址是不是同一个。
