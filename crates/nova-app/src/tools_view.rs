@@ -777,6 +777,16 @@ impl ToolsView {
                             .text_color(cx.theme().muted_foreground)
                             .child(about(tool)),
                     )
+                    // 这一步由 Claude 自己做，Nova 看不到它成不成功，所以先说清楚。
+                    .children((ready && tool == Tool::ClaudeDesktop).then(|| {
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(tr(
+                                "登录后，Claude 会自己从国外官网再下载约 127 MB 的程序。如果 Claude 提示下载失败或打不开 Code，多半是连不上它的官网，请打开 VPN 再试。",
+                                "After you sign in, Claude downloads about 127 MB more from its own site. If it reports a failed download, it probably cannot reach that site; turn on a VPN and try again.",
+                            ))
+                    }))
                     .children(busy)
                     .children(row.problem.as_ref().map(|problem| {
                         div()
