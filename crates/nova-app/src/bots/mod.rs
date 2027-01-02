@@ -12,7 +12,8 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use futures_util::StreamExt as _;
 use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
 use nova_bots::{
-    Bot, Draft, NOVA, draft_prompt, improve_prompt, parse_draft, presets, unique_name,
+    Bot, Draft, NOVA, draft_prompt, improve_prompt, parse_draft, parse_improved, presets,
+    unique_name,
 };
 use nova_core::{Backend, Message, SessionEvent, tr};
 use nova_store::Store;
@@ -204,7 +205,11 @@ pub async fn draft(
             _ => {}
         }
     }
-    parse_draft(&text).ok_or_else(|| {
+    let parsed = match bot {
+        Some(_) => parse_improved(&text),
+        None => parse_draft(&text),
+    };
+    parsed.ok_or_else(|| {
         tr(
             "没能自动整理出做法。你可以在下面自己写，或者返回再试一次。",
             "The steps could not be written automatically. Write them below, or go back and try again.",
