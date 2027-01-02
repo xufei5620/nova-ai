@@ -129,23 +129,7 @@ pub fn place_picker(
         .dropdown_caret(true)
         .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
             let mut menu = menu.scrollable(true).max_h(px(360.));
-            let projects = projects(cx);
-            let any = !projects.is_empty();
-            for project in projects {
-                let hint = if is_folder(&project) {
-                    project.key.clone()
-                } else {
-                    String::new()
-                };
-                let (choose, chosen) = (choose.clone(), project.clone());
-                let checked = current.as_ref().is_some_and(|now| now.key == project.key);
-                menu = menu.item(menu_item(project.name, hint).checked(checked).on_click(
-                    move |_, window, cx| choose(PlaceChoice::Project(chosen.clone()), window, cx),
-                ));
-            }
-            if any {
-                menu = menu.separator();
-            }
+            // 放在最上面：项目多的时候，放在底下要翻到头才看得到。
             let pick = choose.clone();
             menu = menu.item(
                 PopupMenuItem::new(tr("选择文件夹…", "Choose a folder…"))
@@ -159,6 +143,22 @@ pub fn place_picker(
                         .icon(IconName::Close)
                         .on_click(move |_, window, cx| clear(PlaceChoice::Nowhere, window, cx)),
                 );
+            }
+            let projects = projects(cx);
+            if !projects.is_empty() {
+                menu = menu.separator();
+            }
+            for project in projects {
+                let hint = if is_folder(&project) {
+                    project.key.clone()
+                } else {
+                    String::new()
+                };
+                let (choose, chosen) = (choose.clone(), project.clone());
+                let checked = current.as_ref().is_some_and(|now| now.key == project.key);
+                menu = menu.item(menu_item(project.name, hint).checked(checked).on_click(
+                    move |_, window, cx| choose(PlaceChoice::Project(chosen.clone()), window, cx),
+                ));
             }
             menu
         })
