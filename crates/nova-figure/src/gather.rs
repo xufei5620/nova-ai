@@ -207,7 +207,9 @@ pub fn gather(table: &Table, spec: &ChartSpec) -> Result<Option<Gathered>, Chart
             error.push(has.copied().flatten().map(|_| name));
         }
     }
-    if let Some(combine) = spec.combine {
+    // 每处都只有一行时其实没有合并，不用说。
+    let merged = counting || cells.values().any(|cell| cell.values.len() > 1);
+    if let Some(combine) = spec.combine.filter(|_| merged) {
         let text = match combine {
             Combine::Sum => tr(
                 "“{x}”相同的几行已相加",

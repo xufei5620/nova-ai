@@ -13,12 +13,13 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Figure, Table,
     gather::gather,
+    pie::draw_pie,
     svg::{DATA, escape},
     table::{is_missing, number},
 };
 
-const WIDTH: f64 = 1200.;
-const HEIGHT: f64 = 760.;
+pub const WIDTH: f64 = 1200.;
+pub const HEIGHT: f64 = 760.;
 const MARGIN: f64 = 40.;
 const TICK_FONT: f64 = 20.;
 const LABEL_FONT: f64 = 22.;
@@ -27,11 +28,11 @@ const MAX_POINTS: usize = 3000;
 /// 类别名太长时截短，完整的在注释里。
 const MAX_LABEL: usize = 14;
 
-const INK: &str = "#191919";
-const QUIET: &str = "#666666";
+pub const INK: &str = "#191919";
+pub const QUIET: &str = "#666666";
 const GRID: &str = "#e5e5e5";
 /// 相邻两种颜色对色觉障碍的人也能分清，顺序不能变。
-const COLORS: [&str; 8] = [
+pub const COLORS: [&str; 8] = [
     "#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647",
 ];
 
@@ -41,6 +42,8 @@ pub enum ChartKind {
     Bar,
     Line,
     Scatter,
+    /// 各部分占总数的多少。
+    Pie,
 }
 
 /// 一个位置上有好几行时怎么合成一个数。
@@ -59,24 +62,49 @@ pub enum Combine {
 pub struct ChartSpec {
     pub kind: ChartKind,
     pub x: String,
+    #[serde(deserialize_with = "one_or_many")]
     pub y: Vec<String>,
     /// 和 `y` 一一对应的误差列，画成误差线。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub error: Vec<Option<String>>,
     /// 按这一列的内容分成几组，每组一条线或一种颜色。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub series: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub combine: Option<Combine>,
     /// 只用这些列是这些内容的行。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub only: BTreeMap<String, Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub x_label: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub y_label: String,
+}
+
+/// 模型常把用不到的写成 null。
+fn or_default<'de, D, T>(from: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(from)?.unwrap_or_default())
+}
+
+/// 只有一列时，模型有时不写方括号。
+fn one_or_many<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Names {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match Option::deserialize(from)? {
+        None => Vec::new(),
+        Some(Names::One(name)) => vec![name],
+        Some(Names::Many(names)) => names,
+    })
 }
 
 impl ChartSpec {
@@ -130,6 +158,10 @@ pub enum ChartError {
     TooManyGroups(String),
     /// 分组时只能画一列数。
     OneValue,
+    /// 饼图只能画一列数。
+    OnePie,
+    /// 有负数，或加起来是零，算不出占比。
+    NoShare,
     /// 按条件挑不出任何一行。
     NoRows,
 }
@@ -177,6 +209,14 @@ impl fmt::Display for ChartError {
                 "分组画的时候只能选一个数值列",
                 "Choose one value column when splitting into groups",
             )),
+            Self::OnePie => f.write_str(tr(
+                "饼图只能选一个数值列",
+                "A pie chart needs exactly one value column",
+            )),
+            Self::NoShare => f.write_str(tr(
+                "有负数或全是零，算不出各占多少，请改画柱状图",
+                "Shares cannot be worked out with negative or all-zero values. Use a bar chart",
+            )),
             Self::NoRows => f.write_str(tr("表格里没有符合条件的行", "No rows in the table match")),
         }
     }
@@ -210,17 +250,30 @@ struct Series<'a> {
 }
 
 pub fn draw_chart(table: &Table, spec: &ChartSpec) -> Result<Chart, ChartError> {
-    match gather(table, spec)? {
-        Some(gathered) => {
-            let chart = draw_plain(&gathered.table, &gathered.spec)?;
-            Ok(Chart {
-                missing: gathered.missing.unwrap_or(chart.missing),
-                note: Some(gathered.note),
-                ..chart
-            })
-        }
-        None => draw_plain(table, spec),
-    }
+    let pie = spec.kind == ChartKind::Pie;
+    let draw = if pie { draw_pie } else { draw_plain };
+    // 饼图看的是各占多少，同名的几行加在一起才对。
+    let whole = pie.then(|| ChartSpec {
+        series: None,
+        combine: spec.combine.or(Some(Combine::Sum)),
+        ..spec.clone()
+    });
+    let spec = whole.as_ref().unwrap_or(spec);
+    let Some(gathered) = gather(table, spec)? else {
+        return draw(table, spec);
+    };
+    let chart = draw(&gathered.table, &gathered.spec)?;
+    let notes = [Some(gathered.note), chart.note];
+    let notes: Vec<_> = notes
+        .into_iter()
+        .flatten()
+        .filter(|n| !n.is_empty())
+        .collect();
+    Ok(Chart {
+        missing: gathered.missing.unwrap_or(chart.missing),
+        note: (!notes.is_empty()).then(|| notes.join(tr("；", "; "))),
+        ..chart
+    })
 }
 
 /// 每个位置正好对应表格里的一格。
@@ -400,14 +453,14 @@ fn text_width(text: &str, size: f64) -> f64 {
     units * size
 }
 
-fn shorten(text: &str) -> String {
+pub fn shorten(text: &str) -> String {
     match text.chars().count() > MAX_LABEL {
         true => text.chars().take(MAX_LABEL - 1).chain(['…']).collect(),
         false => text.into(),
     }
 }
 
-fn escaped(text: &str) -> String {
+pub fn escaped(text: &str) -> String {
     let mut out = String::new();
     escape(text, &mut out);
     out
@@ -588,7 +641,7 @@ impl<'a> Plot<'a> {
                 }
                 self.draw_points(&series);
             }
-            ChartKind::Scatter => self.draw_points(&series),
+            ChartKind::Scatter | ChartKind::Pie => self.draw_points(&series),
         }
     }
 
@@ -856,7 +909,7 @@ impl<'a> Plot<'a> {
     }
 }
 
-fn label(x: f64, y: f64, anchor: &str, color: &str, size: f64, text: &str) -> String {
+pub fn label(x: f64, y: f64, anchor: &str, color: &str, size: f64, text: &str) -> String {
     format!(
         "<text x=\"{x:.1}\" y=\"{y:.1}\" font-family=\"sans-serif\" font-size=\"{size}\" \
          text-anchor=\"{anchor}\" fill=\"{color}\">{}</text>",

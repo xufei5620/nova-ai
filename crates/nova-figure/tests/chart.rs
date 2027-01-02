@@ -92,9 +92,38 @@ fn combines_rows_of_a_long_table() {
     assert_eq!(chart.missing, 0);
 
     // 模型没写或写成空的都算没有。
-    let json = r#"{"kind":"bar","x":"月份","y":["金额"],"series":null,"combine":"mean","only":{}}"#;
+    let json = r#"{"kind":"bar","x":"月份","y":"金额","error":null,"series":null,"combine":"mean","only":null,"title":null}"#;
     let read: ChartSpec = serde_json::from_str(json).unwrap();
     assert_eq!(read.combine, Some(Combine::Average));
+}
+
+#[test]
+fn pies_show_shares_worked_out_by_the_program() {
+    let sales = table("门店,金额\n甲,10\n乙,20\n甲,10\n丙,\n");
+    let wanted = spec(ChartKind::Pie, "门店", &["金额"]);
+    let (chart, _) = draw(&sales, &wanted);
+    let parts = chart.figure.parts();
+    let noted: Vec<_> = parts.iter().map(|part| part.note.as_str()).collect();
+    for note in [
+        "金额: 20, 50.0%（表格第 3 行）",
+        "金额: 20, 50.0%（表格里 2 行相加）",
+    ] {
+        assert!(noted.contains(&note), "{note} {noted:?}");
+    }
+    assert_eq!(chart.missing, 1);
+
+    // 太多小块合成一块，并且说出来。
+    let rows: String = (1..=12).map(|n| format!("店{n},{n}\n")).collect();
+    let (chart, _) = draw(&table(&format!("门店,金额\n{rows}")), &wanted);
+    assert!(chart.note.unwrap().contains("5 项"));
+
+    let (chart, _) = draw(&table("门店,金额\n甲,3\n"), &wanted);
+    assert_eq!(chart.note, None);
+    let losses = table("门店,金额\n甲,3\n乙,-1\n");
+    assert_eq!(
+        draw_chart(&losses, &wanted).unwrap_err(),
+        ChartError::NoShare
+    );
 }
 
 #[test]

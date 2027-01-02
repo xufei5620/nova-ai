@@ -878,7 +878,8 @@ impl ChatView {
         figures::has_code(&message.text).then(|| {
             let text = message.text.clone();
             let sheets = figures::sheets(self.session.messages());
-            cx.background_spawn(async move { figures::finish(&text, &sheets) })
+            let typed = figures::typed(self.session.messages());
+            cx.background_spawn(async move { figures::finish(&text, &sheets, &typed) })
         })
     }
 

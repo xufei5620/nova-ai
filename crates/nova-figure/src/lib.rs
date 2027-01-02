@@ -10,6 +10,7 @@ mod css;
 mod figure;
 mod gather;
 mod moving;
+mod pie;
 mod render;
 mod svg;
 mod table;

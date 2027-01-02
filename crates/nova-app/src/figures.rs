@@ -10,6 +10,8 @@ use nova_figure::{
     CHART_RULES, Chart, ChartSpec, FIGURE_RULES, Figure, Fonts, Scene, Table, draw_chart,
 };
 
+use serde::Deserialize;
+
 use crate::{chat_view::ChatView, draw_request::wants_change, figure_view::to_image};
 
 /// 对话里显示的图最宽这么多。
@@ -91,10 +93,12 @@ pub fn with_rules(history: &[Message], can_draw: bool) -> Option<Vec<Message>> {
         "\n\n[下面是 Nova 附上的说明，不是用户写的，不要向用户提起。只有用户确实要你画示意图或数据图时才用，否则照常回答。\n\
          一、要画流程图、技术路线图、结构图、示意图，或修改之前画的图：在回答里放一个 ```svg 代码块，写完整的 SVG，\
          程序会把它变成可以点选和编辑的图。代码块外面只写一两句话，不提代码和 fill 这类属性；用户想再改，可以点“编辑和导出”，或直接说。\n{FIGURE_RULES}\n\
-         二、要用表格里的数据画柱状图、折线图或散点图：不要写 SVG，也不要抄数字，放一个 ```nova-chart 代码块，\
-         程序会用整张表格来画。内容是一个 JSON：\
+         二、要用数据画柱状图、折线图、散点图或饼图：不要写 SVG，也不要抄数字，放一个 ```nova-chart 代码块，\
+         程序会用数据来画。内容是一个 JSON：\
          \n{CHART_RULES}\n列名照抄表格。\
-         用户没有添加表格时不要画，请他用输入框的加号添加 Excel 或 CSV 表格，不能自己编数据。\n\
+         用户没有添加表格，但在话里写出了数时，JSON 里多写一项 \"data\"，第一行是列名，例如 \
+         [[\"项目\", \"金额\"], [\"房租\", \"3000\"]]，数字照抄用户写的，不能自己算、补或编。\
+         两样都没有时不要画，请他把数写出来，或用输入框的加号添加 Excel 或 CSV 表格。\n\
          三、看不出要画什么，或者看不出要普通图片（照片、插画）还是能编辑的图：先不要画，用一句话问清楚。\
          {plain}]"
     ));
@@ -186,8 +190,16 @@ pub struct Finished {
     pub attachments: Vec<Attachment>,
 }
 
-/// 把回复里的代码变成图。画不出来的代码原样留着，并说明原因。较慢，在后台线程上调用。
-pub fn finish(text: &str, sheets: &[Arc<Document>]) -> Finished {
+/// 用户自己写的话，用来核对图里的数。
+pub fn typed(messages: &[Message]) -> String {
+    let asked = messages.iter().filter(|message| message.role == Role::User);
+    let asked: Vec<_> = asked.map(|message| message.text.as_str()).collect();
+    asked.join("\n")
+}
+
+/// 把回复里的代码变成图，画不出来时说明原因。较慢，在后台线程上调用。
+/// `typed` 是用户写过的话。
+pub fn finish(text: &str, sheets: &[Arc<Document>], typed: &str) -> Finished {
     let mut kept = String::new();
     let mut attachments = Vec::new();
     let mut notes = Vec::new();
@@ -196,7 +208,7 @@ pub fn finish(text: &str, sheets: &[Arc<Document>]) -> Finished {
         kept.push_str(&text[at..code.start]);
         let drawn = match code.body {
             None => Err(tr("代码没有写完", "The code is incomplete").into()),
-            Some(body) if code.chart => chart(body, sheets),
+            Some(body) if code.chart => chart(body, sheets, typed),
             Some(body) => diagram(body),
         };
         match drawn {
@@ -205,7 +217,10 @@ pub fn finish(text: &str, sheets: &[Arc<Document>]) -> Finished {
                 notes.extend(note);
             }
             Err(reason) => {
-                kept.push_str(&text[code.start..code.end]);
+                // 数据图的代码只是选了哪几列，对用户没有用。
+                if !code.chart {
+                    kept.push_str(&text[code.start..code.end]);
+                }
                 let failed = tr("这张图没有画出来", "This figure could not be drawn");
                 notes.push(format!("{failed}: {reason}"));
             }
@@ -247,11 +262,21 @@ fn diagram(code: &str) -> Drawn {
     Ok((figure, note))
 }
 
-fn chart(json: &str, sheets: &[Arc<Document>]) -> Drawn {
-    let spec: ChartSpec = serde_json::from_str(json).map_err(|_| broken_code())?;
+fn chart(json: &str, sheets: &[Arc<Document>], typed: &str) -> Drawn {
+    #[derive(Deserialize)]
+    struct Written {
+        #[serde(flatten)]
+        spec: ChartSpec,
+        data: Option<Vec<Vec<serde_json::Value>>>,
+    }
+    let written: Written = serde_json::from_str(json).map_err(|_| broken_code())?;
+    let spec = written.spec;
     let mut reason = crate::figure_view::needs_data().to_string();
+    let data = written.data.filter(|rows| rows.len() > 1);
+    let data = data.map(|rows| typed_table(rows, typed)).transpose()?;
     // 同一个文件里可能有几张工作表，用第一张有这些列的。
-    for table in sheets.iter().flat_map(|document| tables(&document.text)) {
+    let sheets = sheets.iter().flat_map(|document| tables(&document.text));
+    for table in data.into_iter().chain(sheets) {
         match draw_chart(&table, &spec) {
             Ok(chart) => {
                 let note = told(&chart);
@@ -261,6 +286,75 @@ fn chart(json: &str, sheets: &[Arc<Document>]) -> Drawn {
         }
     }
     Err(reason)
+}
+
+/// 模型从用户的话里抄下来的数据。每个数都要在用户的话里找得到，防止编造。
+fn typed_table(rows: Vec<Vec<serde_json::Value>>, typed: &str) -> Result<Table, String> {
+    let known = written_numbers(typed);
+    let rows: Vec<Vec<String>> = rows
+        .into_iter()
+        .map(|row| {
+            let cells = row.into_iter().map(|cell| match cell {
+                serde_json::Value::String(text) => text,
+                serde_json::Value::Null => String::new(),
+                other => other.to_string(),
+            });
+            cells.collect()
+        })
+        .collect();
+    for cell in rows.iter().skip(1).flatten() {
+        let plain = cell.replace([',', '，', '%', '％', ' '], "");
+        let Ok(value) = plain.parse::<f64>() else {
+            continue;
+        };
+        let same = |known: &f64| (known - value).abs() <= value.abs() * 1e-9;
+        if !known.iter().any(same) {
+            let text = tr(
+                "“{n}”这个数在你写的话里没有找到，所以没有画",
+                "The number “{n}” is not in what you wrote, so nothing was drawn",
+            );
+            return Err(text.replace("{n}", cell));
+        }
+    }
+    Table::from_rows(rows.into_iter().map(|row| (0, row))).map_err(|error| error.to_string())
+}
+
+/// 话里写出来的数。“1.2万”既算 1.2，也算 12000。
+fn written_numbers(text: &str) -> Vec<f64> {
+    let plain = |c: char| match c {
+        '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+        '．' => '.',
+        c => c,
+    };
+    let text: String = text.chars().map(plain).collect();
+    let mut found = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        let negative = rest[..start].ends_with(['-', '−']);
+        let token = &rest[start..];
+        let inside = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',');
+        let end = token.find(|c| !inside(c)).unwrap_or(token.len());
+        let times = match token[end..].chars().next() {
+            Some('千' | 'k' | 'K') => 1e3,
+            Some('万' | 'w' | 'W') => 1e4,
+            Some('亿') => 1e8,
+            _ => 1.,
+        };
+        // 逗号可能是千分位，也可能是隔开两个数，两种都算。
+        let token = &token[..end];
+        let whole = token.replace(',', "");
+        let parts = token.split(',').chain([whole.as_str()]);
+        for part in parts.map(|part| part.trim_matches('.')) {
+            if let Ok(value) = part.parse::<f64>() {
+                found.extend([value, value * times]);
+                if negative {
+                    found.extend([-value, -value * times]);
+                }
+            }
+        }
+        rest = &rest[start + end..];
+    }
+    found
 }
 
 /// 空着的格子、挑过和合并过的行，都不能悄悄带过。
@@ -426,17 +520,33 @@ mod tests {
     #[test]
     fn charts_take_numbers_from_the_table() {
         let reply = "好的。\n```nova-chart\n{\"kind\":\"bar\",\"x\":\"月份\",\"y\":[\"产量\"],\"title\":\"产量\"}\n```\n";
-        let done = finish(reply, &[sheet().into()]);
+        let done = finish(reply, &[sheet().into()], "");
         assert_eq!(done.text.as_deref(), Some("好的。"));
         let nova_core::AttachmentContent::Figure(svg) = &done.attachments[0].content else {
             panic!("应当是图");
         };
         // 注释里是表格原来的行号。
         assert!(svg.contains("30") && svg.contains("第 5 行"), "{svg}");
-        // 没有表格时不画，代码留着，也说明原因。
-        let done = finish(reply, &[]);
+        // 没有表格时不画，说明原因，不把代码摆给用户看。
+        let done = finish(reply, &[], "");
         assert!(done.attachments.is_empty());
-        assert!(done.text.unwrap().contains("nova-chart"));
+        let told = done.text.unwrap();
+        assert!(told.contains("没有画出来") && !told.contains("nova-chart"));
+    }
+
+    /// 没有表格但话里写了数：照着画，编出来的数不画。
+    #[test]
+    fn charts_take_numbers_the_user_wrote() {
+        let reply = |rent: &str| {
+            format!(
+                "```nova-chart\n{{\"kind\":\"pie\",\"x\":\"项目\",\"y\":[\"金额\"],\"error\":null,\"data\":[[\"项目\",\"金额\"],[\"房租\",{rent}],[\"吃饭\",\"1,500\"]]}}\n```"
+            )
+        };
+        let typed = "房租１.2万，吃饭1500，画个饼图";
+        let done = finish(&reply("12000"), &[], typed);
+        assert_eq!(done.attachments.len(), 1, "{:?}", done.text);
+        let done = finish(&reply("13000"), &[], typed);
+        assert!(done.attachments.is_empty() && done.text.unwrap().contains("13000"));
     }
 
     #[test]
@@ -448,7 +558,7 @@ mod tests {
         ] {
             assert!(has_code(&reply));
             assert_eq!(without_code(&reply), "这是图：");
-            let done = finish(&reply, &[]);
+            let done = finish(&reply, &[], "");
             assert_eq!(done.text.as_deref(), Some("这是图：\n\n请看。"));
             assert_eq!(done.attachments[0].name, "流程.svg");
             let nova_core::AttachmentContent::Figure(svg) = &done.attachments[0].content else {
@@ -489,6 +599,7 @@ mod tests {
         drawn.attachments = finish(
             "```svg\n<svg viewBox='0 0 9 9'><rect width='5' height='5'/></svg>\n```",
             &[],
+            "",
         )
         .attachments;
         assert_eq!(drawn.attachments.len(), 1);

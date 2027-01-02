@@ -163,7 +163,11 @@ impl Table {
     }
 }
 
+/// 用户直接在话里写的数据没有行号，记作 0。
 pub(crate) fn line(number: u64) -> String {
+    if number == 0 {
+        return tr("你写的数", "from your message").into();
+    }
     tr("表格第 {n} 行", "line {n} of the table").replace("{n}", &number.to_string())
 }
 
