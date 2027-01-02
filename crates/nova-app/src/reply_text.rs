@@ -2,6 +2,8 @@
 //!
 //! Markdown 允许夹带 HTML，渲染时会把不认识的标签丢掉：模型直接输出一个网页，
 //! 界面上就什么都看不到。这里把网页代码放进代码块，其他标签按原样显示。
+//!
+//! Markdown 还会把单独的换行当成空格，诗和地址会挤成一段。这里让它们照原样换行。
 
 use std::borrow::Cow;
 
@@ -57,9 +59,9 @@ const CODE_BLOCKS: [&str; 27] = [
 /// 没有结束标签的标签。
 const VOID: [&str; 3] = ["input", "link", "meta"];
 
-/// 供 Markdown 渲染的文字。没有需要处理的标签时原样返回。
+/// 供 Markdown 渲染的文字。没有需要处理的地方时原样返回。
 pub fn shown(text: &str) -> Cow<'_, str> {
-    if !text.contains('<') {
+    if !text.contains(['<', '\n']) {
         return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len() + 64);
@@ -275,16 +277,28 @@ fn push_code(out: &mut String, code: &str) {
     out.push_str("\n\n");
 }
 
-/// 普通文字：行内代码不动，渲染器不认识的标签加上反斜杠，按原样显示。
+/// 普通文字：行内代码不动，渲染器不认识的标签加上反斜杠，按原样显示，段落里的换行留着。
 fn push_prose(out: &mut String, text: &str) {
     let mut rest = text;
-    while let Some(at) = rest.find(['`', '<', '\\']) {
+    while let Some(at) = rest.find(['`', '<', '\\', '\n']) {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
         let len = match rest.as_bytes()[0] {
             b'`' => {
                 let run = rest.bytes().take_while(|b| *b == b'`').count();
                 run + code_span(&rest[run..], run).unwrap_or(0)
+            }
+            b'\n' => {
+                // 行尾两个空格就是换行。表格的行本来就分开。
+                let line = out.rsplit('\n').next().unwrap_or_default();
+                let broken = line.trim().is_empty()
+                    || line.trim_start().starts_with('|')
+                    || line.ends_with("  ")
+                    || line.ends_with('\\');
+                if !broken && !rest[1..].trim_start().is_empty() {
+                    out.push_str("  ");
+                }
+                1
             }
             b'\\' => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
             _ => {
@@ -358,6 +372,24 @@ mod tests {
             shown("<div><div></div>\n</div>\n<script>1</script>\n完"),
             "```html\n<div><div></div>\n</div>\n<script>1</script>\n```\n\n完"
         );
+    }
+
+    #[test]
+    fn keeps_line_breaks_in_paragraphs() {
+        assert_eq!(
+            shown("# 诗\n\n一行，\n二行。\n\n后面"),
+            "# 诗\n\n一行，  \n二行。\n\n后面"
+        );
+        assert_eq!(shown("- 一\n  续\n- 二"), "- 一  \n  续\n- 二");
+        for text in [
+            "| a | b |\n|---|---|\n| 1 | 2 |",
+            "```\na\nb\n```",
+            "- 一\n- 二\n",
+            "一  \n二",
+            "一\\\n二",
+        ] {
+            assert_eq!(shown(text), text);
+        }
     }
 
     #[test]
