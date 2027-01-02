@@ -2123,8 +2123,7 @@ impl AgentView {
         let empty = self.input.read(cx).value().trim().is_empty() && self.attached.is_empty();
         if self.running {
             right.push(
-                stop_button("stop-agent")
-                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                stop_button("stop-agent", cx.listener(|this, _, _, cx| this.stop(cx)))
                     .into_any_element(),
             );
         }

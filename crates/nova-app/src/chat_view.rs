@@ -1796,7 +1796,7 @@ impl Render for ChatView {
             && self.attachments.is_empty()
             && self.reading.is_empty();
         let action = if streaming {
-            stop_button("stop").on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+            stop_button("stop", cx.listener(|this, _, _, cx| this.stop(cx)))
         } else {
             send_button("send")
                 .disabled(empty || self.send_when_read.is_some())

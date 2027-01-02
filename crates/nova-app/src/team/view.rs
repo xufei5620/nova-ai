@@ -1391,7 +1391,7 @@ impl TeamView {
             .into_any_element()
         });
         let action = if self.is_running() {
-            stop_button("stop-team").on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+            stop_button("stop-team", cx.listener(|this, _, _, cx| this.stop(cx)))
         } else {
             send_button("send-team")
                 .disabled(!self.can_send(cx))

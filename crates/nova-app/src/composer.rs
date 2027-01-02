@@ -236,9 +236,17 @@ pub fn send_button(id: &'static str) -> Button {
         ))
 }
 
-/// 输入框里的停止按钮。
-pub fn stop_button(id: &'static str) -> Button {
+/// 输入框里的停止按钮，出现在发送按钮原来的位置。双击发送时，第二下不算要停止。
+pub fn stop_button(
+    id: &'static str,
+    stop: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
     Button::new(id)
+        .on_click(move |event, window, cx| {
+            if event.click_count() < 2 {
+                stop(event, window, cx);
+            }
+        })
         .small()
         .icon(Icon::new(gpui_kit::assets::IconName::Square))
         .tooltip(tr("停止", "Stop"))
