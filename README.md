@@ -7,8 +7,11 @@
 - 连接 DeepSeek、OpenAI、Anthropic 和其他 OpenAI 兼容接口，随时切换。
 - 填好密钥后自动列出它可以使用的聊天模型，查不到时可以手动填写。
 - 流式回复、停止、重新生成、编辑后重发，可以展开思考过程。
-- 添加图片和文本文件：点“+”选择、拖进窗口，或直接粘贴截图。
-- 让 Claude Code 或 Codex 在选定的文件夹里干活：默认每次改文件、运行命令前都要你批准，改动可以按文件查看、撤销、逐行批注。
+- 画图：在输入框点“画图”，按文字描述生成图片，可以选模型和形状，保存或复制图片。需要接口提供画图模型。
+- 添加图片、文本、PDF、Word、Excel 和 PPT 文件：点“+”选择、拖进窗口，或直接粘贴截图。文档在本机读出文字，不需要安装 Office；扫描件和图片里的字也在本机识别（纯 Rust，不联网），哪个模型都能用。
+- 长文件整份读完：模型按问题在全文里查找、翻页，表格由本机对全部行筛选和计算。旧版 `.doc`、`.ppt` 还不能读。
+- 让 Claude Code、Codex、Grok Build 或 DeepSeek 在选定的文件夹里干活：默认每次改文件、运行命令前都要你批准，改动可以按文件查看、撤销、逐行批注。
+- 右侧栏不分是哪家 AI，样子都一样：进度、改动、文件、终端、网页，还有不打断主对话的侧边聊天。网页在 Windows 上用系统自带的 WebView2 显示。
 - 会话保存在本机，可以搜索、重命名和删除。
 - 明暗主题，中文和英文界面。
 - 自动更新：后台下载，重启后生效；可以选正式版或测试版。
@@ -24,12 +27,15 @@ cargo run --release -p nova-app
 
 首次启动会打开设置页，填写 API 密钥后即可使用。设置环境变量 `NOVA_DEMO=1` 可以改用本地的演示内容，不联网。
 
-### Claude Code 和 Codex
+### Claude Code、Codex、Grok Build 和 DeepSeek
 
-在输入框左下角的“聊天”里改选 Claude Code 或 Codex，再选工作文件夹。
+在输入框左下角的“聊天”里改选 Claude Code、Codex、Grok Build 或 DeepSeek，再选工作文件夹。
 
 - 不需要自己准备 Node.js 和 Git。第一次使用时点一下下载，应用会从 npm 下载官方的 [ACP](https://agentclientprotocol.com/) 适配器；电脑上没有合适的 Node.js 时，也会从官网下载一份放在自己的文件夹里。
 - 电脑上已有够新的 Claude Code 或 Codex 命令行程序时直接使用，否则一起下载。使用你自己的账号登录，应用不经手登录信息。
+- Grok Build 用官方程序包 `@xai-official/grok-*`，单独放在 Nova 的文件夹里，不动你自己装的 Grok；登录状态两边共用。
+- DeepSeek 用官方的 DeepSeek Harness（`@deepseek-ai/dsh`，预发布版，约 390 MB）。它没有登录，用你在设置里为 DeepSeek 填的密钥；它在只读沙箱里工作，要改动时先申请。
+- 这两个工具没有权限方式的选项，由 Nova 代管。就算你在它们或 Claude Code 自己的设置里打开过自动放行，在 Nova 里默认仍然每次都问。
 - 模型、思考强度和审批方式在输入框底部，随时可以换。“+”里有文件、计划模式、目标、技能和命令，内容以它们实际提供的为准。
 - 工作期间可以继续补充要求。中途换另一家时会开一个新会话，把之前的要求和结果放进输入框，由你看过再发。
 - 改动可以逐个文件查看和撤销。文件夹不必是 Git 仓库，已有的仓库也不会被改动。
@@ -43,17 +49,21 @@ Linux 上编译还需要 OpenSSL、xkbcommon、Wayland 和 XCB 的开发包。
 
 ```powershell
 dotnet tool install -g vpk --version 1.2.161
-installer\pack.ps1 -Version 0.2.0-alpha.1 -Channel beta
+installer\pack.ps1 -Version 0.3.0-alpha.1 -Channel beta
 ```
 
 每次推送后，GitHub Actions 也会生成安装包 `nova-ai-setup`，并真实地试一遍安装、从 0.1 换过来、更新、更新失败和卸载（`installer/test.ps1`）。安装包没有数字签名，Windows 会提示发布者未知。卸载不会删除会话和密钥。
 
+第一次公开发布是 0.3.0。之后不管功能大小，都只加最后一位：0.3.1、0.3.2……还没公开发布时不涨版本号，每次推送生成的安装包用 `-alpha.` 后面的编号区分先后。
+
 发布新版本：
 
 1. 改 `Cargo.toml` 里的 `version` 和 `RELEASE_NOTES.md`。有必须更新的问题时，再把 `installer/min-version.txt` 改成最低可用版本。
-2. 推送标签。`v0.2.0-beta.1` 发给测试版用户，`v0.2.0` 发给所有人。
+2. 推送标签。`v0.3.0-beta.1` 发给测试版用户，`v0.3.0` 发给所有人。
 
 GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时读的，不要删除。测试更新时，可以用环境变量 `NOVA_UPDATE_URL` 换成本地服务器。
+
+设了仓库变量 `NOVA_UPDATE_PUBLIC_KEY` 后，发布时还会把文件复制到 Cloudflare R2 和腾讯云 COS（`.github/mirror.sh`），没设某一家的桶就跳过它。程序依次试 R2、COS 和 GitHub。两个镜像上的更新清单带 Ed25519 签名，程序核对不过就换下一处。复制失败时，单独重跑 `mirror` 里失败的那一项。
 
 ## 数据
 
@@ -65,9 +75,12 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 ## 结构
 
 - `crates/nova-core`：会话状态和后端接口，不依赖界面。
-- `crates/nova-providers`：模型接口。
-- `crates/nova-agents`：连接 Claude Code 和 Codex，记录文件快照。
-- `crates/nova-harness`：试验中的 Nova 执行器，目前只有“看懂一篇论文”的命令行试用，界面还没有用到。
+- `crates/nova-documents`：读出 PDF、Office、CSV 和长文本里的文字。
+- `crates/nova-ocr`：识别图片里的文字，模型来源见 `crates/nova-ocr/models/README.md`。
+- `crates/nova-providers`：模型接口，以及模型查文件、算表格用的工具。
+- `crates/nova-agents`：连接 Claude Code、Codex、Grok Build 和 DeepSeek，记录文件快照。
+- `crates/nova-harness`：试验中的 Nova 执行器，第一个功能是“看懂一篇论文”。
+- `crates/nova-research`：科研和论文的功能，例如不用 AI 的论文检查。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-update`：自动更新。
 - `crates/nova-app`：界面。
