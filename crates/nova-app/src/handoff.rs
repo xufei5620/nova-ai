@@ -9,6 +9,11 @@ const MAX_REQUESTS: usize = 6;
 
 /// `next` 是用户已经输入的内容，没有就留空等用户写。
 pub fn text(requests: &[&str], reply: &str, files: &[String], next: &str) -> String {
+    recap(requests, reply, files) + &format!("{}\n{next}", tr("接下来要做：", "Next:"))
+}
+
+/// 到现在为止做了什么。什么都还没做时是空的，否则以空行结尾。
+pub fn recap(requests: &[&str], reply: &str, files: &[String]) -> String {
     let skipped = requests.len().saturating_sub(MAX_REQUESTS);
     let kept = requests.iter().enumerate();
     let asked = kept
@@ -28,7 +33,20 @@ pub fn text(requests: &[&str], reply: &str, files: &[String], next: &str) -> Str
             text.push_str(&format!("{title}\n{content}\n\n"));
         }
     }
-    text + &format!("{}\n{next}", tr("接下来要做：", "Next:"))
+    text
+}
+
+/// 侧边聊天的问题，附上主对话的近况。
+pub fn aside(recap: &str, question: &str) -> String {
+    if recap.is_empty() {
+        return question.into();
+    }
+    let note = tr(
+        "下面是我同时在进行的另一个对话的近况，只供你参考，不要接着做。",
+        "For reference only, here is where another conversation of mine stands. Do not continue it.",
+    );
+    let ask = tr("我的问题：", "My question:");
+    format!("{note}\n\n{recap}{ask}\n{question}")
 }
 
 fn shorten(text: &str) -> String {
@@ -42,7 +60,7 @@ fn shorten(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::text;
+    use super::{aside, text};
 
     #[test]
     fn keeps_the_first_and_latest_requests() {
@@ -54,5 +72,7 @@ mod tests {
         assert!(!result.contains("要求4") && result.contains("（已截短）"));
         assert!(result.ends_with("改过的文件：\na.txt\n\n接下来要做：\n继续"));
         assert_eq!(text(&[], " ", &[], ""), "接下来要做：\n");
+        assert_eq!(aside("", "为什么？"), "为什么？");
+        assert!(aside("最后的回复：\n好\n\n", "为什么？").ends_with("好\n\n我的问题：\n为什么？"));
     }
 }

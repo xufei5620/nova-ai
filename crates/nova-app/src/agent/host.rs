@@ -18,12 +18,12 @@ use crate::model::Provider;
 pub trait AgentHost: Send + Sync + 'static {
     /// 检查能否启动，会运行外部程序，在后台线程上调用。
     fn check(&self, kind: AgentKind) -> Setup;
-    /// 下载适配器，在后台线程上调用。
+    /// 下载适配器，在后台线程上调用。`progress` 返回 `false` 就停下。
     fn install(
         &self,
         kind: AgentKind,
         reuse: bool,
-        progress: &dyn Fn(InstallStep),
+        progress: &dyn Fn(InstallStep) -> bool,
     ) -> Result<(), String>;
     fn connect(
         &self,
@@ -32,6 +32,10 @@ pub trait AgentHost: Send + Sync + 'static {
         cwd: PathBuf,
         start: SessionStart,
     ) -> (AgentHandle, UnboundedReceiver<AgentEvent>);
+    /// 演示用的模型名不能和真实的记在一起。
+    fn is_demo(&self) -> bool {
+        false
+    }
     /// 存放各会话改动记录的文件夹。
     fn snapshots(&self) -> &Path;
 
@@ -64,7 +68,7 @@ impl AgentHost for LocalHost {
         &self,
         kind: AgentKind,
         reuse: bool,
-        progress: &dyn Fn(InstallStep),
+        progress: &dyn Fn(InstallStep) -> bool,
     ) -> Result<(), String> {
         install(kind, &self.adapters, reuse, progress)
     }
@@ -115,6 +119,10 @@ impl DemoHost {
 }
 
 impl AgentHost for DemoHost {
+    fn is_demo(&self) -> bool {
+        true
+    }
+
     fn check(&self, _: AgentKind) -> Setup {
         Setup::Ready(AgentCommand {
             program: PathBuf::new(),
@@ -123,7 +131,12 @@ impl AgentHost for DemoHost {
         })
     }
 
-    fn install(&self, _: AgentKind, _: bool, _: &dyn Fn(InstallStep)) -> Result<(), String> {
+    fn install(
+        &self,
+        _: AgentKind,
+        _: bool,
+        _: &dyn Fn(InstallStep) -> bool,
+    ) -> Result<(), String> {
         Ok(())
     }
 

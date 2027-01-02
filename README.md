@@ -7,8 +7,11 @@
 - 连接 DeepSeek、OpenAI、Anthropic 和其他 OpenAI 兼容接口，随时切换。
 - 填好密钥后自动列出它可以使用的聊天模型，查不到时可以手动填写。
 - 流式回复、停止、重新生成、编辑后重发，可以展开思考过程。
-- 添加图片和文本文件：点“+”选择、拖进窗口，或直接粘贴截图。
+- 画图：在输入框点“画图”，按文字描述生成图片，可以选模型和形状，保存或复制图片。需要接口提供画图模型。
+- 添加图片、文本、PDF、Word、Excel 和 PPT 文件：点“+”选择、拖进窗口，或直接粘贴截图。文档在本机读出文字，不需要安装 Office；扫描件和图片里的字也在本机识别（纯 Rust，不联网），哪个模型都能用。
+- 长文件整份读完：模型按问题在全文里查找、翻页，表格由本机对全部行筛选和计算。旧版 `.doc`、`.ppt` 还不能读。
 - 让 Claude Code、Codex、Grok Build、DeepSeek、WorkBuddy 或 Antigravity 在选定的文件夹里干活：默认每次改文件、运行命令前都要你批准，改动可以按文件查看、撤销、逐行批注。
+- 右侧栏不分是哪家 AI，样子都一样：进度、改动、文件、终端、网页，还有不打断主对话的侧边聊天。网页在 Windows 上用系统自带的 WebView2 显示。
 - 会话保存在本机，可以搜索、重命名和删除。
 - 明暗主题，中文和英文界面。
 - 自动更新：后台下载，重启后生效；可以选正式版或测试版。
@@ -48,17 +51,21 @@ Linux 上编译还需要 OpenSSL、xkbcommon、Wayland 和 XCB 的开发包。
 
 ```powershell
 dotnet tool install -g vpk --version 1.2.161
-installer\pack.ps1 -Version 0.2.0-alpha.1 -Channel beta
+installer\pack.ps1 -Version 0.3.0-alpha.1 -Channel beta
 ```
 
 每次推送后，GitHub Actions 也会生成安装包 `nova-ai-setup`，并真实地试一遍安装、从 0.1 换过来、更新、更新失败和卸载（`installer/test.ps1`）。安装包没有数字签名，Windows 会提示发布者未知。卸载不会删除会话和密钥。
 
+第一次公开发布是 0.3.0。之后不管功能大小，都只加最后一位：0.3.1、0.3.2……还没公开发布时不涨版本号，每次推送生成的安装包用 `-alpha.` 后面的编号区分先后。
+
 发布新版本：
 
 1. 改 `Cargo.toml` 里的 `version` 和 `RELEASE_NOTES.md`。有必须更新的问题时，再把 `installer/min-version.txt` 改成最低可用版本。
-2. 推送标签。`v0.2.0-beta.1` 发给测试版用户，`v0.2.0` 发给所有人。
+2. 推送标签。`v0.3.0-beta.1` 发给测试版用户，`v0.3.0` 发给所有人。
 
 GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时读的，不要删除。测试更新时，可以用环境变量 `NOVA_UPDATE_URL` 换成本地服务器。
+
+设了仓库变量 `NOVA_UPDATE_PUBLIC_KEY` 后，发布时还会把文件复制到 Cloudflare R2 和腾讯云 COS（`.github/mirror.sh`），没设某一家的桶就跳过它。程序依次试 R2、COS 和 GitHub。两个镜像上的更新清单带 Ed25519 签名，程序核对不过就换下一处。复制失败时，单独重跑 `mirror` 里失败的那一项。
 
 ## 数据
 
@@ -70,7 +77,9 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 ## 结构
 
 - `crates/nova-core`：会话状态和后端接口，不依赖界面。
-- `crates/nova-providers`：模型接口。
+- `crates/nova-documents`：读出 PDF、Office、CSV 和长文本里的文字。
+- `crates/nova-ocr`：识别图片里的文字，模型来源见 `crates/nova-ocr/models/README.md`。
+- `crates/nova-providers`：模型接口，以及模型查文件、算表格用的工具。
 - `crates/nova-agents`：连接 Claude Code、Codex、Grok Build、DeepSeek、WorkBuddy 和 Antigravity，记录文件快照。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-update`：自动更新。

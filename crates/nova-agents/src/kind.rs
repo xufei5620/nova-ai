@@ -181,7 +181,7 @@ impl AgentKind {
                 node: |version| version[0] >= 22,
                 cli: None,
                 download: None,
-                size: (115, 115),
+                size: (430, 430),
             },
             Self::Antigravity => Tool {
                 package: "",

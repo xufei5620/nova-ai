@@ -636,6 +636,18 @@ impl Adapter {
             return true;
         };
         let tool = call["_meta"][TOOL_NAME].as_str().unwrap_or_default();
+        if let Some(todos) = call["_meta"][RESPONSE]["todos"].as_array()
+            && tool.starts_with("Task")
+        {
+            // 每次改动步骤后都会带上完整的清单。
+            let entries: Vec<_> = todos
+                .iter()
+                .filter(|todo| todo["status"] != "deleted")
+                .map(|todo| json!({"content": todo["content"], "status": todo["status"]}))
+                .collect();
+            *call = json!({"sessionUpdate": "plan", "entries": entries});
+            return true;
+        }
         let separate = tool == "EnterPlanMode"
             || tool == "AskUserQuestion"
             || (tool.starts_with("Task") && tool != "TaskStop");
@@ -1363,6 +1375,22 @@ mod tests {
             "rawOutput": {"type": "text", "text": text}, "_meta": {RESPONSE: {"exitCode": 3}}});
         let shown = adapter.incoming(buddy("Bash", done)).unwrap();
         assert_eq!(shown["params"]["update"]["status"], "failed");
+    }
+
+    #[test]
+    fn workbuddy_tasks_are_the_plan() {
+        let mut adapter = Adapter::new(AgentKind::WorkBuddy, Path::new("/w"));
+        let begun = json!({"sessionUpdate": "tool_call", "status": "pending", "rawInput": {}});
+        assert_eq!(adapter.incoming(buddy("TaskCreate", begun)), None);
+        let done = json!({"sessionUpdate": "tool_call_update", "status": "completed",
+            "_meta": {RESPONSE: {"todos": [{"id": "1", "content": "做", "status": "pending"}]}}});
+        let plan = adapter.incoming(buddy("TaskCreate", done)).unwrap();
+        let plan = &plan["params"]["update"];
+        assert_eq!(plan["sessionUpdate"], "plan");
+        assert_eq!(
+            plan["entries"],
+            json!([{"content": "做", "status": "pending"}])
+        );
     }
 
     #[test]

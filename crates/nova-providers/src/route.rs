@@ -12,7 +12,7 @@ use tokio::{net::TcpStream, time::timeout};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// 两段数据之间的最长等待。思考型模型首字较慢，所以留得宽。
-const READ_TIMEOUT: Duration = Duration::from_secs(180);
+pub const READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// 代理大多在本机，用不了多久就知道通不通。
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -42,11 +42,19 @@ pub struct Route {
     direct: bool,
 }
 
+/// 代理地址（直连时没有）和两段数据之间的最长等待。
+type ClientKey = (Option<String>, Duration);
+
 /// 复用连接。系统代理换了以后要重建，否则中途打开或关掉 VPN，要重启才生效。
-static CLIENTS: Mutex<Vec<(Option<String>, Client)>> = Mutex::new(Vec::new());
+static CLIENTS: Mutex<Vec<(ClientKey, Client)>> = Mutex::new(Vec::new());
 
 impl Route {
     pub fn to(url: &Url, direct: bool) -> Result<Self, String> {
+        Self::patient(url, direct, READ_TIMEOUT)
+    }
+
+    /// 同 [`to`](Self::to)，自己定两段数据之间最多等多久。
+    pub fn patient(url: &Url, direct: bool, read_timeout: Duration) -> Result<Self, String> {
         let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
         let uri = url.as_str().parse().ok().filter(|_| !direct && !local);
         let proxy = uri.and_then(|uri| {
@@ -60,6 +68,7 @@ impl Route {
             Some((uri.to_string(), (uri.host()?.to_string(), port)))
         });
         let (key, proxy) = proxy.unzip();
+        let key = (key, read_timeout);
         let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
         let known = clients.iter().find(|(known, _)| *known == key);
         let client = match known {
@@ -67,8 +76,8 @@ impl Route {
             None => {
                 let builder = Client::builder()
                     .connect_timeout(CONNECT_TIMEOUT)
-                    .read_timeout(READ_TIMEOUT);
-                let builder = match &key {
+                    .read_timeout(read_timeout);
+                let builder = match &key.0 {
                     Some(_) => builder,
                     None => builder.no_proxy(),
                 };
@@ -76,7 +85,7 @@ impl Route {
                     format!("{}: {e}", tr("无法初始化网络", "Cannot set up networking"))
                 })?;
                 // 只留直连的和当前代理的。
-                clients.retain(|(known, _)| known.is_none());
+                clients.retain(|((proxy, _), _)| proxy.is_none() || *proxy == key.0);
                 clients.push((key, client.clone()));
                 client
             }

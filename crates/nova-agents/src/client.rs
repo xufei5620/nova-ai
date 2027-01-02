@@ -12,7 +12,6 @@ use tokio::{
     io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader},
     process::{ChildStderr, ChildStdin},
     sync::mpsc,
-    task::JoinHandle,
     time::{Instant, sleep_until},
 };
 
@@ -31,8 +30,6 @@ use crate::{
 const CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// 关闭输入后，等适配器自己退出的时间。
 const EXIT_GRACE: Duration = Duration::from_secs(2);
-/// 连接断开后，等错误输出读完的时间。
-const STDERR_GRACE: Duration = Duration::from_millis(500);
 const STDERR_LINES: usize = 8;
 
 /// 界面发给智能体的操作。
@@ -263,13 +260,13 @@ async fn flush(outbox: &mut VecDeque<Value>, stdin: &mut ChildStdin) -> std::io:
     stdin.flush().await
 }
 
-/// 持续读走错误输出，只留最后几行，用来说明退出原因。
-struct LastLines {
+struct Stderr {
     kept: Arc<Mutex<VecDeque<String>>>,
-    reader: JoinHandle<()>,
+    reader: tokio::task::JoinHandle<()>,
 }
 
-fn keep_last_lines(stderr: ChildStderr) -> LastLines {
+/// 持续读走错误输出，只留最后几行，用来说明退出原因。
+fn keep_last_lines(stderr: ChildStderr) -> Stderr {
     let kept = Arc::new(Mutex::new(VecDeque::new()));
     let sink = kept.clone();
     let reader = tokio::spawn(async move {
@@ -282,12 +279,12 @@ fn keep_last_lines(stderr: ChildStderr) -> LastLines {
             kept.push_back(line);
         }
     });
-    LastLines { kept, reader }
+    Stderr { kept, reader }
 }
 
-async fn describe_exit(error: &str, stderr: &mut LastLines) -> String {
-    // 两路输出是分开读的，程序退出时错误输出可能还没读完。
-    let _ = tokio::time::timeout(STDERR_GRACE, &mut stderr.reader).await;
+async fn describe_exit(error: &str, stderr: &mut Stderr) -> String {
+    // 进程刚退出时错误输出可能还没读完。它启动的子进程可能还开着管道，所以不能一直等。
+    let _ = tokio::time::timeout(Duration::from_millis(500), &mut stderr.reader).await;
     let lines: Vec<_> = stderr.kept.lock().unwrap().iter().cloned().collect();
     let detail = if lines.is_empty() {
         error.to_string()

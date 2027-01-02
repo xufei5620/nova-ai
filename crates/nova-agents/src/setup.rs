@@ -1,10 +1,11 @@
 use std::{
+    cell::Cell,
     env,
     ffi::OsString,
     fs, io, iter,
     path::{Path, PathBuf},
     process::Command,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nova_core::tr;
@@ -46,8 +47,8 @@ pub enum Setup {
 pub enum InstallStep {
     /// 下载 Node.js，已完成的百分比。
     Runtime(u8),
-    /// 下载适配器。npm 不报告进度。
-    Connector,
+    /// 下载适配器，大约完成的百分比。npm 不报告进度，按已经写到磁盘上的大小估计。
+    Connector(u8),
 }
 
 /// 电脑上已有的、版本够新的命令行程序。
@@ -173,21 +174,18 @@ fn environment(node: &Path) -> Vec<(OsString, OsString)> {
     variables
 }
 
-/// 下载适配器。耗时较长，不要在界面线程上调用。
+/// 下载适配器。耗时较长，不要在界面线程上调用。`progress` 返回 `false` 就停下，并清掉下了一半的文件。
 pub fn install(
     kind: AgentKind,
     root: &Path,
     reuse: bool,
-    progress: &dyn Fn(InstallStep),
+    progress: &dyn Fn(InstallStep) -> bool,
 ) -> Result<(), String> {
     let target = install_dir(kind, root, reuse);
     // 先装到临时文件夹，成功后再改名，中断的下载不会被当成装好的。
     let partial = target.with_extension("partial");
     let result = match kind.tool().download {
-        Some(download) => {
-            progress(InstallStep::Connector);
-            fetch_program(kind, &download, &partial)
-        }
+        Some(download) => fetch_program(kind, &download, &partial, progress),
         None => install_package(kind, root, reuse, &partial, progress),
     };
     if let Err(error) = result {
@@ -217,14 +215,30 @@ fn empty_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// 从官方地址下载程序，核对无误才使用。
-fn fetch_program(kind: AgentKind, download: &Download, dir: &Path) -> Result<(), String> {
+fn fetch_program(
+    kind: AgentKind,
+    download: &Download,
+    dir: &Path,
+    progress: &dyn Fn(InstallStep) -> bool,
+) -> Result<(), String> {
+    if !progress(InstallStep::Connector(0)) {
+        return Err(cancelled());
+    }
     empty_dir(dir).map_err(|error| failed(&error))?;
     let program = entry(kind, dir);
     let file = match download.inner {
         Some(_) => dir.join("archive.tar.gz"),
         None => program.clone(),
     };
-    let digest = node::fetch(download.url, &file, &|_| {}).map_err(|error| {
+    let stopped = Cell::new(false);
+    let report = |percent: u8| {
+        stopped.set(!progress(InstallStep::Connector(percent.min(99))));
+        !stopped.get()
+    };
+    let digest = node::fetch(download.url, &file, &report).map_err(|error| {
+        if stopped.get() {
+            return cancelled();
+        }
         format!(
             "{}\n{error}",
             tr(
@@ -256,7 +270,7 @@ fn install_package(
     root: &Path,
     reuse: bool,
     partial: &Path,
-    progress: &dyn Fn(InstallStep),
+    progress: &dyn Fn(InstallStep) -> bool,
 ) -> Result<(), String> {
     let tool = kind.tool();
     let usable = || Node::find(root, tool.node).and_then(|node| node.npm().map(|npm| (node, npm)));
@@ -268,7 +282,9 @@ fn install_package(
             usable().ok_or_else(|| tr("没有找到 Node.js", "Node.js was not found"))?
         }
     };
-    progress(InstallStep::Connector);
+    if !progress(InstallStep::Connector(0)) {
+        return Err(cancelled());
+    }
     let prepare = || {
         empty_dir(partial)?;
         fs::write(partial.join("package.json"), "{\"private\":true}\n")
@@ -285,7 +301,22 @@ fn install_package(
         .arg(format!("{}@{}", tool.package, tool.version))
         .envs(environment(&node.program))
         .current_dir(partial);
-    let output = process::run(&mut command, INSTALL_TIMEOUT).map_err(|error| failed(&error))?;
+    let expected = u64::from(kind.download_size(reuse)) * 1024 * 1024 / 100;
+    let checked = Cell::new(Instant::now());
+    let output = process::run_while(&mut command, INSTALL_TIMEOUT, &|| {
+        if checked.get().elapsed() >= Duration::from_secs(1) {
+            checked.set(Instant::now());
+            let done = (folder_size(partial) / expected).min(99) as u8;
+            return progress(InstallStep::Connector(done));
+        }
+        true
+    })
+    .map_err(|error| {
+        if error.kind() == io::ErrorKind::Interrupted {
+            return cancelled();
+        }
+        failed(&error)
+    })?;
     if !output.status.success() || !packed(kind, partial).is_file() {
         let text = String::from_utf8_lossy(&output.stderr);
         let lines: Vec<_> = text.lines().filter(|l| l.contains("npm error")).collect();
@@ -295,6 +326,25 @@ fn install_package(
         unpack(&node, kind, partial).map_err(|error| failed(&error))?;
     }
     Ok(())
+}
+
+fn cancelled() -> String {
+    tr("已取消", "Cancelled").into()
+}
+
+/// 文件夹里所有文件的大小。读不到的当作没有。
+fn folder_size(dir: &Path) -> u64 {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .filter_map(|entry| {
+            let info = entry.metadata().ok()?;
+            Some(if info.is_dir() {
+                folder_size(&entry.path())
+            } else {
+                info.len()
+            })
+        })
+        .sum()
 }
 
 /// 解压程序。用 Node.js 自带的解压，不为这一处增加依赖。
@@ -390,5 +440,33 @@ mod tests {
         assert_eq!(full, root.join("codex-2.18.0"));
         assert_ne!(full, install_dir(AgentKind::Codex, root, true));
         assert_ne!(full, full.with_extension("partial"));
+    }
+
+    /// 会联网下载几百 MB，平时不运行。
+    #[test]
+    #[ignore]
+    fn downloads_with_progress_and_can_stop() {
+        let root = env::temp_dir().join(format!("nova-install-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let seen = std::cell::RefCell::new(Vec::new());
+        for kind in [AgentKind::Claude, AgentKind::Codex] {
+            let stop = |step| !matches!(step, InstallStep::Connector(percent) if percent > 0);
+            assert!(install(kind, &root, false, &stop).is_err());
+            assert!(
+                !install_dir(kind, &root, false)
+                    .with_extension("partial")
+                    .exists()
+            );
+            install(kind, &root, false, &|step| {
+                seen.borrow_mut().push(step);
+                true
+            })
+            .unwrap();
+            println!("{:?}", seen.take());
+            let size = folder_size(&install_dir(kind, &root, false)) / 1024 / 1024;
+            println!("{kind:?} {size} MB");
+            assert!(matches!(check(kind, &root), Setup::Ready(_)));
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }
