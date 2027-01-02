@@ -2,6 +2,7 @@
 
 mod account;
 mod anthropic;
+mod complete;
 mod files;
 mod http;
 mod images;
@@ -15,6 +16,7 @@ pub use account::{
     AccountClient, AccountError, AccountInfo, AccountState, Balance, Download, InboxItem, Level,
     Link, NoDownload, NovaKey,
 };
+pub use complete::{Completion, Usage, complete};
 pub use http::{ConfigError, HttpBackend, Protocol, ProviderConfig};
 pub use images::draw;
 pub use models::{ModelList, list_models};

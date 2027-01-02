@@ -101,6 +101,8 @@ GitHub Releases 里名为“更新清单”的 `feed` 是程序检查更新时�
 - `crates/nova-providers`：模型接口，以及模型查文件、算表格用的工具。
 - `crates/nova-agents`：连接 Claude Code、Codex、Grok Build、DeepSeek、WorkBuddy 和 Antigravity，记录文件快照。
 - `crates/nova-team`：几个 AI 分工的流程、提示词和副本的合并，不依赖界面。
+- `crates/nova-harness`：试验中的 Nova 执行器，第一个功能是“看懂一篇论文”。
+- `crates/nova-research`：科研和论文的功能，例如不用 AI 的论文检查。
 - `crates/nova-store`：本地存储和密钥。
 - `crates/nova-tools`：安装、打开独立的 AI 工具，切换它们的官方账号和 Nova。还没有接到界面上。
 - `crates/nova-update`：自动更新。

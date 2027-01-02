@@ -31,6 +31,7 @@ use crate::{
     messages_view::MessagesView,
     model::{Provider, SharedModels},
     model_menu::ModelMenu,
+    research::ResearchView,
     settings_view::{SettingsEvent, SettingsView},
     side_panel::{self, SideChats},
     team::{self, TeamEvent, TeamView},
@@ -50,6 +51,7 @@ enum Page {
     Settings,
     Account,
     Messages,
+    Research,
 }
 
 pub struct Workspace {
@@ -77,6 +79,7 @@ pub struct Workspace {
     /// 启动时读完设置和账号、选好第一页之后是 `true`。
     opened: bool,
     settings_loaded: bool,
+    research: Entity<ResearchView>,
     sidebar: Sidebar,
     /// 从项目里新建、还没发过消息的会话，和它们的项目。
     planned: HashMap<String, String>,
@@ -129,6 +132,7 @@ impl Workspace {
             .detach();
         }
         let account = Self::watch_account(window, cx);
+        let research = cx.new(|_| ResearchView::new(models.clone()));
         let mut this = Self {
             search,
             found: None,
@@ -147,6 +151,7 @@ impl Workspace {
             page: Page::Session,
             opened: false,
             settings_loaded: false,
+            research,
             sidebar: Sidebar::default(),
             planned: HashMap::new(),
             notice: notice.map(Into::into),
@@ -189,6 +194,7 @@ impl Workspace {
                 .values()
                 .any(|agent| agent.read(cx).is_running())
             || self.teams.values().any(|team| team.read(cx).is_running())
+            || self.research.read(cx).is_running()
     }
 
     /// 有没发出去的内容，重启后就没有了。
@@ -199,6 +205,7 @@ impl Workspace {
                 .values()
                 .any(|agent| agent.read(cx).has_draft(cx))
             || self.teams.values().any(|team| team.read(cx).has_draft(cx))
+            || self.research.read(cx).has_unsaved()
     }
 
     fn restart_to_update(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1123,6 +1130,7 @@ impl Render for Workspace {
                 .map(|team| team.clone().into_any_element())
                 .or_else(|| chat.map(|chat| chat.clone().into_any_element()))
                 .or_else(|| agent.map(|agent| agent.clone().into_any_element())),
+            (Page::Research, _) => Some(self.research.clone().into_any_element()),
             (Page::Account, Some((account, _))) => Some(account.clone().into_any_element()),
             (Page::Messages, Some((_, messages))) => Some(messages.clone().into_any_element()),
             _ => None,

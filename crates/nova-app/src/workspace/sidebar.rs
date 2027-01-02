@@ -991,6 +991,14 @@ impl Workspace {
             .tooltip(tr("新建", "New"))
             .selected(fresh && self.page == Page::Session)
             .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)));
+        let research = Button::new("research")
+            .ghost()
+            .tooltip(tr("科研", "Research"))
+            .selected(self.page == Page::Research)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.page = Page::Research;
+                cx.notify();
+            }));
         let frame = div()
             .flex_none()
             .h_full()
@@ -1015,6 +1023,7 @@ impl Workspace {
                 )
                 .child(create.icon(Lucide::SquarePen))
                 .children(self.render_bell(cx))
+                .child(research.icon(Lucide::FlaskConical))
                 .children(waiting.map(|id| {
                     Button::new("waiting")
                         .warning()
@@ -1167,6 +1176,10 @@ impl Workspace {
                     .w_full()
                     .child(entry(Icon::new(Lucide::SquarePen), tr("新建", "New"))),
             )
+            .child(research.w_full().child(entry(
+                Icon::new(Lucide::FlaskConical),
+                tr("科研", "Research"),
+            )))
             .children(self.sidebar.searching.then(|| {
                 Input::new(&self.search)
                     .id("search")
