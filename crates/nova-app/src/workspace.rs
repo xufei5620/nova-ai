@@ -1340,6 +1340,15 @@ impl Workspace {
                 self.bots_view
                     .update(cx, |view, cx| view.save_chat(history, window, cx));
             }
+            ChatEvent::ImproveBot(id, history) => {
+                let Some(bot) = self.bots.read(cx).get(id) else {
+                    return;
+                };
+                let history = history.clone();
+                self.page = Page::Bots;
+                self.bots_view
+                    .update(cx, |view, cx| view.improve(bot, history, window, cx));
+            }
             ChatEvent::ConnectMail => {
                 self.page = Page::Bots;
                 self.bots_view
@@ -1632,6 +1641,24 @@ mod tests {
         })
         .unwrap();
         wait(cx, |cx| !chat.read_with(cx, |chat, _| chat.is_running()));
+        // 又提了一次要求，就可以让 bot 记住。
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let mut chats = view.chats.iter();
+                let (session, _) = chats.find(|(_, known)| **known == chat).unwrap();
+                view.activate(session.clone(), window, cx);
+            });
+            chat.update(cx, |chat, cx| chat.send_text("以后只写两点", window, cx));
+        })
+        .unwrap();
+        wait(cx, |cx| !chat.read_with(cx, |chat, _| chat.is_running()));
+        for _ in 0..3 {
+            cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        click(window.into(), "improve-bot", cx);
+        view.read_with(cx, |view, _| assert_eq!(view.page, Page::Bots));
         let sessions = futures_executor::block_on(store.bot_sessions());
         let sessions = sessions.unwrap().unwrap();
         assert_eq!(sessions.len(), 1);

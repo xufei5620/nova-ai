@@ -564,13 +564,32 @@ async fn receive(
     }
 }
 
+/// 余额用完时各家的状态码不同（402、403、429），只能看内容。
+fn out_of_credit(body: &str) -> bool {
+    let signs = [
+        "额度不足",
+        "额度已用尽",
+        "余额不足",
+        "insufficient_user_quota",
+        "insufficient_quota",
+        "insufficient balance",
+    ];
+    let body = body.to_lowercase();
+    signs.iter().any(|sign| body.contains(sign))
+}
+
 pub async fn describe_status(response: Response) -> String {
     let status = response.status();
-    let detail = response
-        .text()
-        .await
+    let body = response.text().await.unwrap_or_default();
+    if status.is_client_error() && out_of_credit(&body) {
+        return tr(
+            "余额不足，充值后点“重新生成”",
+            "Out of balance. Top up, then regenerate",
+        )
+        .into();
+    }
+    let detail = serde_json::from_str::<ErrorBody>(&body)
         .ok()
-        .and_then(|body| serde_json::from_str::<ErrorBody>(&body).ok())
         .map(|body| body.error.message.chars().take(300).collect::<String>());
     let summary = match status {
         StatusCode::UNAUTHORIZED => tr("API 密钥无效", "The API key is not valid").to_string(),
@@ -871,6 +890,15 @@ pub mod tests {
         assert_eq!(
             collect(config, &[Message::user("一")]),
             [SessionEvent::Failed("API 密钥无效".into())]
+        );
+        let (config, _rx) = serve(
+            Protocol::OpenAi,
+            "403 Forbidden",
+            "{\"error\":{\"message\":\"用户额度不足, 剩余额度: $-0.05 (request id: 1)\"}}",
+        );
+        assert_eq!(
+            collect(config, &[Message::user("一")]),
+            [SessionEvent::Failed("余额不足，充值后点“重新生成”".into())]
         );
         let (config, _rx) = serve(
             Protocol::OpenAi,

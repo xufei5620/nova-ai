@@ -15,7 +15,7 @@ mod skill;
 pub use bot::{Ability, Bot, Friends, MAX_NAME, ModelChoice, unique_name};
 pub use cast::{BOT_CARD, Cast, Member, run};
 pub use check::{CHECK_CARD, Checked, Problem, QUOTES_CARD, Quotes, WrongQuote};
-pub use draft::{Draft, draft_prompt, parse_draft};
+pub use draft::{Draft, draft_prompt, improve_prompt, new_lines, parse_draft};
 pub use mail::{CONNECT_CARD, MAIL_CARD, Mailbox};
 pub use preset::{NOVA, presets};
 pub use scan::{Warning, scan};

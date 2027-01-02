@@ -44,6 +44,8 @@ pub struct BotsView {
     screen: Screen,
     /// 分享或导入的结果。
     note: Option<(SharedString, bool)>,
+    /// 刚分享出去的文件，方便用户去发给别人。
+    shared: Option<PathBuf>,
 }
 
 impl BotsView {
@@ -60,6 +62,7 @@ impl BotsView {
             backend,
             screen: Screen::Home,
             note: None,
+            shared: None,
         }
     }
 
@@ -110,9 +113,30 @@ impl BotsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit(Bot::default(), window, cx);
+        self.draft(None, history, window, cx);
+    }
+
+    /// 把用户这次提的要求补进 bot 的做法，同样看过再存。
+    pub fn improve(
+        &mut self,
+        bot: Bot,
+        history: Vec<Message>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.draft(Some(bot), history, window, cx);
+    }
+
+    fn draft(
+        &mut self,
+        bot: Option<Bot>,
+        history: Vec<Message>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit(bot.clone().unwrap_or_default(), window, cx);
         if let Screen::Edit(form) = &self.screen {
-            let draft = draft(self.backend.clone(), history);
+            let draft = draft(self.backend.clone(), history, bot);
             form.clone()
                 .update(cx, |form, cx| form.wait_for(draft, window, cx));
         }
@@ -228,6 +252,7 @@ impl BotsView {
             let write = cx.background_spawn(async move { std::fs::write(target, export(&pack)) });
             let result = write.await;
             let _ = this.update(cx, |this, cx| {
+                this.shared = result.is_ok().then(|| path.clone());
                 this.note = Some(match result {
                     Ok(()) => (
                         tr(
@@ -518,7 +543,28 @@ impl BotsView {
             true => cx.theme().danger,
             false => cx.theme().success,
         };
-        Some(div().text_sm().text_color(color).child(text))
+        // 换了别的消息就不再显示。
+        let shared = self
+            .shared
+            .clone()
+            .filter(|path| !bad && text.contains(&*path.display().to_string()));
+        let reveal = shared.map(|path| {
+            div().flex().child(
+                Button::new("reveal-shared")
+                    .small()
+                    .icon(IconName::FolderOpen)
+                    .label(tr("打开所在文件夹", "Show in folder"))
+                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
+            )
+        });
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_sm().text_color(color).child(text))
+                .children(reveal),
+        )
     }
 
     fn render_cards(&self, bots: &[&Bot], cx: &mut Context<Self>) -> Div {

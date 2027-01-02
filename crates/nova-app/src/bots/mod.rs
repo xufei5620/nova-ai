@@ -11,7 +11,9 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use futures_util::StreamExt as _;
 use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
-use nova_bots::{Bot, Draft, NOVA, draft_prompt, parse_draft, presets, unique_name};
+use nova_bots::{
+    Bot, Draft, NOVA, draft_prompt, improve_prompt, parse_draft, presets, unique_name,
+};
 use nova_core::{Backend, Message, SessionEvent, tr};
 use nova_store::Store;
 
@@ -179,9 +181,17 @@ impl Bots {
     }
 }
 
-/// 让模型把一段对话写成 bot。写不出来时是原因。
-pub async fn draft(backend: Rc<dyn Backend>, history: Vec<Message>) -> Result<Draft, String> {
-    let Some(prompt) = draft_prompt(&history) else {
+/// 让模型把一段对话写成 bot，或者把这次的要求补进已有的 `bot`。写不出来时是原因。
+pub async fn draft(
+    backend: Rc<dyn Backend>,
+    history: Vec<Message>,
+    bot: Option<Bot>,
+) -> Result<Draft, String> {
+    let prompt = match &bot {
+        Some(bot) => improve_prompt(bot, &history),
+        None => draft_prompt(&history),
+    };
+    let Some(prompt) = prompt else {
         return Err(tr("这个对话里还没有内容", "This chat is still empty").into());
     };
     let mut events = backend.start(&[Message::user(prompt)]);
