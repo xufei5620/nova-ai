@@ -164,7 +164,8 @@ enum Pending {
     Steer(Prompt),
     SetOption,
     Login,
-    Title,
+    /// 随回答一起发出的请求，结果不用看。
+    Extra,
 }
 
 struct Client<'a> {
@@ -212,7 +213,7 @@ async fn run(
 
     let mut client = Client {
         kind,
-        adapter: Adapter::new(kind, cwd),
+        adapter: Adapter::new(kind, cwd).with_arguments(&command.args),
         cwd,
         resume: start.resume,
         gateway: start.gateway,
@@ -233,7 +234,8 @@ async fn run(
         options: Vec::new(),
         kill_at: None,
     };
-    client.request("initialize", initialize_params(), Pending::Initialize);
+    let params = client.adapter.initialize(initialize_params());
+    client.request("initialize", params, Pending::Initialize);
 
     let result = loop {
         if let Err(error) = flush(&mut client.outbox, &mut stdin).await {
@@ -326,8 +328,12 @@ impl Client<'_> {
     }
 
     fn emit_options(&mut self, options: Vec<ConfigOption>) {
+        if self.adapter.strayed(&options) {
+            self.set_option("mode", self.kind.ask_mode(), Pending::SetOption);
+        }
         self.options = options.clone();
-        self.emit(AgentEvent::Options(self.adapter.options(options)));
+        let options = self.adapter.options(options);
+        self.emit(AgentEvent::Options(options));
     }
 
     fn request(&mut self, method: &str, params: Value, pending: Pending) {
@@ -340,6 +346,9 @@ impl Client<'_> {
 
     fn reply(&mut self, id: Value, result: Value) {
         let result = self.adapter.outgoing(&id, result);
+        for (method, params) in self.adapter.take_requests() {
+            self.request(method, params, Pending::Extra);
+        }
         self.outbox
             .push_back(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     }
@@ -372,8 +381,10 @@ impl Client<'_> {
             }
             AgentRequest::SetOption { id, value } => {
                 if self.adapter.owns_mode() && id == "mode" {
-                    self.adapter.set_mode(&value);
-                    self.emit_options(self.options.clone());
+                    match self.adapter.set_mode(&value) {
+                        Some(own) => self.set_option(&id, own, Pending::SetOption),
+                        None => self.emit_options(self.options.clone()),
+                    }
                 } else if self.session.is_some() {
                     self.set_option(&id, &value, Pending::SetOption);
                 }
@@ -449,6 +460,16 @@ impl Client<'_> {
             return;
         }
         if let Some(prompt) = self.queued.pop_front() {
+            if let Some(name) = self.adapter.refused(&prompt.text) {
+                let reason = tr(
+                    "Nova 里不能用这个命令",
+                    "This command is not available in Nova",
+                );
+                self.emit(AgentEvent::TurnStarted);
+                self.emit(AgentEvent::Error(format!("{reason}: /{name}")));
+                self.emit(AgentEvent::TurnEnded(TurnEnd::Failed));
+                return self.send_queued();
+            }
             self.prompting = true;
             self.emit(AgentEvent::TurnStarted);
             // 没有标题时 Codex 会另开一个会话来起名：要多花一次额度，而且那个会话
@@ -457,7 +478,7 @@ impl Client<'_> {
             if untitled && self.kind == AgentKind::Codex && self.gateway.is_some() {
                 let title: String = prompt.text.chars().take(TITLE_CHARS).collect();
                 let params = json!({"sessionId": self.session, "title": title});
-                self.request("session/set_title", params, Pending::Title);
+                self.request("session/set_title", params, Pending::Extra);
             }
             let images = &self.initialized["agentCapabilities"]["promptCapabilities"]["image"];
             let prompt = if *images == false {
@@ -474,7 +495,7 @@ impl Client<'_> {
         let capabilities = &self.initialized["agentCapabilities"]["sessionCapabilities"];
         let can_resume = !capabilities["resume"].is_null();
         match &self.resume {
-            Some(id) if can_resume => {
+            Some(id) if can_resume && self.adapter.remembers(id) => {
                 let params = json!({"sessionId": id, "cwd": self.cwd, "mcpServers": []});
                 let params = self.adapter.session(params);
                 self.request("session/resume", params, Pending::Resume);
@@ -696,7 +717,7 @@ impl Client<'_> {
             (Pending::SetOption, None) => {
                 self.emit_options(config_options(&result));
             }
-            (Pending::Title, _) => {}
+            (Pending::Extra, _) => {}
             (Pending::Login, None) => self.emit(AgentEvent::LoggedIn),
             (Pending::SetOption | Pending::Login, Some(error)) => {
                 self.emit(AgentEvent::Error(explain(&error)));
@@ -711,7 +732,7 @@ impl Client<'_> {
     /// 会话打开后先切到逐项审批，再接受消息。
     fn ask_first(&mut self, result: Value, context_lost: bool) {
         let options = config_options(&result);
-        if self.adapter.owns_mode() {
+        if !self.adapter.has_own_mode() {
             self.restore(options, context_lost);
             return;
         }
@@ -728,10 +749,12 @@ impl Client<'_> {
     /// 逐个恢复用户选过的选项，全部处理完才接受消息。换模型后能选的思考强度可能不同，
     /// 所以每次都按最新的选项判断。
     fn restore(&mut self, options: Vec<ConfigOption>, context_lost: bool) {
-        while let Some((category, value)) = self.wanted.pop_front() {
+        while let Some((category, mut value)) = self.wanted.pop_front() {
             if self.adapter.owns_mode() && category == "mode" {
-                self.adapter.set_mode(&value);
-                continue;
+                match self.adapter.set_mode(&value) {
+                    Some(own) => value = own.into(),
+                    None => continue,
+                }
             }
             let option = options.iter().find(|option| {
                 (option.category == category || option.id == category)
@@ -753,9 +776,10 @@ impl Client<'_> {
     fn make_ready(&mut self, options: Vec<ConfigOption>, context_lost: bool) {
         self.ready = true;
         self.options = options.clone();
+        let options = self.adapter.options(options);
         self.emit(AgentEvent::Ready {
             id: self.session.clone().unwrap_or_default(),
-            options: self.adapter.options(options),
+            options,
             context_lost,
             steering: self.can_steer(),
         });

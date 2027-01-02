@@ -34,6 +34,7 @@ use crate::{
     settings_view::{SettingsEvent, SettingsView},
     side_panel::{self, SideChats},
     update::{self, UpdatesEvent},
+    window_place,
 };
 
 fn search_label() -> &'static str {
@@ -157,6 +158,8 @@ impl Workspace {
         });
         this.new_chat(window, cx);
         this.load_sessions(cx);
+        window_place::remember(this.store.clone(), window, cx);
+        this.cancel_selection_on_escape(cx);
         Downloads::shared(&this.agent_host, &this.store, cx)
             .update(cx, |downloads, cx| downloads.prepare_ahead(cx));
         // 侧边栏里“几分钟前”要跟着时间变。
@@ -227,6 +230,7 @@ impl Workspace {
     /// 没人在用电脑时更新。只要有一点没做完的事就等下次。
     fn update_while_idle(&self, window: &mut Window, cx: &mut Context<Self>) {
         let unfinished = self.is_busy(cx)
+            || self.settings.read(cx).is_installing(cx)
             || self.has_draft(cx)
             || self.page != Page::Session
             || window.has_active_dialog(cx);
@@ -1474,12 +1478,20 @@ mod tests {
             (vec![], ids(&["chat"]), ids(&["task"]), ids(&["other"]))
         );
 
+        // 多选有“取消”按钮，也能用 Esc 退出。
+        for escape in [true, false] {
+            view.update(cx, |view, cx| view.select_several(true, cx));
+            cx.run_until_parked();
+            match escape {
+                true => cx.simulate_keystrokes(window.into(), "escape"),
+                false => click(window.into(), "selected-cancel", cx),
+            }
+            view.read_with(cx, |view, _| assert!(view.sidebar.selected.is_none()));
+        }
+
         // 收起的分区和排序方式重新打开后还在；选中的会话一起移动。
         click(window.into(), "@recent", cx);
-        view.update(cx, |view, cx| {
-            view.sidebar.selected = Some(Vec::new());
-            cx.notify();
-        });
+        view.update(cx, |view, cx| view.select_several(true, cx));
         click(window.into(), "session-task", cx);
         view.update(cx, |view, cx| {
             assert_eq!(view.sidebar.selected, Some(vec!["task".into()]));

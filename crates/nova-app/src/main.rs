@@ -17,14 +17,14 @@ mod reply_text;
 mod settings_view;
 mod side_panel;
 mod theme;
+mod tools_view;
 mod update;
+mod window_place;
 mod workspace;
 
 use std::{error::Error, path::PathBuf, rc::Rc};
 
-use gpui_kit::{
-    AppContext as _, Bounds, Pixels, TaskExt as _, WindowBounds, WindowOptions, px, size,
-};
+use gpui_kit::{AppContext as _, TaskExt as _, WindowOptions, px, size};
 use nova_core::{Backend, DemoBackend, tr};
 use nova_store::Store;
 use nova_update::Instances;
@@ -42,16 +42,6 @@ fn open_store() -> Result<Store, Box<dyn Error>> {
     let dir = data_dir().ok_or(tr("找不到用户数据目录", "No user data folder"))?;
     std::fs::create_dir_all(&dir)?;
     Ok(Store::open(&dir.join("nova.db"))?)
-}
-
-/// 默认窗口大小。屏幕放不下时缩小，四周留出标题栏和边框的余量。
-fn initial_bounds(screen: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
-    let wanted = size(px(1100.), px(760.));
-    let Some(screen) = screen else {
-        return Bounds::new(Default::default(), wanted);
-    };
-    let margin = size(px(48.), px(48.));
-    Bounds::centered_at(screen.center(), wanted.min(&(screen.size - margin)))
 }
 
 fn main() {
@@ -101,10 +91,10 @@ fn main() {
             } else {
                 LocalHost::shared(&dir)
             };
+            let (bounds, display_id) = window_place::restore(&store, cx);
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(initial_bounds(
-                    cx.primary_display().map(|display| display.visible_bounds()),
-                ))),
+                window_bounds: Some(bounds),
+                display_id,
                 window_min_size: Some(size(px(640.), px(480.))),
                 ..Default::default()
             };
@@ -140,22 +130,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use gpui_kit::{
-        AssetSource as _, Bounds,
+        AssetSource as _,
         assets::{AllAssets, IconName},
-        point, px, size,
     };
-
-    use super::initial_bounds;
-
-    #[test]
-    fn window_fits_the_screen() {
-        let large = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1040.)));
-        assert_eq!(initial_bounds(Some(large)).size, size(px(1100.), px(760.)));
-        let small = Bounds::new(point(px(100.), px(0.)), size(px(1024.), px(728.)));
-        let window = initial_bounds(Some(small));
-        assert_eq!(window.size, size(px(976.), px(680.)));
-        assert_eq!(window.origin, point(px(124.), px(24.)));
-    }
 
     #[test]
     fn bundles_icons_beyond_the_defaults() {

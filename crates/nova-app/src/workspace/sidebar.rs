@@ -654,21 +654,10 @@ impl Workspace {
         rows
     }
 
-    /// 分区的标题，点一下收起或展开。
+    /// 分区的标题，整行都能点，箭头一直显示是收起还是展开。
     fn heading(&self, key: &'static str, title: &'static str, cx: &mut Context<Self>) -> Button {
         let open = !self.sidebar.closed.iter().any(|known| known == key);
-        let label = div().flex().items_center().gap_1().child(title);
-        let icon = (!open).then(|| Icon::new(IconName::ChevronRight).xsmall());
-        Button::new(key)
-            .ghost()
-            .small()
-            .mt_2()
-            .text_color(cx.theme().muted_foreground)
-            .tooltip(match open {
-                true => tr("收起", "Collapse"),
-                false => tr("展开", "Expand"),
-            })
-            .child(label.children(icon).text_xs())
+        section(key, title.into(), open, cx)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_closed(key, cx)))
     }
 
@@ -681,6 +670,7 @@ impl Workspace {
             .map(|p| p.key)
             .collect();
         let all_closed = keys.iter().all(|key| self.sidebar.closed.contains(key));
+        let selecting = self.sidebar.selected.is_some();
         Button::new("organize")
             .ghost()
             .xsmall()
@@ -714,16 +704,16 @@ impl Workspace {
                             });
                         }))
                     })
-                    .item(
-                        PopupMenuItem::new(tr("选择多个…", "Select several…")).on_click(
-                            move |_, _, cx| {
-                                let _ = select.update(cx, |this, cx| {
-                                    this.sidebar.selected = Some(Vec::new());
-                                    cx.notify();
-                                });
-                            },
-                        ),
-                    )
+                    .item({
+                        let label = match selecting {
+                            true => tr("退出选择", "Stop selecting"),
+                            false => tr("选择多个…", "Select several…"),
+                        };
+                        PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            let _ =
+                                select.update(cx, |this, cx| this.select_several(!selecting, cx));
+                        })
+                    })
             })
     }
 
@@ -775,11 +765,11 @@ impl Workspace {
                                     )
                                     .child(
                                         div()
-                                            .flex_1()
                                             .min_w_0()
                                             .truncate()
                                             .child(SharedString::from(project.name.clone())),
-                                    ),
+                                    )
+                                    .child(chevron(open).text_color(cx.theme().muted_foreground)),
                             )
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.toggle_closed(&toggle, cx)),
@@ -1050,7 +1040,7 @@ impl Workspace {
             let open = |key: &str| !self.sidebar.closed.iter().any(|known| known == key);
             if !sections.pinned.is_empty() {
                 let title = self.heading(PINNED, tr("置顶", "Pinned"), cx);
-                list.push(div().flex().child(title).into_any_element());
+                list.push(title.into_any_element());
                 if open(PINNED) {
                     list.extend(self.render_sessions(&sections.pinned, cx));
                 }
@@ -1059,9 +1049,13 @@ impl Workspace {
             list.push(
                 div()
                     .flex()
-                    .items_end()
-                    .justify_between()
-                    .child(self.heading(PROJECTS, tr("项目", "Projects"), cx))
+                    .items_center()
+                    .mt_2()
+                    .child(
+                        self.heading(PROJECTS, tr("项目", "Projects"), cx)
+                            .mt_0()
+                            .flex_1(),
+                    )
                     .child(
                         div().flex().child(self.organize_menu(cx)).child(
                             Button::new("new-project")
@@ -1101,7 +1095,7 @@ impl Workspace {
                         .on_drop(cx.listener(|this, dragged: &DraggedSession, _, cx| {
                             this.drop_into(&dragged.id, String::new(), cx)
                         }))
-                        .child(div().flex().child(title))
+                        .child(title)
                         .children(rows.into_iter().flatten())
                         .into_any_element(),
                 );
@@ -1109,29 +1103,14 @@ impl Workspace {
             if !sections.archived.is_empty() {
                 let open = self.sidebar.show_archived;
                 let count = sections.archived.len();
-                let icon = Icon::new(match open {
-                    true => IconName::ChevronDown,
-                    false => IconName::ChevronRight,
-                });
-                let archived = Button::new("archived")
-                    .ghost()
-                    .small()
-                    .mt_2()
-                    .text_color(muted)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .text_xs()
-                            .child(format!("{} ({count})", tr("已归档", "Archived")))
-                            .child(icon.xsmall()),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                let title = format!("{} ({count})", tr("已归档", "Archived"));
+                let archived = section("archived", title.into(), open, cx).on_click(cx.listener(
+                    |this, _, _, cx| {
                         this.sidebar.show_archived = !this.sidebar.show_archived;
                         cx.notify();
-                    }));
-                list.push(div().flex().child(archived).into_any_element());
+                    },
+                ));
+                list.push(archived.into_any_element());
                 if open {
                     list.extend(self.render_sessions(&sections.archived, cx));
                 }
@@ -1200,6 +1179,41 @@ impl Workspace {
             )
             .into_any_element()
     }
+}
+
+/// 能收起的分区标题，占满一行。
+fn section(key: &'static str, title: SharedString, open: bool, cx: &App) -> Button {
+    Button::new(key)
+        .ghost()
+        .small()
+        .mt_2()
+        .w_full()
+        .justify_start()
+        .text_color(cx.theme().muted_foreground)
+        .tooltip(match open {
+            true => tr("收起", "Collapse"),
+            false => tr("展开", "Expand"),
+        })
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .font_medium()
+                .child(title)
+                .child(chevron(open)),
+        )
+}
+
+/// 朝下是展开，朝右是收起。
+fn chevron(open: bool) -> Icon {
+    let icon = match open {
+        true => IconName::ChevronDown,
+        false => IconName::ChevronRight,
+    };
+    Icon::new(icon).small().flex_none()
 }
 
 /// 名字的第一个字。没有登录时是默认头像。
