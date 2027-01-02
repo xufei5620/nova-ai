@@ -382,7 +382,7 @@ enum Found {
 fn parse(data: &str) -> Result<Vec<Found>, String> {
     let reply: Reply = serde_json::from_str(data).map_err(|_| unreadable())?;
     if let Some(error) = reply.error {
-        return Err(error.message);
+        return Err(error.reason());
     }
     if reply
         .kind
@@ -509,7 +509,7 @@ struct Said {
 fn said(data: &str) -> Result<String, String> {
     let chunk: Chunk = serde_json::from_str(data).map_err(|_| unreadable())?;
     if let Some(error) = chunk.error {
-        return Err(error.message);
+        return Err(error.reason());
     }
     let said = chunk.choices.into_iter().filter_map(|choice| choice.delta);
     Ok(said.filter_map(|said| said.content).collect())

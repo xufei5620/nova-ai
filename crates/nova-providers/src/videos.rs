@@ -359,7 +359,7 @@ async fn ask(config: &ProviderConfig, id: &str) -> Result<Option<FilmEvent>, Tro
     };
     if let Some(error) = status.error {
         // 被内容审核拦下时，状态也可能是已完成。
-        let reason = Some(error.message).filter(|reason| !reason.is_empty());
+        let reason = Some(error.reason()).filter(|reason| !reason.is_empty());
         return Err(Trouble::Final(reason.unwrap_or_else(failed).into()));
     }
     match status.status.as_str() {
