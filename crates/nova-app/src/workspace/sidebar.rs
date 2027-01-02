@@ -453,7 +453,7 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .justify_start()
-                    .selected(self.page == Page::Talk && id == self.active)
+                    .selected(self.page == Page::Session && id == self.active)
                     // 名字太长显示不全时，停一下能看到全名。
                     .when(title.chars().count() > 12, |this| {
                         this.tooltip(title.clone())
@@ -890,7 +890,7 @@ impl Workspace {
         let create = Button::new("new-chat")
             .ghost()
             .tooltip(tr("新建", "New"))
-            .selected(fresh && self.page == Page::Talk)
+            .selected(fresh && self.page == Page::Session)
             .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)));
         let frame = div()
             .flex_none()

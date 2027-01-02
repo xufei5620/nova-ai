@@ -29,16 +29,11 @@ impl Workspace {
             if event.keystroke.key != "escape" || window.has_active_dialog(cx) {
                 return;
             }
-            let selecting = this.update(cx, |this, cx| {
-                let selecting = this.sidebar.selected.is_some();
-                if selecting {
+            let _ = this.update(cx, |this, cx| {
+                if this.sidebar.selected.is_some() {
                     this.select_several(false, cx);
                 }
-                selecting
             });
-            if selecting.unwrap_or_default() {
-                cx.stop_propagation();
-            }
         })
         .detach();
     }

@@ -42,7 +42,7 @@ fn search_label() -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     /// 当前的会话。
-    Talk,
+    Session,
     Settings,
 }
 
@@ -90,7 +90,7 @@ impl Workspace {
             // 智能体任务不需要 API 密钥，已经打开时不跳到设置页。
             let unset = matches!(event, SettingsEvent::Loaded(false))
                 && !this.agents.contains_key(&this.active);
-            this.page = if unset { Page::Settings } else { Page::Talk };
+            this.page = if unset { Page::Settings } else { Page::Session };
             if !unset {
                 this.focus_chat(window, cx);
             }
@@ -129,7 +129,7 @@ impl Workspace {
             active: String::new(),
             settings,
             models,
-            page: Page::Talk,
+            page: Page::Session,
             sidebar: Sidebar::default(),
             planned: HashMap::new(),
             notice: notice.map(Into::into),
@@ -689,7 +689,7 @@ impl Workspace {
 
     fn activate(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         self.active = id;
-        self.page = Page::Talk;
+        self.page = Page::Session;
         self.focus_chat(window, cx);
         cx.notify();
     }
@@ -1028,7 +1028,7 @@ mod tests {
         for collapsed in [false, true] {
             view.update(cx, |view, cx| {
                 view.sidebar.collapsed = collapsed;
-                view.page = Page::Talk;
+                view.page = Page::Session;
                 cx.notify();
             });
             click(window.into(), "account", cx);
