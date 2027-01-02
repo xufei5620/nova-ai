@@ -1,12 +1,18 @@
 //! “看懂一篇论文”要做的事，不含界面。
 
-use std::{sync::Arc, thread};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
 
 use futures_channel::mpsc::{UnboundedReceiver, unbounded};
 use nova_core::tr;
 use nova_harness::{
-    Checker, Document, Estimate, HttpWorker, Money, Paper, QuoteChecker, SecondOpinion, Status,
-    Step, Task,
+    Checker, Document, Estimate, HttpWorker, Paper, Price, QuoteChecker, Reply, SecondOpinion,
+    Status, Step, Task, Worker,
 };
 use nova_providers::ProviderConfig;
 
@@ -58,9 +64,40 @@ pub fn cheapest(choices: &[Choice]) -> usize {
         .unwrap_or(0)
 }
 
-/// 花费的单位。价格是按美元估的。
-pub fn currency() -> &'static str {
-    tr("美元", "USD")
+/// 用户取消后不再发新的提问。已经发出去的那一次等它自己回来，结果不用。
+struct Stoppable {
+    worker: HttpWorker,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Worker for Stoppable {
+    fn name(&self) -> &str {
+        self.worker.name()
+    }
+
+    fn price(&self) -> Price {
+        self.worker.price()
+    }
+
+    fn ask(&self, prompt: &str, max_output: u32) -> Reply {
+        if self.stopped.load(Ordering::Relaxed) {
+            return Reply {
+                error: Some(tr("已取消", "Cancelled").into()),
+                ..Reply::default()
+            };
+        }
+        self.worker.ask(prompt, max_output)
+    }
+}
+
+/// 验收单里不显示花费：Nova 还拿不到平台的真实价格，估出来的数字会误导人。
+fn without_cost(receipt: &str) -> String {
+    let cost = format!("- **{}**", tr("花了多少", "Cost"));
+    let kept: Vec<_> = receipt
+        .lines()
+        .filter(|line| !line.starts_with(&cost))
+        .collect();
+    kept.join("\n")
 }
 
 fn language() -> &'static str {
@@ -95,7 +132,7 @@ pub struct Finished {
 }
 
 pub enum Update {
-    Step(Step, Money),
+    Step(Step),
     Done(Result<Finished, String>),
 }
 
@@ -106,12 +143,16 @@ pub fn start(
     checker: Choice,
     answers: Vec<usize>,
     estimate: Estimate,
-) -> UnboundedReceiver<Update> {
+) -> (UnboundedReceiver<Update>, Arc<AtomicBool>) {
     let (tx, rx) = unbounded();
     let language = language();
-    let currency = currency();
+    let stopped = Arc::new(AtomicBool::new(false));
+    let stoppable = |choice: &Choice| Stoppable {
+        worker: choice.worker(),
+        stopped: stopped.clone(),
+    };
+    let (writer, checker) = (stoppable(&writer), stoppable(&checker));
     let work = move || {
-        let (writer, checker) = (writer.worker(), checker.worker());
         let checkers: [&dyn Checker; 2] = [&QuoteChecker, &SecondOpinion];
         let task = Task {
             skill: &Paper,
@@ -123,21 +164,17 @@ pub fn start(
             language,
         };
         let steps = tx.clone();
-        let result = task.run(estimate.limit, &mut |step, money| {
-            let _ = steps.unbounded_send(Update::Step(step, money));
+        let result = task.run(estimate.limit, &mut |step, _| {
+            let _ = steps.unbounded_send(Update::Step(step));
         });
         let result = match result {
             Ok(outcome) => Ok(Finished {
                 status: outcome.status(),
                 explanation: outcome.explanation_markdown(&document),
-                receipt: outcome.receipt_markdown(&estimate, currency),
+                receipt: without_cost(&outcome.receipt_markdown(&estimate, "")),
             }),
-            Err(stop) => Err(tr(
-                "停下了：{reason}。已花 {money}。",
-                "Stopped: {reason}. Spent {money}.",
-            )
-            .replace("{reason}", &stop.reason.to_string())
-            .replace("{money}", &nova_harness::show_money(stop.money, currency))),
+            Err(stop) => Err(tr("停下了：{reason}。", "Stopped: {reason}.")
+                .replace("{reason}", &stop.reason.to_string())),
         };
         let _ = tx.unbounded_send(Update::Done(result));
     };
@@ -145,5 +182,19 @@ pub fn start(
     let _ = thread::Builder::new()
         .name("nova-research".into())
         .spawn(work);
-    rx
+    (rx, stopped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_cost;
+
+    #[test]
+    fn leaves_the_cost_out_of_the_receipt() {
+        let receipt = "- **你要的**：甲\n- **花了多少**：0.1\n- **Cost**: 0.1\n- **做了什么**：乙";
+        let shown = without_cost(receipt);
+        assert!(shown.contains("甲") && shown.contains("乙"));
+        // 两种语言只会出现当前的一种，另一种照原样留着。
+        assert_eq!(shown.lines().count(), 3);
+    }
 }

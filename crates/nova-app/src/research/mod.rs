@@ -4,7 +4,13 @@ mod files;
 mod paper;
 mod prices;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use futures_util::StreamExt as _;
 use gpui_kit::{
@@ -18,7 +24,7 @@ use gpui_kit::{
     *,
 };
 use nova_core::tr;
-use nova_harness::{Document, Estimate, Money, Paper, Skill as _, Status, Step, show_amount};
+use nova_harness::{Document, Estimate, Paper, Skill as _, Status, Step};
 use nova_research::{Manuscript, Pack, Report};
 
 use self::{
@@ -48,8 +54,8 @@ const CARDS: [Card; 2] = [
         icon: IconName::BookOpen,
         title: ("看懂一篇论文", "Understand a paper"),
         text: (
-            "AI 讲给你听，每句话都标出原文出处，写完再独立核对一遍，最后给你一张验收单。开始前先告诉你大约花多少。",
-            "An AI explains it with a source for every point, a second pass checks it, and you get a receipt. You see the likely cost before it starts.",
+            "AI 讲给你听，每句话都标出原文出处，写完再独立核对一遍，最后给你一张验收单。",
+            "An AI explains it with a source for every point, a second pass checks it, and you get a receipt.",
         ),
         feature: Feature::Paper,
     },
@@ -116,7 +122,8 @@ enum Screen {
     Running {
         name: String,
         step: Option<Step>,
-        money: Option<Money>,
+        /// 设成 true 就不再发新的提问。
+        stopped: Arc<AtomicBool>,
     },
     Done(Box<Done>),
     Checked(Box<Checked>),
@@ -144,6 +151,11 @@ fn split_light(receipt: &str) -> (String, String) {
         }
     }
     (light, rest)
+}
+
+/// 大约要几分钟。试过的论文里，15 页约一分半，75 页约两分半。
+fn minutes(pages: usize) -> usize {
+    1 + pages.div_ceil(40)
 }
 
 fn numbers(pages: &[usize]) -> String {
@@ -342,7 +354,7 @@ impl ResearchView {
             return;
         };
         let name = ask.name.clone();
-        let mut updates = paper::start(
+        let (mut updates, stopped) = paper::start(
             ask.document.clone(),
             ask.choices[ask.writer].clone(),
             ask.choices[ask.checker].clone(),
@@ -352,7 +364,7 @@ impl ResearchView {
         let running = Screen::Running {
             name: name.clone(),
             step: None,
-            money: None,
+            stopped,
         };
         self.show(running, cx);
         let turn = self.turn;
@@ -384,14 +396,19 @@ impl ResearchView {
         .detach();
     }
 
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Screen::Running { stopped, .. } = &self.screen {
+            stopped.store(true, Ordering::Relaxed);
+        }
+        self.show(Screen::Home, cx);
+    }
+
     fn progress(&mut self, name: String, update: Update, cx: &mut Context<Self>) {
         match update {
-            Update::Step(step, money) => {
-                self.screen = Screen::Running {
-                    name,
-                    step: Some(step),
-                    money: Some(money),
-                };
+            Update::Step(next) => {
+                if let Screen::Running { step, .. } = &mut self.screen {
+                    *step = Some(next);
+                }
                 cx.notify();
             }
             Update::Done(Ok(finished)) => {
@@ -508,7 +525,7 @@ impl ResearchView {
             .small()
             .icon(IconName::ArrowLeft)
             .label(tr("科研", "Research"))
-            .on_click(cx.listener(|this, _, _, cx| this.show(Screen::Home, cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
     }
 
     fn render_ask(&self, ask: &Ask, cx: &mut Context<Self>) -> Div {
@@ -557,12 +574,12 @@ impl ResearchView {
             }))
         };
         let cost = match &ask.estimate {
-            Ok(estimate) => tr(
-                "大约花 {likely}，最多 {limit}，到了上限会自己停。价格是按公开标价估的，实际以平台账单为准。论文内容会发给上面选的模型。",
-                "About {likely}, at most {limit}; it stops at the limit. Prices are estimated from list prices, so your provider's bill is what counts. The paper is sent to the models chosen above.",
+            Ok(_) => tr(
+                "{n} 页的论文大约要 {minutes} 分钟。会消耗上面所选模型的额度，具体以平台账单为准；论文内容会发给它们。",
+                "A paper of {n} pages takes about {minutes} min. It uses the quota of the models chosen above, and the paper is sent to them.",
             )
-            .replace("{likely}", &show_amount(estimate.likely, paper::currency()))
-            .replace("{limit}", &show_amount(estimate.limit, paper::currency())),
+            .replace("{n}", &ask.document.pages.len().to_string())
+            .replace("{minutes}", &minutes(ask.document.pages.len()).to_string()),
             Err(reason) => reason.clone(),
         };
         div()
@@ -620,13 +637,7 @@ impl ResearchView {
             )
     }
 
-    fn render_running(
-        &self,
-        name: &str,
-        step: Option<Step>,
-        money: Option<Money>,
-        cx: &App,
-    ) -> Div {
+    fn render_running(&self, name: &str, step: Option<Step>, cx: &mut Context<Self>) -> Div {
         let steps = [
             (Step::Explaining, tr("写讲解", "Writing the explanation")),
             (
@@ -649,12 +660,6 @@ impl ResearchView {
                 .child(div().text_color(color).child(mark))
                 .child(label)
         });
-        let spent = money.map(|money| {
-            tr("已花 {money}", "Spent {money}").replace(
-                "{money}",
-                &nova_harness::show_money(money, paper::currency()),
-            )
-        });
         div()
             .flex()
             .flex_col()
@@ -665,11 +670,17 @@ impl ResearchView {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .children(spent.map(SharedString::from))
                     .child(tr(
-                        "一篇十几页的论文大约一分钟。可以切到别的对话，这里会继续。",
-                        "A paper of a dozen pages takes about a minute. You can switch to a chat; this keeps going.",
+                        "可以切到别的对话，这里会继续。取消后不再发新的提问，已经发出去的那一次仍会计入额度。",
+                        "You can switch to a chat; this keeps going. Cancelling sends no further requests, but the one already sent still counts.",
                     )),
+            )
+            .child(
+                div().flex().child(
+                    Button::new("research-cancel")
+                        .label(tr("取消", "Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                ),
             )
     }
 
@@ -812,7 +823,7 @@ impl Render for ResearchView {
                     ),
                 ),
             Screen::Ask(ask) => self.render_ask(ask, cx),
-            Screen::Running { name, step, money } => self.render_running(name, *step, *money, cx),
+            Screen::Running { name, step, .. } => self.render_running(&name.clone(), *step, cx),
             Screen::Done(done) => self.render_done(done, cx),
             Screen::Checked(checked) => self.render_checked(checked, cx),
         };
