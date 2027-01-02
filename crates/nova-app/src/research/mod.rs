@@ -201,6 +201,13 @@ fn numbers(pages: &[usize]) -> String {
 }
 
 impl ResearchView {
+    pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Screen::Figure(form) = &self.screen {
+            form.update(cx, |form, cx| form.language_changed(window, cx));
+        }
+        cx.notify();
+    }
+
     pub fn new(models: SharedModels) -> Self {
         Self {
             models,

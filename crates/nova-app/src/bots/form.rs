@@ -49,7 +49,48 @@ pub struct BotForm {
     _subscriptions: Vec<Subscription>,
 }
 
+/// 各个输入框里的提示，按名字、用处、做法、开场白、网址的顺序。
+fn hints() -> [&'static str; 5] {
+    [
+        tr("例如：周报助手", "For example: Weekly report"),
+        tr(
+            "一句话说清能帮什么忙",
+            "What it helps with, in one sentence",
+        ),
+        tr(
+            "像教新同事一样写：先做什么、再做什么、写成什么样、不要什么",
+            "Write it as if teaching a new colleague: what to do first, what next, how it should look, what to avoid",
+        ),
+        tr(
+            "每行一句，打开时可以直接点",
+            "One per line. You can click them when you open the bot",
+        ),
+        tr(
+            "每行一个网址，例如常看的网站或订阅源（RSS）",
+            "One address per line, such as a site or feed (RSS) you follow",
+        ),
+    ]
+}
+
 impl BotForm {
+    pub fn language_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let [name, purpose, instructions, starters, sources] = hints();
+        for (input, hint) in [(&self.name, name), (&self.purpose, purpose)] {
+            input.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+        }
+        for (input, hint) in [
+            (&self.instructions, instructions),
+            (&self.starters, starters),
+            (&self.sources, sources),
+        ] {
+            input.update(cx, |input, cx| input.set_placeholder(hint, window, cx));
+        }
+        if self.bot.id.is_empty() {
+            self.title = tr("新的 bot", "New bot").into();
+        }
+        cx.notify();
+    }
+
     pub fn new(
         bot: Bot,
         bots: Entity<Bots>,
@@ -57,6 +98,7 @@ impl BotForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let hints = hints();
         let mut line = |value: &str, hint: &'static str| {
             let value = value.to_string();
             cx.new(|cx| {
@@ -65,17 +107,8 @@ impl BotForm {
                     .placeholder(hint)
             })
         };
-        let name = line(
-            &bot.name,
-            tr("例如：周报助手", "For example: Weekly report"),
-        );
-        let purpose = line(
-            &bot.purpose,
-            tr(
-                "一句话说清能帮什么忙",
-                "What it helps with, in one sentence",
-            ),
-        );
+        let name = line(&bot.name, hints[0]);
+        let purpose = line(&bot.purpose, hints[1]);
         let mut area = |value: String, rows, hint: &'static str| {
             cx.new(|cx| {
                 TextareaState::new(window, cx)
@@ -84,30 +117,9 @@ impl BotForm {
                     .placeholder(hint)
             })
         };
-        let instructions = area(
-            bot.instructions.clone(),
-            6,
-            tr(
-                "像教新同事一样写：先做什么、再做什么、写成什么样、不要什么",
-                "Write it as if teaching a new colleague: what to do first, what next, how it should look, what to avoid",
-            ),
-        );
-        let starters = area(
-            bot.starters.join("\n"),
-            2,
-            tr(
-                "每行一句，打开时可以直接点",
-                "One per line. You can click them when you open the bot",
-            ),
-        );
-        let sources = area(
-            bot.sources.join("\n"),
-            2,
-            tr(
-                "每行一个网址，例如常看的网站或订阅源（RSS）",
-                "One address per line, such as a site or feed (RSS) you follow",
-            ),
-        );
+        let instructions = area(bot.instructions.clone(), 6, hints[2]);
+        let starters = area(bot.starters.join("\n"), 2, hints[3]);
+        let sources = area(bot.sources.join("\n"), 2, hints[4]);
         let title = if bot.id.is_empty() {
             tr("新的 bot", "New bot").into()
         } else {

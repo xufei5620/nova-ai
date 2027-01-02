@@ -113,10 +113,20 @@ pub struct MailForm {
     _subscriptions: Vec<Subscription>,
 }
 
+fn address_hint() -> &'static str {
+    tr("你的邮箱地址", "Your address")
+}
+
 impl MailForm {
+    pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.address.update(cx, |input, cx| {
+            input.set_placeholder(address_hint(), window, cx)
+        });
+        cx.notify();
+    }
+
     pub fn new(bots: Entity<Bots>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let address = cx
-            .new(|cx| InputState::new(window, cx).placeholder(tr("你的邮箱地址", "Your address")));
+        let address = cx.new(|cx| InputState::new(window, cx).placeholder(address_hint()));
         let password = cx.new(|cx| InputState::new(window, cx).masked(true));
         let servers = [(); 2].map(|_| cx.new(|cx| InputState::new(window, cx)));
         let mut subscriptions = vec![

@@ -280,6 +280,7 @@ impl TeamView {
         for member in self.members.values() {
             member.update(cx, |member, cx| member.language_changed(window, cx));
         }
+        self.form.language_changed(window, cx);
         cx.notify();
     }
 

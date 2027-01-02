@@ -182,7 +182,13 @@ impl SettingsView {
             .gap_1()
             .map(|this| match wide {
                 true => this.flex_col().w(px(150.)).flex_none().pt_8().pl_4(),
-                false => this.pt_4().px_8(),
+                // 内容从下面滚过去，要有一条线隔开。
+                false => this
+                    .flex_none()
+                    .py_3()
+                    .px_8()
+                    .border_b_1()
+                    .border_color(cx.theme().border),
             })
             .children(pages.map(|(page, icon, label)| {
                 Button::new(("settings-page", page as usize))

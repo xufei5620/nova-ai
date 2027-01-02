@@ -49,6 +49,15 @@ pub struct BotsView {
 }
 
 impl BotsView {
+    pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.screen {
+            Screen::Edit(form) => form.update(cx, |form, cx| form.language_changed(window, cx)),
+            Screen::Mail(form) => form.update(cx, |form, cx| form.language_changed(window, cx)),
+            _ => {}
+        }
+        cx.notify();
+    }
+
     pub fn new(
         bots: Entity<Bots>,
         models: SharedModels,
@@ -414,7 +423,12 @@ impl BotsView {
             .border_color(cx.theme().border)
             .cursor_pointer()
             .hover(|style| style.bg(cx.theme().secondary))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(BotsEvent::Start(id.clone()))))
+            .on_click(cx.listener(move |_, event: &ClickEvent, _, cx| {
+                // 连点“保存”时，第二下会落在刚露出来的卡片上，不算点它。
+                if event.click_count() < 2 {
+                    cx.emit(BotsEvent::Start(id.clone()))
+                }
+            }))
             .child(avatar(bot, px(36.), cx))
             .child(
                 div()

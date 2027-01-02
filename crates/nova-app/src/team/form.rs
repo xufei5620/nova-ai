@@ -35,6 +35,13 @@ pub(super) struct Form {
     pub setups: HashMap<AgentKind, Setup>,
 }
 
+fn role_hint() -> &'static str {
+    tr(
+        "负责什么？不写就由主 AI 安排",
+        "Responsible for what? Leave empty to let the lead decide",
+    )
+}
+
 impl Form {
     pub fn new(recent: Vec<PathBuf>) -> Self {
         Self {
@@ -96,6 +103,14 @@ impl Form {
         }
     }
 
+    pub fn language_changed(&self, window: &mut Window, cx: &mut Context<TeamView>) {
+        for (_, input) in &self.members {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(role_hint(), window, cx)
+            });
+        }
+    }
+
     pub fn add(
         &mut self,
         kind: AgentKind,
@@ -107,10 +122,7 @@ impl Form {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(role)
-                .placeholder(tr(
-                    "负责什么？不写就由主 AI 安排",
-                    "Responsible for what? Leave empty to let the lead decide",
-                ))
+                .placeholder(role_hint())
         });
         self.members.push((kind, input));
     }

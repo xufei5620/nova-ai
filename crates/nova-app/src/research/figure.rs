@@ -55,7 +55,20 @@ pub struct FigureForm {
     _subscription: Subscription,
 }
 
+fn hint() -> &'static str {
+    tr(
+        "想画什么图？例如：画出这篇论文的方法流程",
+        "What should it show? For example: the method of this paper",
+    )
+}
+
 impl FigureForm {
+    pub fn language_changed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.request
+            .update(cx, |input, cx| input.set_placeholder(hint(), window, cx));
+        cx.notify();
+    }
+
     pub fn new(
         models: SharedModels,
         file: Option<PathBuf>,
@@ -66,10 +79,7 @@ impl FigureForm {
             TextareaState::new(window, cx)
                 .auto_grow(3, 8)
                 .submit_on_enter(true)
-                .placeholder(tr(
-                    "想画什么图？例如：画出这篇论文的方法流程",
-                    "What should it show? For example: the method of this paper",
-                ))
+                .placeholder(hint())
                 .default_value(match &file {
                     Some(path) if !is_sheet(path) => {
                         tr("画出这篇论文的方法流程", "Draw the method of this paper")

@@ -540,6 +540,10 @@ impl Workspace {
             agent.update(cx, |agent, cx| agent.language_changed(window, cx));
         }
         self.bots.update(cx, |bots, cx| bots.language_changed(cx));
+        self.bots_view
+            .update(cx, |view, cx| view.language_changed(window, cx));
+        self.research
+            .update(cx, |view, cx| view.language_changed(window, cx));
         for studio in [&self.images, &self.videos] {
             studio.update(cx, |studio, cx| studio.language_changed(window, cx));
         }
