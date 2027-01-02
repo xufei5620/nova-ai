@@ -25,10 +25,14 @@ use crate::{
 
 /// 两段数据之间的最长等待。复杂的图要画好几分钟，中间没有任何数据。
 const DRAW_TIMEOUT: Duration = Duration::from_secs(600);
+/// 图片没取下来时，隔多久再试一次。
+const DOWNLOAD_PAUSE: Duration = Duration::from_secs(2);
 /// 回复正文的上限：图片用 base64 编码后大三分之一，流式时还带着别的事件。
 const MAX_BODY: usize = MAX_GENERATED_BYTES * 2;
-/// 遮罩最大的像素数，防止异常的图片占满内存。
-const MAX_MASK_PIXELS: u64 = 64_000_000;
+/// 能圈出一块的图最大的像素数，防止异常的图片占满内存。
+const MAX_MARKED_PIXELS: u64 = 64_000_000;
+/// 画了红框的图最长的一边。
+const MARKED_SIDE: u32 = 1024;
 
 /// 方形、横图和竖图。
 const SIMPLE: &[Ratio] = &[
@@ -186,6 +190,11 @@ pub fn draw_with(config: ProviderConfig, drawing: Drawing) -> EventStream {
     stream(|tx| async move { run(&config, &drawing, &tx).await })
 }
 
+/// 再取一次画好了但没取下来的图。`config` 是画它的接口。
+pub fn fetch_drawn(config: ProviderConfig, link: String) -> EventStream {
+    stream(|tx| async move { deliver(link, config.chat_endpoint(), config.is_direct(), &tx).await })
+}
+
 /// 除了图片以外的参数。
 fn fields(model: &str, drawing: &Drawing) -> Vec<(&'static str, Value)> {
     let options = DrawingOptions::of(model);
@@ -279,15 +288,6 @@ fn form(fields: Vec<(&'static str, Value)>, drawing: &Drawing) -> Result<Form, R
         let name = format!("{index}.{}", picture.kind.extension());
         form = form.part("image[]", file(name, picture.kind, picture.data.to_vec())?);
     }
-    if let (Some(area), Some(picture)) = (drawing.area, drawing.pictures.first()) {
-        let mask = mask(picture, area).ok_or_else(|| {
-            tr(
-                "这张图打不开，不能只改一块",
-                "This image cannot be opened, so a part of it cannot be edited",
-            )
-        })?;
-        form = form.part("mask", file("mask.png".into(), ImageKind::Png, mask)?);
-    }
     Ok(form)
 }
 
@@ -296,25 +296,61 @@ fn file(name: String, kind: ImageKind, data: Vec<u8>) -> Result<Part, RequestErr
     Ok(part.mime_str(kind.mime()).map_err(|_| unreadable())?)
 }
 
-/// 和图片一样大的遮罩，透明的地方让模型重画。
+/// 只改一块时，另外附一张画了红框的图，再用话说清楚位置。
 ///
-/// 颜色沿用原图：用全黑的遮罩时，出现过重画的地方发黑。
-fn mask(picture: &Picture, area: Area) -> Option<Vec<u8>> {
+/// 不用接口的遮罩：有的服务把它当成普通的图，圈出的地方会变成白块或黑块，改动还落在别处。
+fn point_out(drawing: &Drawing, area: Area) -> Option<Drawing> {
+    let picture = drawing.pictures.first()?;
+    let marked = Picture {
+        kind: ImageKind::Png,
+        data: mark(picture, area)?.into(),
+    };
+    let percent = |value: f32| ((value.clamp(0., 1.) * 100.).round() as u32).to_string();
+    let prompt = tr(
+        "修改第一张图。第二张图是同一张图，用红框标出了要改的区域：从左边 {left}% 到 {right}%，从上边 {top}% 到 {bottom}%。只在这个区域里做下面的修改：\n{prompt}\n改动要和周围自然融合，区域外的画面、构图和比例保持原样。结果里不要出现红框。",
+        "Edit the first image. The second image is the same one with a red box around the region to change: {left}% to {right}% from the left and {top}% to {bottom}% from the top. Make this change only inside that region:\n{prompt}\nBlend it in naturally. Keep everything outside the region, the composition and the proportions exactly as they are. Do not draw the red box in the result.",
+    )
+    .replace("{left}", &percent(area.left))
+    .replace("{right}", &percent(area.left + area.width))
+    .replace("{top}", &percent(area.top))
+    .replace("{bottom}", &percent(area.top + area.height))
+    .replace("{prompt}", &drawing.prompt);
+    let mut drawing = Drawing {
+        prompt,
+        area: None,
+        ..drawing.clone()
+    };
+    drawing.pictures.insert(1, marked);
+    Some(drawing)
+}
+
+/// 在图上画出红框。只用来指位置，太大的图先缩小。
+fn mark(picture: &Picture, area: Area) -> Option<Vec<u8>> {
     let reader = || ImageReader::new(Cursor::new(&picture.data)).with_guessed_format();
     let (width, height) = reader().ok()?.into_dimensions().ok()?;
-    if u64::from(width) * u64::from(height) > MAX_MASK_PIXELS {
+    if u64::from(width) * u64::from(height) > MAX_MARKED_PIXELS {
         return None;
     }
+    let image = reader().ok()?.decode().ok()?;
+    let image = match width.max(height) > MARKED_SIDE {
+        true => image.thumbnail(MARKED_SIDE, MARKED_SIDE),
+        false => image,
+    };
+    let mut image = image.into_rgb8();
+    let (width, height) = image.dimensions();
+    let line = (width.max(height) / 170).max(2);
     let at = |value: f32, size: u32| (value.clamp(0., 1.) * size as f32).round() as u32;
     let (left, right) = (at(area.left, width), at(area.left + area.width, width));
     let (top, bottom) = (at(area.top, height), at(area.top + area.height, height));
-    let mut mask = reader().ok()?.decode().ok()?.into_rgba8();
-    for (x, y, pixel) in mask.enumerate_pixels_mut() {
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
         let inside = (left..right).contains(&x) && (top..bottom).contains(&y);
-        pixel.0[3] = if inside { 0 } else { 255 };
+        let edge = x < left + line || x + line >= right || y < top + line || y + line >= bottom;
+        if inside && edge {
+            pixel.0 = [255, 0, 0];
+        }
     }
     let mut png = Cursor::new(Vec::new());
-    mask.write_to(&mut png, ImageFormat::Png).ok()?;
+    image.write_to(&mut png, ImageFormat::Png).ok()?;
     Some(png.into_inner())
 }
 
@@ -395,6 +431,16 @@ async fn run(
         )
         .into());
     }
+    let pointed = match drawing.area {
+        Some(area) => Some(point_out(drawing, area).ok_or_else(|| {
+            tr(
+                "这张图打不开，不能只改一块",
+                "This image cannot be opened, so a part of it cannot be edited",
+            )
+        })?),
+        None => None,
+    };
+    let drawing = pointed.as_ref().unwrap_or(drawing);
     if !matches!(Family::of(config.model()), Family::Gemini | Family::Jimeng) {
         return request(config, drawing, tx).await;
     }
@@ -528,6 +574,8 @@ async fn request(
         .is_some_and(|kind| kind.contains("event-stream"));
     let limit = MAX_BODY * drawing.count.max(1) as usize;
     let mut drawn = 0;
+    // 有一张没取下来也接着取别的，最后再说原因。
+    let mut lost = None;
     // 聊天接口的回复，收完才能认出里面的图片。
     let mut text = String::new();
     let mut show = async |found: Vec<Found>| -> Result<(), RequestError> {
@@ -535,7 +583,13 @@ async fn request(
             let bytes = match found {
                 Found::Encoded(text) => decode(&text),
                 Found::Link(link) if link.starts_with("data:") => decode(&link),
-                Found::Link(link) => Some(download(&link, &url, config.is_direct()).await?),
+                Found::Link(link) => {
+                    drawn += 1;
+                    if let Err(error) = deliver(link, &url, config.is_direct(), tx).await {
+                        lost.get_or_insert(error);
+                    }
+                    continue;
+                }
             };
             if let Some(image) = bytes.and_then(Attachment::generated) {
                 drawn += 1;
@@ -579,6 +633,9 @@ async fn request(
     }
     let (found, words) = split_pictures(&text);
     show(found).await?;
+    if let Some(error) = lost {
+        return Err(error);
+    }
     if drawn == 0 && !words.is_empty() {
         // 模型不肯画时会说原因。
         return Err(words.chars().take(300).collect::<String>().into());
@@ -606,8 +663,52 @@ fn decode(text: &str) -> Option<Vec<u8>> {
     BASE64_STANDARD.decode(text.trim()).ok()
 }
 
+/// 没取下来的原因。
+struct Lost {
+    error: RequestError,
+    /// 链接还有效，可以再取。
+    again: bool,
+}
+
+impl<T: Into<RequestError>> From<T> for Lost {
+    fn from(error: T) -> Self {
+        Self {
+            error: error.into(),
+            again: false,
+        }
+    }
+}
+
+/// 取下图片并发出去。网络一时不通时多试一次。
+async fn deliver(
+    link: String,
+    service: &Url,
+    direct: bool,
+    tx: &EventSender,
+) -> Result<(), RequestError> {
+    let mut result = download(&link, service, direct).await;
+    if matches!(&result, Err(lost) if lost.again) {
+        tokio::time::sleep(DOWNLOAD_PAUSE).await;
+        result = download(&link, service, direct).await;
+    }
+    match result {
+        Ok(data) => {
+            let image = Attachment::generated(data).ok_or_else(unreadable)?;
+            let _ = tx.unbounded_send(SessionEvent::Attachment(image));
+            Ok(())
+        }
+        Err(Lost { error, again }) => {
+            if again {
+                let reason = error.reason.clone();
+                let _ = tx.unbounded_send(SessionEvent::Undelivered { link, reason });
+            }
+            Err(error)
+        }
+    }
+}
+
 /// 有的模型只给图片的链接，而且很快过期，所以马上下载。不带密钥，链接可能在别的网站。
-async fn download(link: &str, service: &Url, direct: bool) -> Result<Vec<u8>, RequestError> {
+async fn download(link: &str, service: &Url, direct: bool) -> Result<Vec<u8>, Lost> {
     let refused = || {
         tr(
             "接口给的图片链接不安全，没有下载",
@@ -620,23 +721,42 @@ async fn download(link: &str, service: &Url, direct: bool) -> Result<Vec<u8>, Re
     if url.scheme() != "https" && !(same_host && service.scheme() == "http") {
         return Err(refused().into());
     }
+    let host = url.host_str().unwrap_or_default().to_string();
+    let unreachable = |proxy| {
+        Lost {
+        error: RequestError {
+            reason: tr(
+                "图片画好了，但没能从 {host} 取下来。请检查网络或 VPN",
+                "The image was drawn but could not be downloaded from {host}. Check your network or VPN",
+            )
+            .replace("{host}", &host),
+            proxy,
+        },
+        again: true,
+    }
+    };
     let route = Route::to(&url, direct)?;
     let response = match route.client.get(url).send().await {
         Ok(response) => response,
-        Err(error) => return Err(route.explain(error).await),
+        Err(error) => return Err(unreachable(route.explain(error).await.proxy)),
     };
-    if !response.status().is_success() {
+    let status = response.status();
+    if status.is_client_error() && !matches!(status.as_u16(), 408 | 429) {
         return Err(format!(
             "{} ({})",
             tr(
-                "图片画好了，但没能下载",
-                "The image was drawn but could not be downloaded"
+                "图片画好了，但下载链接已经失效",
+                "The image was drawn but its download link no longer works"
             ),
-            response.status().as_u16()
+            status.as_u16()
         )
         .into());
     }
-    read(response, &route, MAX_GENERATED_BYTES).await
+    if !status.is_success() {
+        return Err(unreachable(false));
+    }
+    let image = read(response, &route, MAX_GENERATED_BYTES).await;
+    image.map_err(|error| unreachable(error.proxy))
 }
 
 async fn read(
@@ -752,7 +872,42 @@ mod tests {
 
         let remote = Url::parse("https://service.invalid/v1/images/generations").unwrap();
         let refused = block_on(download("http://127.0.0.1:1/a.png", &remote, false));
-        assert!(refused.unwrap_err().reason.contains("不安全"));
+        assert!(refused.unwrap_err().error.reason.contains("不安全"));
+    }
+
+    #[test]
+    fn a_picture_that_did_not_arrive_can_be_fetched_again() {
+        let busy = ("503 Service Unavailable", "");
+        let (files, downloads) = serve_each(&[busy, busy, ("200 OK", "GIF89a")]);
+        let link = format!("{files}a.gif");
+        let here = BASE64_STANDARD.encode(PNG);
+        let body = format!(r#"{{"data":[{{"url":"{link}"}},{{"b64_json":"{here}"}}]}}"#);
+        let (url, _requests) = serve_once("200 OK", &body);
+        let lost = events(&url, "gpt-image-2.5");
+        let [
+            SessionEvent::Undelivered { link: kept, reason },
+            SessionEvent::Attachment(_),
+            SessionEvent::Failed(why),
+        ] = &lost[..]
+        else {
+            panic!("意外事件 {lost:?}");
+        };
+        assert_eq!((kept, reason), (&link, why));
+        assert!(reason.contains("127.0.0.1"), "{reason}");
+
+        let again = block_on(fetch_drawn(config(&url, "gpt-image-2.5"), link).collect::<Vec<_>>());
+        assert_eq!(picture(&again), b"GIF89a");
+        assert_eq!(downloads.iter().count(), 3);
+
+        // 链接过期了就没必要再取。
+        let (files, downloads) = serve_once("404 Not Found", "");
+        let gone = fetch_drawn(config(&url, "m"), format!("{files}a.gif"));
+        let gone: Vec<_> = block_on(gone.collect());
+        assert!(
+            matches!(&gone[..], [SessionEvent::Failed(why)] if why.contains("404")),
+            "{gone:?}"
+        );
+        assert_eq!(downloads.iter().count(), 1);
     }
 
     #[test]
@@ -870,7 +1025,7 @@ mod tests {
     }
 
     #[test]
-    fn edits_send_the_pictures_and_a_mask() {
+    fn edits_point_out_the_area() {
         let mut png = Cursor::new(Vec::new());
         let blank = RgbaImage::from_pixel(20, 10, Rgba([9, 9, 9, 255]));
         blank.write_to(&mut png, ImageFormat::Png).unwrap();
@@ -884,11 +1039,12 @@ mod tests {
             width: 0.5,
             height: 0.5,
         };
-        let mask = image::load_from_memory(&mask(&picture, area).unwrap()).unwrap();
-        let mask = mask.to_rgba8();
-        assert_eq!(mask.dimensions(), (20, 10));
-        let alpha = |x, y| mask.get_pixel(x, y).0[3];
-        assert_eq!((alpha(9, 0), alpha(10, 4), alpha(10, 5)), (255, 0, 255));
+        let marked = image::load_from_memory(&mark(&picture, area).unwrap()).unwrap();
+        let marked = marked.to_rgb8();
+        assert_eq!(marked.dimensions(), (20, 10));
+        let red = |x, y| marked.get_pixel(x, y).0 == [255, 0, 0];
+        assert!(red(10, 0) && red(19, 4) && red(15, 1));
+        assert!(!red(9, 0) && !red(10, 5) && !red(13, 2));
 
         let body = format!(
             r#"{{"data":[{{"b64_json":"{}"}}]}}"#,
@@ -903,9 +1059,9 @@ mod tests {
         assert_eq!(super::tests::picture(&events), PNG);
         let request = requests.recv().unwrap();
         assert!(request.starts_with("POST /v1/images/edits "), "{request}");
-        assert_eq!(request.matches("name=\"image[]\"").count(), 2);
-        assert!(request.contains("name=\"mask\"; filename=\"mask.png\""));
-        assert!(request.contains("戴上帽子"));
+        assert_eq!(request.matches("name=\"image[]\"").count(), 3);
+        assert!(!request.contains("name=\"mask\""));
+        assert!(request.contains("戴上帽子") && request.contains("50%"));
 
         let refused: Vec<_> =
             block_on(draw_with(super::tests::config(&url, "dall-e-3"), drawing).collect());

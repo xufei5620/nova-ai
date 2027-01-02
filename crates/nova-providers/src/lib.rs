@@ -19,7 +19,7 @@ pub use account::{
 };
 pub use complete::{Completion, Usage, complete};
 pub use http::{ConfigError, HttpBackend, Protocol, ProviderConfig};
-pub use images::{DrawingOptions, draw, draw_with};
+pub use images::{DrawingOptions, draw, draw_with, fetch_drawn};
 pub use models::{ModelList, list_models};
 pub use route::RequestError;
 pub use videos::{FilmEvent, FilmOptions, FilmStream, extend, film, follow};

@@ -69,6 +69,7 @@ impl Studio {
                 tr("往后接", "Extended by"),
                 seconds_label(MORE_SECONDS)
             ),
+            from: None,
             root: Some(work.root.clone()),
             provider,
             model,
@@ -309,14 +310,12 @@ impl Studio {
                 .get(next)
                 .is_some_and(|work| work.state == WorkState::Running)
         });
-        let failed =
-            detail
-                .next
-                .as_ref()
-                .and_then(|next| match &self.works.read(cx).get(next)?.state {
-                    WorkState::Failed(reason) => Some(reason.clone()),
-                    _ => None,
-                });
+        let next = detail.next.as_ref();
+        let next = next.and_then(|next| self.works.read(cx).get(next).cloned());
+        let failed = next.and_then(|work| match &work.state {
+            WorkState::Failed(reason) => Some((reason.clone(), work)),
+            _ => None,
+        });
         let status = if busy {
             let text = tr(
                 "正在改，可以先去做别的",
@@ -332,9 +331,19 @@ impl Studio {
                     .child(Spinner::new().small())
                     .child(text),
             )
-        } else if let Some(reason) = failed {
-            let text = div().text_center().text_sm().text_color(cx.theme().danger);
-            Some(text.child(SharedString::from(reason)))
+        } else if let Some((reason, work)) = failed {
+            let text = div().text_color(cx.theme().danger);
+            Some(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .child(text.child(SharedString::from(reason)))
+                    .children(self.render_remedy(&work, cx)),
+            )
         } else {
             picking.then(|| {
                 let text = match detail.area {
@@ -350,7 +359,7 @@ impl Studio {
                 div().text_center().text_sm().text_color(muted).child(text)
             })
         };
-        let ideas = (!video && can_edit && !busy).then(|| {
+        let ideas = (!video && can_edit && !busy && !picking).then(|| {
             div().flex().flex_wrap().justify_center().gap_2().children(
                 ideas().into_iter().enumerate().map(|(index, idea)| {
                     Button::new(("studio-idea", index))

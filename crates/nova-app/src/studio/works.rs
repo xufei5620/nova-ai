@@ -11,8 +11,12 @@ use std::{
 
 use futures_util::StreamExt as _;
 use gpui_kit::{prelude::*, *};
-use nova_core::{Attachment, AttachmentContent, Drawing, Film, Picture, SessionEvent, tr};
-use nova_providers::{FilmEvent, FilmStream, draw_with, extend, film, follow};
+use nova_core::{
+    Attachment, AttachmentContent, Drawing, EventStream, Film, Picture, SessionEvent, tr,
+};
+use nova_providers::{
+    FilmEvent, FilmStream, ProviderConfig, draw_with, extend, fetch_drawn, film, follow,
+};
 use nova_store::{Store, Work, WorkKind, WorkState};
 
 use crate::model::{Provider, SharedModels};
@@ -27,15 +31,33 @@ pub struct Order {
     /// 用户写的描述，不含按设置加上去的话。
     pub prompt: String,
     pub detail: String,
-    /// 改自哪个作品。
+    /// 改自哪个作品，和它最早的那个版本。
+    pub from: Option<String>,
     pub root: Option<String>,
     pub provider: Provider,
     pub model: String,
 }
 
+/// 发给模型的全部要求。没做成时可以原样再来一次。
+#[derive(Debug, Clone)]
+pub enum Ask {
+    Draw(Drawing),
+    Film(Film),
+}
+
+/// 没做成的作品能怎样补救。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remedy {
+    /// 图画好了，只差下载。
+    Fetch,
+    Again,
+}
+
 /// 视频做到哪一步了。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Stage {
+    /// 图画好了，正在重新下载。
+    Fetching,
     Queued,
     Progress(u8),
     /// 暂时取不到，可以再试。
@@ -61,6 +83,8 @@ pub struct Works {
     list: Vec<Work>,
     jobs: Vec<Job>,
     stages: HashMap<String, Stage>,
+    /// 还没做成的作品是怎么要的。只记这次打开软件以后的。
+    asks: HashMap<String, (Order, Ask)>,
     /// 有封面的视频。
     posters: HashSet<String>,
     /// 存不进数据库时的说明。
@@ -157,6 +181,7 @@ impl Works {
             list: Vec::new(),
             jobs: Vec::new(),
             stages: HashMap::new(),
+            asks: HashMap::new(),
             posters: HashSet::new(),
             notice: None,
         }
@@ -168,7 +193,8 @@ impl Works {
                 continue;
             }
             // 上次没做完的图接不回来；视频有编号就能接着取。
-            if work.state == WorkState::Running && work.task.is_none() {
+            let lost = work.kind == WorkKind::Image || work.task.is_none();
+            if work.state == WorkState::Running && lost {
                 work.state = WorkState::Failed(
                     tr(
                         "软件关掉时还没做完",
@@ -203,6 +229,27 @@ impl Works {
     pub fn is_running(&self, kind: WorkKind) -> bool {
         self.list(kind)
             .any(|work| work.state == WorkState::Running && self.in_hand(&work.id))
+    }
+
+    #[cfg(test)]
+    pub fn jobs_done(&self) -> bool {
+        self.jobs.is_empty()
+    }
+
+    /// 没做成的作品还能怎么办。
+    pub fn remedy(&self, work: &Work) -> Option<Remedy> {
+        if !matches!(work.state, WorkState::Failed(_)) {
+            None
+        } else if work.kind == WorkKind::Image && work.task.is_some() {
+            Some(Remedy::Fetch)
+        } else {
+            self.asks.contains_key(&work.id).then_some(Remedy::Again)
+        }
+    }
+
+    /// 没做成的作品当时是怎么要的。
+    pub fn ask(&self, id: &str) -> Option<&(Order, Ask)> {
+        self.asks.get(id)
     }
 
     fn in_hand(&self, id: &str) -> bool {
@@ -283,6 +330,7 @@ impl Works {
         self.stages.remove(id);
         match file {
             Ok(file) => {
+                self.asks.remove(id);
                 self.change(
                     id,
                     |work| (work.file, work.state) = (Some(file), WorkState::Done),
@@ -306,21 +354,81 @@ impl Works {
 
     /// 画图或改图。返回这次要画的作品编号。
     pub fn draw(&mut self, order: Order, drawing: Drawing, cx: &mut Context<Self>) -> Vec<String> {
-        let config = {
-            let models = self.models.borrow();
-            let config = models.ready.get(&order.provider);
-            config.map(|config| config.with_model(&order.model))
-        };
-        let Some(config) = config else {
+        let Some(config) = self.config(order.provider, &order.model) else {
             return Vec::new();
         };
         let works: Vec<String> = (0..drawing.count.max(1))
             .map(|_| self.begin(WorkKind::Image, &order, cx))
             .collect();
+        for id in &works {
+            // 再来时只补这一张。
+            let one = Drawing {
+                count: 1,
+                ..drawing.clone()
+            };
+            self.asks
+                .insert(id.clone(), (order.clone(), Ask::Draw(one)));
+        }
+        self.collect(works.clone(), draw_with(config, drawing), cx);
+        works
+    }
+
+    fn config(&self, provider: Provider, model: &str) -> Option<ProviderConfig> {
+        let models = self.models.borrow();
+        Some(models.ready.get(&provider)?.with_model(model))
+    }
+
+    /// 没做成的再来一次：能下载的重新下载，别的按原来的要求重做。位置不变。
+    pub fn retry(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(work) = self.get(id).filter(|_| !self.in_hand(id)) else {
+            return;
+        };
+        let Some(remedy) = self.remedy(work) else {
+            return;
+        };
+        let link = work.task.clone();
+        let provider = Provider::from_key(&work.provider);
+        let model = work.model.clone();
+        let Some(config) = provider.and_then(|provider| self.config(provider, &model)) else {
+            let missing = tr(
+                "做它的模型接口现在没有设置好，请先到设置里看看",
+                "The service that made this is not set up. Check Settings first",
+            );
+            self.notice = Some(missing.into());
+            return cx.notify();
+        };
+        let ask = self.asks.get(id).map(|(_, ask)| ask.clone());
+        self.notice = None;
+        self.stages.remove(id);
+        match (remedy, link, ask) {
+            (Remedy::Fetch, Some(link), _) => {
+                self.change(id, |work| work.state = WorkState::Running, cx);
+                self.stages.insert(id.into(), Stage::Fetching);
+                self.collect(vec![id.into()], fetch_drawn(config, link), cx);
+            }
+            (_, _, Some(ask)) => {
+                // 旧编号是没做成的那次的，不能留着。
+                self.change(
+                    id,
+                    |work| (work.task, work.state) = (None, WorkState::Running),
+                    cx,
+                );
+                match ask {
+                    Ask::Draw(drawing) => {
+                        self.collect(vec![id.into()], draw_with(config, drawing), cx)
+                    }
+                    Ask::Film(request) => self.watch(id.into(), film(config, request), cx),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 等图片一张张到，放进 `works` 里。
+    fn collect(&mut self, works: Vec<String>, mut events: EventStream, cx: &mut Context<Self>) {
         // 新的在前，所以先画好的放最后一个，看起来从左到右依次出现时不跳动。
         let mut waiting: VecDeque<String> = works.iter().rev().cloned().collect();
         let (first, folder) = (works[0].clone(), self.folder.clone());
-        let mut events = draw_with(config, drawing);
         let task = cx.spawn(async move |this, cx| {
             let mut reason: String = tr(
                 "模型没有返回图片，可以换个说法再试",
@@ -347,6 +455,15 @@ impl Works {
                             this.finished(&id, file, cx);
                         });
                     }
+                    SessionEvent::Undelivered { link, reason } => {
+                        let Some(id) = waiting.pop_front() else {
+                            continue;
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            this.fail(&id, &reason, cx);
+                            this.change(&id, |work| work.task = Some(link), cx);
+                        });
+                    }
                     SessionEvent::Failed(why) | SessionEvent::ProxyFailed(why) => reason = why,
                     _ => {}
                 }
@@ -354,29 +471,27 @@ impl Works {
             let _ = this.update(cx, |this, cx| {
                 for id in waiting {
                     this.fail(&id, &reason, cx);
+                    // 重新下载时发现链接失效了，以后只能重画。
+                    this.change(&id, |work| work.task = None, cx);
                 }
                 this.end_job(&first);
                 cx.notify();
             });
         });
-        self.jobs.push(Job {
-            works: works.clone(),
-            _task: task,
-        });
-        works
+        self.jobs.push(Job { works, _task: task });
+        cx.notify();
     }
 
     /// 做一个视频。
     pub fn film(&mut self, order: Order, request: Film, cx: &mut Context<Self>) -> Option<String> {
-        let config = {
-            let models = self.models.borrow();
-            models.ready.get(&order.provider)?.with_model(&order.model)
-        };
+        let config = self.config(order.provider, &order.model)?;
         let id = self.begin(WorkKind::Video, &order, cx);
         let poster = request.first.as_ref().or(request.references.first());
         if let Some(poster) = poster.cloned() {
             self.save_poster(id.clone(), poster.data, cx);
         }
+        let ask = (order, Ask::Film(request.clone()));
+        self.asks.insert(id.clone(), ask);
         self.watch(id.clone(), film(config, request), cx);
         Some(id)
     }
@@ -384,11 +499,7 @@ impl Works {
     /// 把做好的视频往后接几秒。
     pub fn extend(&mut self, from: &str, order: Order, seconds: u32, cx: &mut Context<Self>) {
         let source = self.get(from).and_then(|work| self.file(work));
-        let config = {
-            let models = self.models.borrow();
-            let config = models.ready.get(&order.provider);
-            config.map(|config| config.with_model(&order.model))
-        };
+        let config = self.config(order.provider, &order.model);
         let (Some(source), Some(config)) = (source, config) else {
             return;
         };
@@ -455,9 +566,8 @@ impl Works {
 
     pub fn follow(&mut self, id: &str, cx: &mut Context<Self>) {
         let config = self.get(id).and_then(|work| {
-            let models = self.models.borrow();
-            let config = models.ready.get(&Provider::from_key(&work.provider)?)?;
-            Some((config.with_model(&work.model), work.task.clone()?))
+            let config = self.config(Provider::from_key(&work.provider)?, &work.model)?;
+            Some((config, work.task.clone()?))
         });
         if let Some((config, task)) = config.filter(|_| !self.in_hand(id)) {
             self.stages.remove(id);
@@ -551,6 +661,7 @@ impl Works {
         })
         .detach();
         self.stages.remove(id);
+        self.asks.remove(id);
         drop(self.store.delete_work(id));
         cx.notify();
     }
