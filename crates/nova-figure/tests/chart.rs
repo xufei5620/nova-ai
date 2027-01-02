@@ -3,8 +3,8 @@
 use futures_executor::block_on;
 use nova_core::{Backend, EventStream, Message, SessionEvent, event_channel};
 use nova_figure::{
-    AskError, Chart, ChartError, ChartKind, ChartSpec, Figure, Fonts, Scene, Table, TableError,
-    choose_chart, draw_chart, edit_part,
+    AskError, Chart, ChartError, ChartKind, ChartSpec, Combine, Figure, Fonts, Scene, Table,
+    TableError, choose_chart, draw_chart, edit_part,
 };
 
 fn table(text: &str) -> Table {
@@ -17,6 +17,9 @@ fn spec(kind: ChartKind, x: &str, y: &[&str]) -> ChartSpec {
         x: x.into(),
         y: y.iter().map(|name| name.to_string()).collect(),
         error: Vec::new(),
+        series: None,
+        combine: None,
+        only: Default::default(),
         title: "标题".into(),
         x_label: x.into(),
         y_label: "数值".into(),
@@ -37,6 +40,61 @@ fn notes(figure: &Figure) -> Vec<(String, String)> {
         .filter(|part| part.note.contains("表格第"))
         .map(|part| (part.title, part.note))
         .collect()
+}
+
+/// 一行一条记录的表格：按列分组、相加、只挑一部分，都由程序来算，并写明出处。
+#[test]
+fn combines_rows_of_a_long_table() {
+    let long = table(
+        "月份,门店,品类,金额\n1月,甲,茶,10.5\n1月,甲,饼,2\n1月,乙,茶,7\n2月,甲,茶,4\n2月,乙,茶,\n2月,乙,饼,1\n",
+    );
+    let mut wanted = spec(ChartKind::Line, "月份", &["金额"]);
+    wanted.series = Some("门店".into());
+    let (names, unsplit) = (["1月".to_string()], draw_chart(&long, &wanted));
+    assert_eq!(unsplit.unwrap_err(), ChartError::Repeated(names[0].clone()));
+
+    wanted.combine = Some(Combine::Sum);
+    let (chart, _) = draw(&long, &wanted);
+    let parts = chart.figure.parts();
+    let noted: Vec<_> = parts.iter().map(|part| part.note.as_str()).collect();
+    for note in [
+        "甲: 12.5（表格里 2 行相加）",
+        "乙: 7（表格第 4 行）",
+        "甲: 4（表格第 5 行）",
+        "乙: 1（表格第 7 行）",
+    ] {
+        assert!(noted.contains(&note), "{note} {noted:?}");
+    }
+    assert_eq!(chart.missing, 1);
+    assert_eq!(chart.note.as_deref(), Some("“月份”相同的几行已相加"));
+
+    wanted.series = None;
+    wanted.combine = Some(Combine::Average);
+    wanted.only.insert("品类".into(), vec!["茶".into()]);
+    let (chart, _) = draw(&long, &wanted);
+    let parts = chart.figure.parts();
+    assert!(
+        parts
+            .iter()
+            .any(|part| part.note.contains("8.75（表格里 2 行的平均）"))
+    );
+    assert!(chart.note.unwrap().contains("“品类”是茶"));
+
+    wanted.only.insert("品类".into(), vec!["汤".into()]);
+    assert_eq!(draw_chart(&long, &wanted).unwrap_err(), ChartError::NoRows);
+
+    // 散点图按列分颜色，每一行仍是一个点。
+    let points = table("身高,体重,班\n150,40,一\n150,42,一\n160,50,二\n");
+    let mut wanted = spec(ChartKind::Scatter, "身高", &["体重"]);
+    wanted.series = Some("班".into());
+    let (chart, _) = draw(&points, &wanted);
+    assert_eq!(notes(&chart.figure).len(), 3);
+    assert_eq!(chart.missing, 0);
+
+    // 模型没写或写成空的都算没有。
+    let json = r#"{"kind":"bar","x":"月份","y":["金额"],"series":null,"combine":"mean","only":{}}"#;
+    let read: ChartSpec = serde_json::from_str(json).unwrap();
+    assert_eq!(read.combine, Some(Combine::Average));
 }
 
 #[test]

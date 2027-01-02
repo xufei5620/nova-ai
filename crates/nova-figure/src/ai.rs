@@ -38,6 +38,16 @@ pub const FIGURE_RULES: &str = "\
 - 箭头用 <marker>，在 <defs> 里定义。箭头不穿过文字和框，连到框的边上。
 - 排列整齐，间距一致，文字不重叠。";
 
+/// 数据图的 JSON 怎样写。聊天里顺手画数据图时也用它。
+pub const CHART_RULES: &str = "\
+{\"kind\": \"bar、line 或 scatter\", \"x\": \"横轴用的列名\", \"y\": [\"数值列名\"], \
+\"error\": [\"每个数值列对应的误差列名，没有就是 null\"], \"series\": \"按哪一列分成几组，没有就是 null\", \
+\"combine\": \"sum、average、count 或 null\", \"only\": {\"列名\": [\"只要这些内容的行\"]}, \
+\"title\": \"标题\", \"x_label\": \"横轴名称\", \"y_label\": \"纵轴名称和单位\"}
+- 一行一条记录的表格（例如每行写着月份、门店、金额）：要按门店比较时，series 写“门店”，y 只写“金额”这一列，最多分 8 组。
+- 同一个位置有好几行时，combine 写怎么合并：金额、数量这类用 sum，比率、分数、单价用 average，数有几条用 count。正好一行时写 null。
+- 只要其中一部分时用 only，内容照抄表格；不用时写 {}。程序会挑行和计算，不要自己算。";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AskError {
     /// 模型没有答完，带上原因。
@@ -204,10 +214,7 @@ pub async fn choose_chart(
     let sample = serde_json::json!({ "columns": table.headers(), "rows": rows });
     let prompt = format!(
         "用户有一张表格，要画成一张数据图。你只选图的样子，程序会用整张表格的数据来画。\n\
-         只回答一个 JSON，不加说明：\n\
-         {{\"kind\": \"bar、line 或 scatter\", \"x\": \"横轴用的列名\", \"y\": [\"数值列名\"], \
-         \"error\": [\"每个数值列对应的误差列名，没有就是 null\"], \"title\": \"标题\", \
-         \"x_label\": \"横轴名称\", \"y_label\": \"纵轴名称和单位\"}}\n\
+         只回答一个 JSON，不加说明：\n{CHART_RULES}\n\
          - 列名照抄，不能自己编。比较类别用 bar，随时间或连续量变化用 line，看两个数值的关系用 scatter。\n\
          - 单位或大小差很多的列不要放在一起，只选和要求最有关的。没有误差列时 error 写 []。\n\
          - 标题只说画的是什么，不写结论和数字。表格没写单位就不写单位。用要求所用的语言。\n\

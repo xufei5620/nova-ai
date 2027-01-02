@@ -40,6 +40,8 @@ pub struct Table {
     rows: Vec<Vec<String>>,
     /// 每一行在原文件里的行号，写进注释方便核对。
     lines: Vec<u64>,
+    /// 汇总出来的表格里，每一格是从哪里来的。原样的表格没有。
+    sources: Vec<Vec<String>>,
 }
 
 impl Table {
@@ -94,7 +96,43 @@ impl Table {
             headers,
             rows,
             lines,
+            sources: Vec::new(),
         })
+    }
+
+    /// 汇总出来的表格，每一格带上它的出处。
+    pub(crate) fn gathered(
+        headers: Vec<String>,
+        rows: Vec<Vec<String>>,
+        sources: Vec<Vec<String>>,
+    ) -> Self {
+        Self {
+            headers,
+            lines: vec![0; rows.len()],
+            rows,
+            sources,
+        }
+    }
+
+    /// 只留下一部分行，行号不变。
+    pub(crate) fn keep(&self, wanted: impl Fn(&[String]) -> bool) -> Self {
+        let kept = self.rows.iter().zip(&self.lines);
+        let kept = kept.filter(|(row, _)| wanted(row));
+        let (rows, lines) = kept.map(|(row, line)| (row.clone(), *line)).unzip();
+        Self {
+            headers: self.headers.clone(),
+            rows,
+            lines,
+            sources: Vec::new(),
+        }
+    }
+
+    /// 这一格的数来自哪里，写进注释方便核对。
+    pub(crate) fn source(&self, row: usize, column: usize) -> String {
+        match self.sources.get(row) {
+            Some(sources) => sources[column].clone(),
+            None => line(self.lines[row]),
+        }
     }
 
     pub fn headers(&self) -> &[String] {
@@ -123,6 +161,10 @@ impl Table {
             .peekable();
         cells.peek().is_some() && cells.all(|cell| number(cell).is_some())
     }
+}
+
+pub(crate) fn line(number: u64) -> String {
+    tr("表格第 {n} 行", "line {n} of the table").replace("{n}", &number.to_string())
 }
 
 /// 没有名字或重名的列补上编号，画图时才能指明是哪一列。

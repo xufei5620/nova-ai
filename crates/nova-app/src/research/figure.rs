@@ -300,7 +300,7 @@ async fn chart(
         "Every number was taken from the table by the program; click one to see its row.",
     )
     .to_string();
-    note.extend(figures::missing(chart.missing).map(|missing| format!("\n\n{missing}")));
+    note.extend(figures::told(&chart).map(|told| format!("\n\n{told}")));
     Ok((chart.figure, note))
 }
 

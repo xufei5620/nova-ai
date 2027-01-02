@@ -1,13 +1,18 @@
 //! 用表格里的数据画图。位置和高低全部由这里的代码按数据算，AI 最多只能选用哪几列、
 //! 画成什么样子。每个柱子和点都是一个部分，注释里写着原来的数值和在表格第几行。
 
-use std::{collections::HashSet, fmt, fmt::Write as _};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+    fmt::Write as _,
+};
 
 use nova_core::tr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Figure, Table,
+    gather::gather,
     svg::{DATA, escape},
     table::{is_missing, number},
 };
@@ -38,6 +43,17 @@ pub enum ChartKind {
     Scatter,
 }
 
+/// 一个位置上有好几行时怎么合成一个数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Combine {
+    Sum,
+    #[serde(alias = "mean", alias = "avg")]
+    Average,
+    /// 数有几行。
+    Count,
+}
+
 /// 图的样子。列都用列名指明，里面没有任何数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChartSpec {
@@ -47,6 +63,14 @@ pub struct ChartSpec {
     /// 和 `y` 一一对应的误差列，画成误差线。
     #[serde(default)]
     pub error: Vec<Option<String>>,
+    /// 按这一列的内容分成几组，每组一条线或一种颜色。
+    #[serde(default)]
+    pub series: Option<String>,
+    #[serde(default)]
+    pub combine: Option<Combine>,
+    /// 只用这些列是这些内容的行。
+    #[serde(default)]
+    pub only: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub title: String,
     #[serde(default)]
@@ -83,6 +107,9 @@ impl ChartSpec {
             },
             y,
             error: Vec::new(),
+            series: None,
+            combine: None,
+            only: BTreeMap::new(),
             title: String::new(),
         })
     }
@@ -99,6 +126,12 @@ pub enum ChartError {
     /// 同一个横轴值有好几行。取平均会改变数据的含义，不能替用户决定。
     Repeated(String),
     TooMany,
+    /// 按这一列分组，组太多。
+    TooManyGroups(String),
+    /// 分组时只能画一列数。
+    OneValue,
+    /// 按条件挑不出任何一行。
+    NoRows,
 }
 
 impl fmt::Display for ChartError {
@@ -124,14 +157,27 @@ impl fmt::Display for ChartError {
                 f,
                 "“{value}”{}",
                 tr(
-                    "在表格里有好几行。请先汇总成一行，或改画散点图",
-                    " appears in several rows. Combine them first, or use a scatter plot"
+                    "在表格里有好几行。可以说清楚要相加、取平均，还是按哪一列分开画",
+                    " appears in several rows. Say whether to add them up, average them, or split them by a column"
                 )
             ),
             Self::TooMany => f.write_str(tr(
                 "数据太多，一张图放不下",
                 "There is too much data for one figure",
             )),
+            Self::TooManyGroups(name) => write!(
+                f,
+                "“{name}”{}",
+                tr(
+                    "分出来的组超过 8 个，请说清楚只画哪几个",
+                    " has more than 8 groups. Say which ones to draw"
+                )
+            ),
+            Self::OneValue => f.write_str(tr(
+                "分组画的时候只能选一个数值列",
+                "Choose one value column when splitting into groups",
+            )),
+            Self::NoRows => f.write_str(tr("表格里没有符合条件的行", "No rows in the table match")),
         }
     }
 }
@@ -143,6 +189,8 @@ pub struct Chart {
     pub figure: Figure,
     /// 空着、没有画出来的单元格有几个。要告诉用户，不能悄悄略过。
     pub missing: usize,
+    /// 挑过行或合并过行时，说明是怎么做的。也要告诉用户。
+    pub note: Option<String>,
 }
 
 struct Value {
@@ -154,6 +202,7 @@ struct Value {
 
 struct Series<'a> {
     name: &'a str,
+    column: usize,
     color: &'static str,
     marker: usize,
     /// 每行一个，空着的没有。
@@ -161,6 +210,21 @@ struct Series<'a> {
 }
 
 pub fn draw_chart(table: &Table, spec: &ChartSpec) -> Result<Chart, ChartError> {
+    match gather(table, spec)? {
+        Some(gathered) => {
+            let chart = draw_plain(&gathered.table, &gathered.spec)?;
+            Ok(Chart {
+                missing: gathered.missing.unwrap_or(chart.missing),
+                note: Some(gathered.note),
+                ..chart
+            })
+        }
+        None => draw_plain(table, spec),
+    }
+}
+
+/// 每个位置正好对应表格里的一格。
+fn draw_plain(table: &Table, spec: &ChartSpec) -> Result<Chart, ChartError> {
     let find = |name: &str| {
         let column = table.column(name);
         column.ok_or_else(|| ChartError::NoColumn(name.into()))
@@ -238,6 +302,7 @@ pub fn draw_chart(table: &Table, spec: &ChartSpec) -> Result<Chart, ChartError> 
         missing += values.iter().filter(|value| value.is_none()).count();
         series.push(Series {
             name: &table.headers()[column],
+            column,
             color: COLORS[index],
             marker: index,
             values,
@@ -248,7 +313,11 @@ pub fn draw_chart(table: &Table, spec: &ChartSpec) -> Result<Chart, ChartError> 
     plot.draw();
     let svg = plot.finish();
     let figure = Figure::parse(&svg).expect("程序写出的图一定读得回来");
-    Ok(Chart { figure, missing })
+    Ok(Chart {
+        figure,
+        missing,
+        note: None,
+    })
 }
 
 /// 整齐的刻度：1、2、5 乘以 10 的整数次方。
@@ -663,13 +732,13 @@ impl<'a> Plot<'a> {
             Some((_, text)) => format!(" ± {text}"),
             None => String::new(),
         };
-        let line = self.table.line(row);
+        let source = self.table.source(row, series.column);
         let note = format!(
-            "{}: {}{error}{}{line}{}",
+            "{}: {}{error}{}{source}{}",
             series.name,
             value.text,
-            tr("（表格第 ", " (line "),
-            tr(" 行）", " of the table)")
+            tr("（", " ("),
+            tr("）", ")")
         );
         (title, note)
     }

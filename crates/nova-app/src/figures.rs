@@ -6,7 +6,9 @@ use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::{component::ActiveTheme as _, prelude::*, *};
 use nova_core::{Attachment, AttachmentContent, Document, DocumentKind, Message, Role, tr};
-use nova_figure::{ChartSpec, FIGURE_RULES, Figure, Fonts, Scene, Table, draw_chart};
+use nova_figure::{
+    CHART_RULES, Chart, ChartSpec, FIGURE_RULES, Figure, Fonts, Scene, Table, draw_chart,
+};
 
 use crate::{chat_view::ChatView, draw_request::wants_change, figure_view::to_image};
 
@@ -91,9 +93,7 @@ pub fn with_rules(history: &[Message], can_draw: bool) -> Option<Vec<Message>> {
          程序会把它变成可以点选和编辑的图。代码块外面只写一两句话，不提代码和 fill 这类属性；用户想再改，可以点“编辑和导出”，或直接说。\n{FIGURE_RULES}\n\
          二、要用表格里的数据画柱状图、折线图或散点图：不要写 SVG，也不要抄数字，放一个 ```nova-chart 代码块，\
          程序会用整张表格来画。内容是一个 JSON：\
-         {{\"kind\": \"bar、line 或 scatter\", \"x\": \"横轴用的列名\", \"y\": [\"数值列名\"], \
-         \"error\": [\"每个数值列对应的误差列名，没有就是 null\"], \"title\": \"标题\", \
-         \"x_label\": \"横轴名称\", \"y_label\": \"纵轴名称和单位\"}}。列名照抄表格。\
+         \n{CHART_RULES}\n列名照抄表格。\
          用户没有添加表格时不要画，请他用输入框的加号添加 Excel 或 CSV 表格，不能自己编数据。\n\
          三、看不出要画什么，或者看不出要普通图片（照片、插画）还是能编辑的图：先不要画，用一句话问清楚。\
          {plain}]"
@@ -254,7 +254,7 @@ fn chart(json: &str, sheets: &[Arc<Document>]) -> Drawn {
     for table in sheets.iter().flat_map(|document| tables(&document.text)) {
         match draw_chart(&table, &spec) {
             Ok(chart) => {
-                let note = missing(chart.missing);
+                let note = told(&chart);
                 return Ok((chart.figure, note));
             }
             Err(error) => reason = error.to_string(),
@@ -263,8 +263,14 @@ fn chart(json: &str, sheets: &[Arc<Document>]) -> Drawn {
     Err(reason)
 }
 
-/// 空着的格子不能悄悄略过。
-pub fn missing(count: usize) -> Option<String> {
+/// 空着的格子、挑过和合并过的行，都不能悄悄带过。
+pub fn told(chart: &Chart) -> Option<String> {
+    let notes = [chart.note.clone(), missing(chart.missing)];
+    let notes: Vec<_> = notes.into_iter().flatten().collect();
+    (!notes.is_empty()).then(|| notes.join(tr("；", "; ")))
+}
+
+fn missing(count: usize) -> Option<String> {
     let text = tr(
         "个格子没有数字，没有画出来",
         "cells have no number and were not drawn",

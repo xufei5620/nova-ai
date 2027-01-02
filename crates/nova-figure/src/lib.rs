@@ -8,15 +8,17 @@ mod ai;
 mod chart;
 mod css;
 mod figure;
+mod gather;
 mod moving;
 mod render;
 mod svg;
 mod table;
 
 pub use ai::{
-    AskError, FIGURE_RULES, Reply, ask, choose_chart, edit_part, generate, generate_checked, revise,
+    AskError, CHART_RULES, FIGURE_RULES, Reply, ask, choose_chart, edit_part, generate,
+    generate_checked, revise,
 };
-pub use chart::{Chart, ChartError, ChartKind, ChartSpec, draw_chart};
+pub use chart::{Chart, ChartError, ChartKind, ChartSpec, Combine, draw_chart};
 pub use figure::{Color, Figure, Label, Part, TextRun};
 pub use render::{Area, Fonts, Hit, Issue, Picture, RenderError, Scene};
 pub use svg::{Key, ParseError};
