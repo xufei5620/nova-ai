@@ -1,13 +1,16 @@
 //! Nova 账号：登录状态、余额、消息，以及登录后自动配好的模型。
 
-use std::{future::Future, time::Duration};
+use std::{
+    future::Future,
+    time::{Duration, Instant},
+};
 
 use gpui_kit::{prelude::*, *};
 use nova_agents::Gateway;
 use nova_core::tr;
 use nova_providers::{
     AccountClient, AccountError, AccountInfo, AccountState, Balance, InboxItem, Invites, Link,
-    ModelList, NovaKey, ProviderConfig, list_models,
+    ModelList, NovaKey, ProviderConfig, TopUps, list_models,
 };
 use nova_store::{Store, delete_api_key, load_api_key, save_api_key};
 use serde::{Deserialize, Serialize};
@@ -24,6 +27,9 @@ const SERVICE_URL: Option<&str> = option_env!("NOVA_SERVICE_URL");
 const POLL: Duration = Duration::from_secs(60);
 /// 刚注册时账号还在准备，查得勤一些。
 const POLL_PREPARING: Duration = Duration::from_secs(4);
+/// 打开付款页以后的一段时间里，也查得勤一些。
+const POLL_PAYING: Duration = Duration::from_secs(10);
+const PAYING: Duration = Duration::from_secs(600);
 /// 每查这么多次余额，重新查一次能用的模型，服务上架或下架模型后不用重启。
 const MODELS_EVERY: u32 = 30;
 /// 每查这么多次余额，查一次消息。
@@ -62,6 +68,8 @@ pub struct Account {
     models: SharedModels,
     state: State,
     info: Option<AccountInfo>,
+    /// 刚打开过付款页，到这个时间为止。
+    paying_until: Option<Instant>,
     /// 打开账号页时才查询。
     invites: Option<Invites>,
     inbox: Vec<InboxItem>,
@@ -94,6 +102,7 @@ fn init_at(root: String, former: Vec<String>, store: Store, models: SharedModels
             models,
             state: State::Loading,
             info: None,
+            paying_until: None,
             invites: None,
             inbox: Vec::new(),
             model: None,
@@ -366,6 +375,30 @@ impl Account {
         cx.notify();
     }
 
+    // ---- 充值 ----
+
+    pub fn top_ups(&self) -> impl Future<Output = Result<TopUps, AccountError>> + use<> {
+        let client = self.client();
+        async move { client.top_ups().await }
+    }
+
+    pub fn top_up(
+        &self,
+        amount: i64,
+    ) -> impl Future<Output = Result<String, AccountError>> + use<> {
+        let client = self.client();
+        async move { client.top_up(amount).await }
+    }
+
+    /// 在浏览器里打开充值或付款的网页，接下来查余额查得勤一些。
+    pub fn open_payment(&mut self, url: &str, cx: &mut Context<Self>) {
+        if url.starts_with("https://") {
+            cx.open_url(url);
+            self.paying_until = Some(Instant::now() + PAYING);
+            self.poll(cx);
+        }
+    }
+
     // ---- 邀请 ----
 
     pub fn invites(&self) -> Option<&Invites> {
@@ -484,19 +517,23 @@ impl Account {
                     });
                 }
                 round += 1;
-                let preparing = this.read_with(cx, |this, _| this.is_preparing());
-                let wait = match preparing {
-                    Ok(true) => POLL_PREPARING,
-                    _ => POLL,
+                let Ok(wait) = this.read_with(cx, |this, _| this.poll_wait()) else {
+                    return;
                 };
                 cx.background_executor().timer(wait).await;
             }
         }));
     }
 
-    fn is_preparing(&self) -> bool {
+    fn poll_wait(&self) -> Duration {
         let state = self.info.as_ref().map(|info| info.state);
-        state == Some(AccountState::Preparing)
+        if state == Some(AccountState::Preparing) {
+            return POLL_PREPARING;
+        }
+        match self.paying_until {
+            Some(until) if Instant::now() < until => POLL_PAYING,
+            _ => POLL,
+        }
     }
 
     /// 返回要接着做的模型查询。
@@ -646,8 +683,17 @@ pub mod tests {
                         "GET /api/account" => (
                             200,
                             r#"{"state":"ready","linked_username":null,
-                                "balance":{"amount":12.5,"unit":"$"}}"#,
+                                "balance":{"amount":12.5,"unit":"$"},"can_top_up":true}"#,
                         ),
+                        "GET /api/account/topup" => (
+                            200,
+                            r#"{"page":null,"amounts":[
+                                {"amount":10,"credit":{"amount":10,"unit":"$"}},
+                                {"amount":50,"credit":{"amount":50,"unit":"$"}}]}"#,
+                        ),
+                        "POST /api/account/topup" => {
+                            (200, r#"{"url":"https://nova.invalid/pay/T"}"#)
+                        }
                         "GET /api/invite" => (
                             200,
                             r#"{"code":"ABCD2345","link":"https://nova.invalid/i/ABCD2345",

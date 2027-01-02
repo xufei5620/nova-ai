@@ -1851,6 +1851,24 @@ mod tests {
         click(window.into(), "read-all", cx);
         account.read_with(cx, |account, _| assert_eq!(account.unread(), 0));
 
+        // 账号页上能充值：选金额，再到浏览器里付款。
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.open_account(false, window, cx));
+        })
+        .unwrap();
+        click(window.into(), "top-up", cx);
+        wait(cx, |_| service.received("GET /api/account/topup"));
+        wait(cx, |cx| {
+            cx.update_window(window.into(), |_, window, cx| {
+                let page = view.read(cx).account.as_ref().unwrap().0.clone();
+                crate::account_view::tests::pay_first(&page, window, cx)
+            })
+            .unwrap()
+        });
+        wait(cx, |cx| {
+            cx.opened_url().as_deref() == Some("https://nova.invalid/pay/T")
+        });
+
         // 账号页上有自己的邀请链接，刚注册的人还能补填朋友的邀请码。
         cx.update_window(window.into(), |_, window, cx| {
             view.update(cx, |view, cx| view.open_account(false, window, cx));
