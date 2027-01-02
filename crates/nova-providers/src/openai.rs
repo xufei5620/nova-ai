@@ -8,9 +8,14 @@ use crate::{
     http::{self, ApiError, Part, Progress, page, parts, unreadable},
 };
 
-pub fn messages<'a>(model: &str, history: &'a [Message], files: &mut Files<'a>) -> Vec<Value> {
+pub fn messages<'a>(
+    model: &str,
+    history: &'a [Message],
+    files: &mut Files<'a>,
+    tools: bool,
+) -> Vec<Value> {
     // DeepSeek 提供工具时，要求带上以前每条回复的思考内容。
-    let reasoning = files.tools && needs_reasoning(model);
+    let reasoning = tools && needs_reasoning(model);
     let messages = parts(history, files).into_iter();
     messages
         .map(|(message, parts)| {
@@ -250,7 +255,7 @@ mod tests {
             ..Message::user("看")
         };
         let history = [message];
-        let messages = messages("m", &history, &mut Files::new(&history, "m"));
+        let messages = messages("m", &history, &mut Files::new(&history, "m"), false);
         let content = &messages[0]["content"];
         assert_eq!(content[0]["text"], "<file name=\"a.txt\">\n内容\n</file>");
         assert_eq!(
@@ -268,7 +273,7 @@ mod tests {
             ..Message::assistant("")
         };
         let history = [Message::user("画猫"), drawn, Message::user("谢谢")];
-        let messages = messages("m", &history, &mut Files::new(&history, "m"));
+        let messages = messages("m", &history, &mut Files::new(&history, "m"), false);
         let content = &messages[1]["content"];
         assert!(content.as_str().unwrap().contains("image was generated"));
     }

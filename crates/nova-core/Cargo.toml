@@ -7,6 +7,7 @@ publish.workspace = true
 [dependencies]
 encoding_rs = "0.8"
 futures-channel = "0.3"
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 futures-executor = "0.3"

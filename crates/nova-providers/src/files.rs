@@ -39,6 +39,15 @@ pub struct Found {
     pub images: Vec<PageImage>,
 }
 
+impl Found {
+    pub fn text(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
 pub struct Files<'a> {
     files: Vec<File<'a>>,
     vision: bool,

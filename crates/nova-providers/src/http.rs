@@ -1,16 +1,18 @@
 use std::{fmt, sync::OnceLock, time::Duration};
 
+use futures_util::future::join_all;
 use nova_core::{
     AttachmentContent, Backend, EventSender, EventStream, ImageKind, Message, PageImage, Role,
     SessionEvent, event_channel, tr,
 };
 use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::runtime::Runtime;
 
 use crate::{
     anthropic,
+    extras::Extras,
     files::{Call, Files, Found},
     openai,
     route::{RequestError, Route},
@@ -176,7 +178,7 @@ impl Backend for HttpBackend {
     fn start(&self, history: &[Message]) -> EventStream {
         let config = self.config.clone();
         let history = history.to_vec();
-        stream(|tx| async move { run(&config, &history, &tx).await })
+        stream(|tx| async move { run(&config, &history, &Extras::default(), &tx).await })
     }
 }
 
@@ -352,21 +354,30 @@ impl<T: Into<RequestError>> From<T> for Failure {
     }
 }
 
-async fn run(
+pub async fn run(
     config: &ProviderConfig,
     history: &[Message],
+    extras: &Extras,
     tx: &EventSender,
 ) -> Result<(), RequestError> {
     let route = Route::to(&config.endpoint, config.direct)?;
     let mut files = Files::new(history, &config.model);
     let mut first = None;
+    let mut extras = extras.clone();
     let result = loop {
-        match converse(&route, config, history, &mut files, tx).await {
+        match converse(&route, config, history, &extras, &mut files, tx).await {
             // 有的接口不支持工具，有的模型不能看图，改成只发文字再试一次。
-            Err(failure) if failure.rejected && first.is_none() && files.is_demanding() => {
+            Err(failure)
+                if failure.rejected
+                    && first.is_none()
+                    && (files.is_demanding() || extras.tools.is_some()) =>
+            {
                 first = Some(failure.error);
                 files = Files::new(history, &config.model);
                 files.plain();
+                if extras.tools.take().is_some() {
+                    extras.system.push_str(NO_TOOLS);
+                }
             }
             Err(failure) => break Err(first.unwrap_or(failure.error)),
             Ok(()) => break Ok(()),
@@ -380,23 +391,37 @@ async fn run(
     result
 }
 
+/// 接口不支持工具时加在规则后面，免得模型假装用过。
+const NO_TOOLS: &str = "\n\nThe tools mentioned above are NOT available with this model. Never \
+     pretend to have used them. If the request needs them, tell the user that this model cannot do \
+     it and suggest choosing another model.";
+
 /// 一直到模型给出回答，中间按它的要求查文件。
 async fn converse<'a>(
     route: &Route,
     config: &ProviderConfig,
     history: &'a [Message],
+    extras: &Extras,
     files: &mut Files<'a>,
     tx: &EventSender,
 ) -> Result<(), Failure> {
     let mut messages = match config.protocol {
-        Protocol::OpenAi => openai::messages(&config.model, history, files),
+        Protocol::OpenAi => {
+            let tools = files.tools || extras.tools.is_some();
+            openai::messages(&config.model, history, files, tools)
+        }
         Protocol::Anthropic => anthropic::messages(history, files),
     };
-    let tools = if files.tools {
+    if config.protocol == Protocol::OpenAi && !extras.system.is_empty() {
+        messages.insert(0, json!({ "role": "system", "content": extras.system }));
+    }
+    let added = extras.definitions();
+    let mut tools = if files.tools {
         files.definitions()
     } else {
         Vec::new()
     };
+    tools.extend(added.iter().cloned());
     let mut shown = Shown::default();
     for round in 1.. {
         let last = round >= MAX_ROUNDS;
@@ -413,18 +438,19 @@ async fn converse<'a>(
                     )),
                 Box::new(openai::Reply::new(&config.model)),
             ),
-            Protocol::Anthropic => (
-                request
-                    .header("x-api-key", &config.api_key)
-                    .header("anthropic-version", anthropic::VERSION)
-                    .json(&anthropic::request_body(
-                        &config.model,
-                        &messages,
-                        &tools,
-                        last,
-                    )),
-                Box::new(anthropic::Reply::default()),
-            ),
+            Protocol::Anthropic => {
+                let mut body = anthropic::request_body(&config.model, &messages, &tools, last);
+                if !extras.system.is_empty() {
+                    body["system"] = json!(extras.system);
+                }
+                (
+                    request
+                        .header("x-api-key", &config.api_key)
+                        .header("anthropic-version", anthropic::VERSION)
+                        .json(&body),
+                    Box::new(anthropic::Reply::default()),
+                )
+            }
         };
         let response = match request.send().await {
             Ok(response) => response,
@@ -441,13 +467,32 @@ async fn converse<'a>(
         if calls.is_empty() || last {
             return Ok(());
         }
+        // 查附件的一个接一个做；别的工具可能要等网络或别的 bot，同时进行。
         let mut found = Vec::new();
+        let mut waiting = Vec::new();
         for call in &calls {
-            let gap = if shown.thoughts { "\n" } else { "" };
-            shown.thoughts = true;
-            let line = format!("{gap}{}", files.describe(call));
-            let _ = tx.unbounded_send(SessionEvent::ReasoningDelta(line));
-            found.push(tokio::task::block_in_place(|| files.run(call)));
+            let own = extras.tools.as_ref();
+            let own = own.filter(|_| added.iter().any(|(name, ..)| *name == call.name));
+            let line = match own {
+                Some(tools) => tools.describe(&call.name, &call.arguments),
+                None => files.describe(call),
+            };
+            if !line.is_empty() {
+                let gap = if shown.thoughts { "\n" } else { "" };
+                shown.thoughts = true;
+                let _ = tx.unbounded_send(SessionEvent::ReasoningDelta(format!("{gap}{line}")));
+            }
+            match own {
+                Some(tools) => {
+                    waiting.push((found.len(), tools.call(&call.name, &call.arguments)));
+                    found.push(Found::text(String::new()));
+                }
+                None => found.push(tokio::task::block_in_place(|| files.run(call))),
+            }
+        }
+        let (places, answers): (Vec<_>, Vec<_>) = waiting.into_iter().unzip();
+        for (place, answer) in places.into_iter().zip(join_all(answers).await) {
+            found[place] = Found::text(answer);
         }
         messages.extend(reply.answer(found));
     }

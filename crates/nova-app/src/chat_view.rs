@@ -825,7 +825,9 @@ impl ChatView {
             while let Some(event) = events.next().await {
                 match event {
                     SessionEvent::TextDelta(delta) => text.push_str(&delta),
-                    SessionEvent::ReasoningDelta(_) | SessionEvent::Attachment(_) => {}
+                    SessionEvent::ReasoningDelta(_)
+                    | SessionEvent::Attachment(_)
+                    | SessionEvent::Note(_) => {}
                     SessionEvent::Completed => break,
                     SessionEvent::Failed(_) | SessionEvent::ProxyFailed(_) => return,
                 }

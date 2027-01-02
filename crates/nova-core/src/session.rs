@@ -1,4 +1,4 @@
-use crate::{Attachment, SessionEvent};
+use crate::{Attachment, Note, NoteKind, SessionEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -24,6 +24,8 @@ pub struct Message {
     pub status: MessageStatus,
     /// 写这条回复的模型。用户消息和旧版本留下的回复没有。
     pub model: Option<String>,
+    /// 写这条回复时发生的事，按先后排列。
+    pub notes: Vec<Note>,
 }
 
 impl Message {
@@ -35,6 +37,7 @@ impl Message {
             attachments: Vec::new(),
             status: MessageStatus::Done,
             model: None,
+            notes: Vec::new(),
         }
     }
 
@@ -46,6 +49,7 @@ impl Message {
             attachments: Vec::new(),
             status: MessageStatus::Done,
             model: None,
+            notes: Vec::new(),
         }
     }
 }
@@ -153,10 +157,29 @@ impl ChatSession {
             SessionEvent::TextDelta(delta) => message.text.push_str(&delta),
             SessionEvent::ReasoningDelta(delta) => message.reasoning.push_str(&delta),
             SessionEvent::Attachment(attachment) => message.attachments.push(attachment),
+            SessionEvent::Note(note) => {
+                match message.notes.iter_mut().find(|old| old.id == note.id) {
+                    Some(old) => *old = note,
+                    None => message.notes.push(note),
+                }
+            }
             SessionEvent::Completed => message.status = MessageStatus::Done,
             SessionEvent::Failed(reason) | SessionEvent::ProxyFailed(reason) => {
                 message.status = MessageStatus::Failed(reason);
             }
+        }
+    }
+
+    /// 改一张已经显示的卡片，例如邮件发出之后。找不到时返回 `false`。
+    pub fn update_card(&mut self, message: usize, id: &str, new: String) -> bool {
+        let notes = self.messages.get_mut(message).map(|m| &mut m.notes);
+        let note = notes.and_then(|notes| notes.iter_mut().find(|note| note.id == id));
+        match note.map(|note| &mut note.kind) {
+            Some(NoteKind::Card { data, .. }) => {
+                *data = new;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -218,6 +241,30 @@ mod tests {
         assert!(session.submit("一"));
         assert!(!session.submit("二"));
         assert_eq!(session.messages().len(), 2);
+    }
+
+    #[test]
+    fn a_note_with_the_same_id_replaces_the_old_one() {
+        let note = |id: &str, data: &str| Note {
+            id: id.into(),
+            kind: NoteKind::Card {
+                kind: "mail".into(),
+                data: data.into(),
+            },
+        };
+        let mut session = ChatSession::default();
+        session.submit("一");
+        for (id, data) in [("a", "1"), ("b", "2"), ("a", "3")] {
+            session.apply(SessionEvent::Note(note(id, data)));
+        }
+        session.apply(SessionEvent::Completed);
+        assert_eq!(
+            session.messages()[1].notes,
+            [note("a", "3"), note("b", "2")]
+        );
+        assert!(session.update_card(1, "b", "4".into()));
+        assert!(!session.update_card(1, "c", "4".into()));
+        assert_eq!(session.messages()[1].notes[1], note("b", "4"));
     }
 
     #[test]

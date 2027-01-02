@@ -5751,6 +5751,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nova-bots"
+version = "0.3.0"
+dependencies = [
+ "futures-util",
+ "nova-core",
+ "nova-providers",
+ "serde",
+ "serde-saphyr",
+ "serde_json",
+ "zip 8.6.0",
+]
+
+[[package]]
 name = "nova-core"
 version = "0.3.0"
 dependencies = [
@@ -5758,6 +5771,7 @@ dependencies = [
  "futures-channel",
  "futures-executor",
  "futures-util",
+ "serde",
 ]
 
 [[package]]
@@ -5857,6 +5871,7 @@ dependencies = [
  "keyring",
  "nova-core",
  "rusqlite",
+ "serde_json",
 ]
 
 [[package]]

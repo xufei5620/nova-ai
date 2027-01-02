@@ -1,6 +1,6 @@
 use futures_channel::mpsc;
 
-use crate::{Attachment, Message, Shape};
+use crate::{Attachment, Message, Note, Shape};
 
 /// 后端在一次回复中发出的事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10,6 +10,8 @@ pub enum SessionEvent {
     ReasoningDelta(String),
     /// 模型生成的图片。
     Attachment(Attachment),
+    /// 新的一件事，或者对同一编号的更新。
+    Note(Note),
     Completed,
     Failed(String),
     /// 系统代理用不了。用户同意后可以改为直连再试。

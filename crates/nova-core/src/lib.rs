@@ -6,6 +6,7 @@ mod backend;
 mod demo;
 mod drawing;
 mod i18n;
+mod note;
 mod session;
 mod video;
 
@@ -17,5 +18,6 @@ pub use backend::{Backend, EventSender, EventStream, SessionEvent, event_channel
 pub use demo::DemoBackend;
 pub use drawing::{Area, Backdrop, Drawing, Picture, Quality, Ratio, Scale, Shape};
 pub use i18n::{Language, language, set_language, tr};
+pub use note::{Note, NoteKind};
 pub use session::{ChatSession, Message, MessageStatus, Role};
 pub use video::{Film, Resolution};

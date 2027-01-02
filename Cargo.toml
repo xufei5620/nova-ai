@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/nova-agents", "crates/nova-core", "crates/nova-documents", "crates/nova-figure", "crates/nova-harness", "crates/nova-ocr", "crates/nova-providers", "crates/nova-research", "crates/nova-store", "crates/nova-team", "crates/nova-tools", "crates/nova-update", "crates/nova-app"]
+members = ["crates/nova-agents", "crates/nova-bots", "crates/nova-core", "crates/nova-documents", "crates/nova-figure", "crates/nova-harness", "crates/nova-ocr", "crates/nova-providers", "crates/nova-research", "crates/nova-store", "crates/nova-team", "crates/nova-tools", "crates/nova-update", "crates/nova-app"]
 
 [workspace.package]
 version = "0.3.0"
@@ -11,6 +11,7 @@ publish = false
 # GPUI 未到 1.0，锁定精确版本；升级当作单独任务。
 gpui-kit = "=1.2.0"
 nova-agents = { path = "crates/nova-agents" }
+nova-bots = { path = "crates/nova-bots" }
 nova-core = { path = "crates/nova-core" }
 nova-documents = { path = "crates/nova-documents" }
 nova-figure = { path = "crates/nova-figure" }
