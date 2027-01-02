@@ -248,6 +248,12 @@ impl SettingsView {
         }
         cx.observe_window_appearance(window, |this, window, cx| this.theme.apply(window, cx))
             .detach();
+        cx.observe_window_activation(window, |this, window, cx| {
+            if this.page == Page::Tools && window.is_window_active() {
+                this.tools.update(cx, |tools, cx| tools.look_again(cx));
+            }
+        })
+        .detach();
         this
     }
 

@@ -298,6 +298,27 @@ impl ToolsView {
         .detach();
     }
 
+    /// 回到窗口时看一眼：安装程序可能刚在外面装好或卸载了工具。没有变化就什么也不做。
+    pub fn look_again(&mut self, cx: &mut Context<Self>) {
+        let Some(machine) = self.machine.clone().filter(|_| self.checked) else {
+            return;
+        };
+        let found = run(move || Tool::ALL.map(|tool| (tool, find(&machine, tool).is_some())));
+        cx.spawn(async move |this, cx| {
+            let Ok(found) = found.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                let changed = found.into_iter().any(|(tool, installed)| {
+                    let row = this.row(tool);
+                    row.job.is_none() && row.installed.is_some() != installed
+                });
+                if changed {
+                    this.refresh(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn refresh_accounts(&self, cx: &mut Context<Self>) {
         let Some(machine) = self.machine.clone() else {
             return;
