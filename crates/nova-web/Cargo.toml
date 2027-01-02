@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 nova-core.workspace = true
+nova-documents.workspace = true
 nova-providers.workspace = true
 # 配置和 nova-providers 一致。
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "gzip", "socks", "system-proxy"] }

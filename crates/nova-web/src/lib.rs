@@ -7,8 +7,8 @@ mod fetch;
 mod page;
 
 use std::{
-    collections::HashSet,
-    sync::{Mutex, PoisonError},
+    collections::{HashMap, HashSet},
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use futures_util::future::join_all;
@@ -19,6 +19,8 @@ use page::{Item, clip, feed, list, read};
 
 /// 一次搜索最多给模型这么多条。
 const MAX_RESULTS: usize = 25;
+/// 一页一次给模型这么多字，再长的分几次看。
+const PART: usize = 16_000;
 const MAX_QUERY: usize = 200;
 /// 一条回复里最多上这么多次网。
 const MAX_VISITS: usize = 40;
@@ -58,6 +60,8 @@ pub struct Web {
 #[derive(Default)]
 struct Seen {
     urls: HashSet<String>,
+    /// 打开过的长网页，接着看后面时不用再下载。
+    pages: HashMap<String, (String, Vec<char>)>,
     visits: usize,
 }
 
@@ -71,19 +75,18 @@ impl Web {
     }
 
     fn visit(&self) -> Result<(), String> {
-        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen = self.seen();
         seen.visits += 1;
         match seen.visits > MAX_VISITS {
-            true => Err(
-                "Error: no more lookups are possible in this reply. Finish with what you have."
-                    .into(),
-            ),
+            true => {
+                Err("no more lookups are possible in this reply. Finish with what you have".into())
+            }
             false => Ok(()),
         }
     }
 
     fn remember(&self, urls: impl IntoIterator<Item = String>) {
-        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen = self.seen();
         let urls = urls.into_iter().filter_map(|url| Url::parse(&url).ok());
         seen.urls.extend(urls.map(|url| key(&url)));
     }
@@ -92,7 +95,7 @@ impl Web {
     fn allowed(&self, url: &Url, sources: &[String]) -> bool {
         let key = key(url);
         let bare = bare(url);
-        let seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = self.seen();
         seen.urls.contains(&key)
             || sources
                 .iter()
@@ -116,7 +119,7 @@ impl Web {
             return "Error: say what to search for.".into();
         }
         if let Err(reason) = self.visit() {
-            return reason;
+            return format!("Error: {reason}.");
         }
         let results = join_all(sites.iter().map(|site| async {
             let url = search_url(site, &query, days);
@@ -144,8 +147,8 @@ impl Web {
         list(&items)
     }
 
-    /// 打开网页或订阅源。`sources` 是这个 bot 的固定网站。
-    pub async fn open(&self, url: &str, sources: &[String]) -> String {
+    /// 打开网页、订阅源或网上的 PDF。`sources` 是这个 bot 的固定网站，`part` 从 1 开始。
+    pub async fn open(&self, url: &str, part: usize, sources: &[String]) -> String {
         let Some(url) = address(url) else {
             return "Error: that is not a web address.".into();
         };
@@ -157,23 +160,40 @@ impl Web {
                     you opened, can be opened. Copy them exactly, or search first."
                 .into();
         }
-        if let Err(reason) = self.visit() {
-            return reason;
-        }
-        let page = match fetch(url, self.sites.local).await {
-            Ok(page) => page,
-            Err(reason) => return format!("Error: {reason}."),
+        let key = key(&url);
+        let known = self.seen().pages.get(&key).cloned();
+        let (at, text) = match known {
+            Some(page) => page,
+            None => match self.load(url).await {
+                Ok(page) => {
+                    self.seen().pages.insert(key, page.clone());
+                    page
+                }
+                Err(reason) => return format!("Error: {reason}."),
+            },
         };
+        let parts = text.len().div_ceil(PART).max(1);
+        let part = part.clamp(1, parts);
+        let shown: String = text.iter().skip((part - 1) * PART).take(PART).collect();
+        match parts {
+            1 => format!("{at}\n\n{shown}"),
+            _ => format!("{at} (part {part} of {parts})\n\n{shown}"),
+        }
+    }
+
+    async fn load(&self, url: Url) -> Result<(String, Vec<char>), String> {
+        self.visit()?;
+        let page = fetch(url, self.sites.local).await?;
         let at = page.url.to_string();
         // 解析大网页要一会儿，不占着网络线程。
         let read = tokio::task::spawn_blocking(move || read(&page)).await;
-        match read.unwrap_or_else(|_| Err("the page could not be read".into())) {
-            Ok(read) => {
-                self.remember(read.links);
-                format!("{at}\n\n{}", read.text)
-            }
-            Err(reason) => format!("Error: {reason}."),
-        }
+        let read = read.unwrap_or_else(|_| Err("the page could not be read".into()))?;
+        self.remember(read.links);
+        Ok((at, read.text.chars().collect()))
+    }
+
+    fn seen(&self) -> MutexGuard<'_, Seen> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 

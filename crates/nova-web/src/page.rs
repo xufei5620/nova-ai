@@ -1,19 +1,21 @@
 //! 把网页和订阅源变成模型能读的文字。
 
-use dom_query::Document;
+use dom_query::{Document, NodeRef};
 use dom_smoothie::{Config, Readability, TextMode};
 use encoding_rs::{Encoding, UTF_8};
 use reqwest::Url;
 
 use crate::fetch::Fetched;
 
-/// 一页最多给模型这么多字。
-const MAX_TEXT: usize = 16_000;
-/// 正文比这短时多半是首页或列表，链接比文字有用。
+/// 一页最多留这么多字，分几次给模型。
+const MAX_TEXT: usize = 400_000;
+/// 正文比这短时多半是首页或列表，整页带着链接一起给。
 const SHORT_TEXT: usize = 1_200;
-const MAX_LINKS: usize = 60;
-/// 太短的链接文字是菜单和按钮。一个汉字算两个。
-const MIN_LINK: usize = 12;
+/// 链接很多时，这么长的正文也可能只是列表里的摘要。
+const LIST_TEXT: usize = 4_000;
+const LIST_LINKS: usize = 40;
+const MAX_ITEMS: usize = 60;
+const MAX_LINKS: usize = 1_000;
 
 /// 搜索结果或订阅源里的一条。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,7 +34,7 @@ pub(crate) struct Read {
 
 pub(crate) fn read(page: &Fetched) -> Result<Read, String> {
     if page.body.starts_with(b"%PDF") {
-        return Err("it is a PDF. Ask the user to download it and add it to the chat".into());
+        return pdf(&page.body);
     }
     let binary = [
         "image/",
@@ -98,7 +100,7 @@ pub(crate) fn feed(body: &[u8]) -> Option<Vec<Item>> {
             summary: clip(&plain(&summary), 300),
         })
     });
-    Some(items.take(MAX_LINKS).collect())
+    Some(items.take(MAX_ITEMS).collect())
 }
 
 /// 摘要里常带着网页标签。
@@ -126,8 +128,24 @@ pub(crate) fn list(items: &[Item]) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
+fn pdf(body: &[u8]) -> Result<Read, String> {
+    let pages = nova_documents::pdf_pages(body.to_vec());
+    let pages = pages.map_err(|_| "the PDF could not be read")?;
+    if pages.iter().all(|page| page.trim().is_empty()) {
+        return Err("the PDF has no readable text. It is probably a scan".into());
+    }
+    let pages = pages.iter().enumerate();
+    let text: String = pages
+        .map(|(index, page)| format!("[Page {}]\n{}\n", index + 1, page.trim()))
+        .collect();
+    Ok(Read {
+        text: clip(&text, MAX_TEXT),
+        links: Vec::new(),
+    })
+}
+
 fn html(text: &str, url: &Url) -> Result<Read, String> {
-    let links = links(text, url);
+    let (outline, links) = outline(text, url);
     let config = Config {
         text_mode: TextMode::Markdown,
         // 给人看不见的文字不交给模型，那里常藏着骗它的话。
@@ -147,52 +165,115 @@ fn html(text: &str, url: &Url) -> Result<Read, String> {
         }
         body = article.text_content.trim().to_string();
     }
-    if body.chars().count() > SHORT_TEXT {
-        out.push('\n');
-        out.push_str(&clip(&body, MAX_TEXT));
-        return Ok(Read {
-            text: out,
-            links: Vec::new(),
-        });
+    let count = body.chars().count();
+    let list = count < SHORT_TEXT || (count < LIST_TEXT && links.len() > LIST_LINKS);
+    if list {
+        body = outline;
     }
-    if body.is_empty() && links.is_empty() {
+    if body.trim().is_empty() {
         return Err("no text was found. It may need a browser or an account".into());
     }
-    out.push_str(&format!("\n{body}\n"));
-    if !links.is_empty() {
-        out.push_str("\nLinks on this page:\n");
-        for (text, url) in &links {
-            out.push_str(&format!("- {text}\n  {url}\n"));
-        }
-    }
-    Ok(Read {
-        text: out,
-        links: links.into_iter().map(|(_, url)| url).collect(),
-    })
+    out.push('\n');
+    out.push_str(&clip(body.trim(), MAX_TEXT));
+    Ok(Read { text: out, links })
 }
 
-/// 首页和列表页上的文章链接。
-fn links(text: &str, url: &Url) -> Vec<(String, String)> {
+/// 整页的文字，链接写在原来的位置。首页和列表页上，标题和链接常常不在一起。
+fn outline(text: &str, url: &Url) -> (String, Vec<String>) {
     let page = Document::from(text);
-    let mut found: Vec<(String, String)> = Vec::new();
-    for link in page.select("a[href]").iter() {
-        let text = plain(&link.text());
-        let width: usize = text.chars().map(|c| 1 + usize::from(!c.is_ascii())).sum();
-        let to = link.attr("href").and_then(|href| url.join(&href).ok());
-        let Some(mut to) = to.filter(|to| width >= MIN_LINK && to.scheme().starts_with("http"))
-        else {
-            continue;
-        };
-        to.set_fragment(None);
-        if to == *url || found.iter().any(|(_, known)| known == to.as_str()) {
-            continue;
+    let mut out = Outline {
+        base: url,
+        text: String::new(),
+        links: Vec::new(),
+    };
+    if let Some(body) = page.body() {
+        out.walk(&body, 0);
+    }
+    let lines = out.text.lines().map(str::trim);
+    let lines: Vec<_> = lines.filter(|line| !line.is_empty()).collect();
+    (lines.join("\n"), out.links)
+}
+
+struct Outline<'a> {
+    base: &'a Url,
+    text: String,
+    links: Vec<String>,
+}
+
+impl Outline<'_> {
+    fn walk(&mut self, node: &NodeRef, depth: usize) {
+        // 故意套得很深的网页会把栈用光。
+        if depth > 200 {
+            return;
         }
-        found.push((clip(&text, 160), to.into()));
-        if found.len() == MAX_LINKS {
-            break;
+        for child in node.children_it(false) {
+            if child.is_text() {
+                let text = child.text();
+                let spaced = text.starts_with(char::is_whitespace);
+                let words: Vec<_> = text.split_whitespace().collect();
+                if (spaced || words.is_empty()) && !self.text.ends_with([' ', '\n']) {
+                    self.text.push(' ');
+                }
+                self.text.push_str(&words.join(" "));
+                if !words.is_empty() && text.ends_with(char::is_whitespace) {
+                    self.text.push(' ');
+                }
+                continue;
+            }
+            let name = child.node_name().unwrap_or_default();
+            let skipped = [
+                "script", "style", "noscript", "template", "svg", "nav", "footer", "form",
+                "button", "iframe", "head",
+            ];
+            if !child.is_element() || skipped.contains(&&*name) || hidden(&child) {
+                continue;
+            }
+            let inline = [
+                "a", "span", "b", "i", "em", "strong", "small", "sup", "sub", "time",
+            ];
+            let block = !inline.contains(&&*name);
+            if block {
+                self.text.push('\n');
+            }
+            let start = self.text.len();
+            self.walk(&child, depth + 1);
+            if &*name == "a" {
+                self.link(&child, start);
+            }
+            if block {
+                self.text.push('\n');
+            }
         }
     }
-    found
+
+    fn link(&mut self, node: &NodeRef, start: usize) {
+        let to = node
+            .attr("href")
+            .and_then(|href| self.base.join(&href).ok());
+        let Some(mut to) = to.filter(|to| to.scheme().starts_with("http")) else {
+            return;
+        };
+        to.set_fragment(None);
+        if to == *self.base || self.links.len() >= MAX_LINKS {
+            return;
+        }
+        let first = !self.links.iter().any(|known| known == to.as_str());
+        if first && !self.text[start..].trim().is_empty() {
+            self.text.push_str(&format!(" <{to}>"));
+        }
+        if first {
+            self.links.push(to.into());
+        }
+    }
+}
+
+fn hidden(node: &NodeRef) -> bool {
+    let style = node.attr_or("style", "").to_lowercase();
+    let style: String = style.split_whitespace().collect();
+    node.attr("hidden").is_some()
+        || &*node.attr_or("aria-hidden", "") == "true"
+        || style.contains("display:none")
+        || style.contains("visibility:hidden")
 }
 
 pub(crate) fn clip(text: &str, max: usize) -> String {
@@ -235,13 +316,17 @@ mod tests {
     fn lists_the_stories_on_a_front_page() {
         let read = read(&page(
             "text/html; charset=utf-8",
-            "<title>站</title><a href='/login'>登录</a>\
-             <a href='story/1#top'>第一条新闻的标题</a><a href='/news/story/1'>第一条新闻的标题</a>\
-             <a href='javascript:alert(1)'>点这里打开一个弹窗</a>",
+            "<title>站</title><nav><a href='/login'>登录</a></nav>\
+             <dl><dt><a href='story/1#top'>编号 1</a> <a href='story/1.pdf'>pdf</a></dt>\
+             <dd>第一条的标题</dd></dl><a href='/news/story/1'>再来一次</a>\
+             <p hidden>看不见的话</p><a href='javascript:alert(1)'>弹窗</a>",
         ))
         .unwrap();
-        assert_eq!(read.links, ["https://example.com/news/story/1"]);
-        assert!(read.text.contains("第一条新闻的标题"));
+        let root = "https://example.com/news/story/1";
+        assert_eq!(read.links, [root.to_string(), format!("{root}.pdf")]);
+        let text = format!("编号 1 <{root}> pdf <{root}.pdf>\n第一条的标题");
+        assert!(read.text.contains(&text), "{}", read.text);
+        assert!(!read.text.contains("看不见") && !read.text.contains("登录"));
     }
 
     #[test]

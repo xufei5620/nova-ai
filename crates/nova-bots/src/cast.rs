@@ -399,11 +399,14 @@ fn web_tools() -> [Tool; 3] {
         ),
         (
             OPEN,
-            "Read a web page or feed. Works for links from search results, links on pages already \
+            "Read a web page, feed or online PDF. Works for links from search results, links on pages already \
              opened, and addresses the user gave. Open several at once when needed.",
             json!({
                 "type": "object",
-                "properties": { "url": { "type": "string" } },
+                "properties": {
+                    "url": { "type": "string" },
+                    "part": { "type": "integer", "description": "For long pages: which part, from 1" },
+                },
                 "required": ["url"],
             }),
         ),
@@ -494,7 +497,10 @@ impl Tools for Kit {
                     web.search_news(text("query"), days).await
                 }
                 SEARCH => web.search_pages(text("query")).await,
-                OPEN => web.open(text("url"), &self.bot.sources).await,
+                OPEN => {
+                    let part = arguments["part"].as_u64().unwrap_or(1) as usize;
+                    web.open(text("url"), part, &self.bot.sources).await
+                }
                 mail::LIST | mail::READ | mail::DRAFT if self.bot.can(Ability::Mail) => {
                     self.job.mail.call(name, arguments, &self.tx).await
                 }

@@ -66,19 +66,19 @@ fn searches_then_opens() {
     runtime().block_on(async {
         // 没搜到之前不能自己猜。
         assert!(
-            web.open(&format!("{root}/story"), &[])
+            web.open(&format!("{root}/story"), 1, &[])
                 .await
                 .starts_with("Error")
         );
         let found = web.search_news("头条", 7).await;
         assert_eq!(found, format!("- 头条\n  {root}/moved"));
-        let story = web.open(&format!("{root}/moved"), &[]).await;
+        let story = web.open(&format!("{root}/moved"), 1, &[]).await;
         assert!(
             story.contains(&format!("{root}/story")) && story.contains("全文在这里"),
             "{story}"
         );
         for (path, reason) in [("loop", "redirecting"), ("missing", "does not exist")] {
-            let answer = web.open(&format!("{root}/{path}"), &[]).await;
+            let answer = web.open(&format!("{root}/{path}"), 1, &[]).await;
             assert!(answer.contains(reason), "{answer}");
         }
         assert!(
@@ -102,7 +102,7 @@ fn does_not_leave_the_public_internet() {
             "http://localhost/",
             "file:///etc/passwd",
         ] {
-            let answer = web.open(url, &[]).await;
+            let answer = web.open(url, 1, &[]).await;
             assert!(answer.contains("only public websites"), "{answer}");
         }
     });
