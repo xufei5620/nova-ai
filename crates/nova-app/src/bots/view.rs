@@ -580,16 +580,24 @@ impl BotsView {
                 let cards: Vec<_> = pair
                     .iter()
                     .map(|bot| {
+                        // 窗口窄得放不下两列时，自动变成一列。
                         div()
-                            .flex_1()
+                            .flex_grow(1.)
+                            .flex_shrink(1.)
+                            .flex_basis(px(260.))
                             .min_w_0()
                             .flex()
                             .child(self.render_card(bot, cx))
                     })
                     .collect();
                 // 只有一个时，右边留空，卡片才一样宽。
-                let gap = (pair.len() == 1).then(|| div().flex_1());
-                div().flex().gap_3().children(cards).children(gap)
+                let gap = (pair.len() == 1).then(|| div().flex_grow(1.).flex_basis(px(260.)));
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .children(cards)
+                    .children(gap)
             })
             .collect();
         div().flex().flex_col().gap_3().children(rows)

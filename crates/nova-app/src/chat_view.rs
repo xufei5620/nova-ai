@@ -1494,6 +1494,7 @@ impl ChatView {
                     .child(
                         div()
                             .id(("figure", id))
+                            .w_full()
                             .cursor_pointer()
                             .on_click(open)
                             .child(self.figures.preview(svg, cx)),

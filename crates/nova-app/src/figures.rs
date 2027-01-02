@@ -462,14 +462,15 @@ impl Figures {
             .border_1()
             .border_color(cx.theme().border)
             .overflow_hidden()
-            .max_w_full();
+            .w_full();
+        // 地方不够宽时整张一起缩小，不能截掉右边。
         match &self.0[&key].image {
-            Some((image, size)) => frame.w(size.width).h(size.height).child(
+            Some((image, size)) => fitted(frame, size.width, size.height).child(
                 img(image.clone())
                     .size_full()
                     .object_fit(ObjectFit::Contain),
             ),
-            None => frame.w(px(SHOWN)).h(px(SHOWN * 0.6)),
+            None => fitted(frame, px(SHOWN), px(SHOWN * 0.6)),
         }
         .into_any_element()
     }
@@ -479,6 +480,11 @@ impl Figures {
             shown.image = image;
         }
     }
+}
+
+fn fitted(mut frame: Div, width: Pixels, height: Pixels) -> Div {
+    frame.style().aspect_ratio = Some(width / height);
+    frame.max_w(width)
 }
 
 fn draw(svg: &str) -> Image {

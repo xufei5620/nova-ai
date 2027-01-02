@@ -567,6 +567,12 @@ impl AgentView {
         !self.permissions.is_empty() || !self.questions.is_empty()
     }
 
+    /// 正在等的是哪一件事，换了一件就不一样。
+    pub fn waiting_for(&self) -> Option<u64> {
+        let permission = self.permissions.front().map(|request| request.key);
+        permission.or(self.questions.front().map(|request| request.key))
+    }
+
     /// 放进输入框，等用户发送。
     pub fn set_draft(
         &mut self,

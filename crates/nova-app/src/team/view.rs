@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::Arc,
+    time::Duration,
 };
 
 use crate::links::SafeLinks as _;
@@ -149,9 +150,10 @@ pub struct TeamView {
 #[derive(Default, PartialEq)]
 struct Seen {
     runs: usize,
-    /// 等用户处理的成员。
-    asking: Vec<usize>,
-    result: bool,
+    /// 等用户处理的成员，以及等的是哪一件事。
+    asking: Vec<(usize, Option<u64>)>,
+    /// 结果和它的说明一共有几样，还没有结果时是 0。
+    result: usize,
 }
 
 impl TeamView {
@@ -1328,7 +1330,11 @@ impl TeamView {
             .filter_map(|index| self.render_run(index, window, cx))
             .collect();
         let result = self.render_result(cx);
-        let has_result = result.is_some();
+        // 结果出来了，或者放进、撤回后多了一行说明。
+        let shown = match &result {
+            Some(_) => 1 + usize::from(self.note.is_some()) + usize::from(self.error.is_some()),
+            None => 0,
+        };
         let goal = div()
             .p_3()
             .rounded_lg()
@@ -1367,7 +1373,7 @@ impl TeamView {
         items.extend(note.map(IntoElement::into_any_element));
         items.extend(resume.map(IntoElement::into_any_element));
         items.extend(result);
-        self.reveal(count, has_result, items.len() - 1, window, cx);
+        self.reveal(count, shown, items.len() - 1, window, cx);
         div()
             .id("team-progress")
             .size_full()
@@ -1389,14 +1395,16 @@ impl TeamView {
     fn reveal(
         &mut self,
         runs: usize,
-        result: bool,
+        result: usize,
         last: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let asking = self.members.iter();
         let asking = asking.filter(|(_, member)| member.read(cx).needs_user(cx));
-        let mut asking: Vec<usize> = asking.map(|(index, _)| *index).collect();
+        let mut asking: Vec<_> = asking
+            .map(|(index, member)| (*index, member.read(cx).waiting_for()))
+            .collect();
         asking.sort_unstable();
         let now = Seen {
             runs,
@@ -1408,19 +1416,34 @@ impl TeamView {
         }
         let at_bottom = self.scroll.max_offset().y + self.scroll.offset().y < px(80.);
         let new = now.asking.iter().find(|i| !self.seen.asking.contains(i));
+        // 处理完一个，接着带到还在等的那一个。
+        let fewer = now.asking.len() < self.seen.asking.len();
+        let new = new.or(now.asking.first().filter(|_| fewer));
         let target = match new {
-            Some(index) => Some(index + 1),
-            None if now.result && !self.seen.result => Some(last),
+            Some((index, _)) => Some(index + 1),
+            None if now.result > self.seen.result => Some(last),
             None => (now.runs > self.seen.runs && at_bottom).then_some(now.runs),
         };
         self.seen = now;
         if let Some(target) = target {
             let scroll = self.scroll.clone();
-            // 要等新的内容画出来，才知道它有多高。
-            window.on_next_frame(move |window, _| {
-                scroll.scroll_to_item(target);
-                window.refresh();
-            });
+            // 要等新的内容画出来，才知道它有多高。有的内容晚一点才排好，过一会儿再对一次。
+            cx.spawn_in(window, async move |this, cx| {
+                for wait in [0, 60, 300] {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(wait))
+                        .await;
+                    let _ = this.update_in(cx, |_, window, cx| {
+                        let scroll = scroll.clone();
+                        cx.on_next_frame(window, move |_, _, cx| {
+                            scroll.scroll_to_item(target);
+                            cx.notify();
+                        });
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
     }
 
