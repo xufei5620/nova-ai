@@ -71,11 +71,21 @@ impl Cancel {
     }
 }
 
+/// 国内存储桶里的安装包怎么下。索引一直是公开的。
+#[derive(Clone, Copy)]
+pub enum Bucket<'a> {
+    Off,
+    /// 直接用公开地址。
+    Open,
+    /// 每个文件先问一次：传入文件在桶里的路径，返回临时地址，`None` 是这个用户不能用。
+    /// 在下载的线程里调用，可以阻塞。
+    Ask(&'a dyn Fn(&str) -> Option<String>),
+}
+
 pub struct Options<'a> {
     /// 用户同意不走系统代理。
     pub direct: bool,
-    /// 能不能用国内存储桶。由调用者决定，比如以后只给有余额的账号用。
-    pub bucket: bool,
+    pub bucket: Bucket<'a>,
     pub cancel: Cancel,
     pub progress: &'a dyn Fn(Progress),
 }
@@ -235,7 +245,7 @@ fn is_arm(machine: &Machine) -> bool {
 fn places(tool: Tool, options: &Options) -> Vec<Source> {
     let order = source::order(tool).iter().copied();
     order
-        .filter(|source| *source != Source::Bucket || options.bucket)
+        .filter(|source| *source != Source::Bucket || !matches!(options.bucket, Bucket::Off))
         .collect()
 }
 
@@ -279,6 +289,52 @@ fn fetch_and_install(
     result
 }
 
+/// 从存储桶下载。临时地址过期了就重新要一个，接着下。
+pub(crate) fn from_bucket(
+    request: Request,
+    options: &Options,
+    progress: &dyn Fn(Progress),
+) -> Result<(), Error> {
+    let Bucket::Ask(ask) = options.bucket else {
+        return download::download(&request, &options.cancel, progress);
+    };
+    let ask = || source::bucket_key(request.url).and_then(ask);
+    signed(request, &ask, &options.cancel, progress)
+}
+
+fn signed(
+    request: Request,
+    ask: &dyn Fn() -> Option<String>,
+    cancel: &Cancel,
+    progress: &dyn Fn(Progress),
+) -> Result<(), Error> {
+    let mut renewed = 0;
+    loop {
+        // 只认同一个文件的地址，后面只能多签名参数。地址里有签名，不写进错误和记录。
+        let signed = ask().filter(|url| {
+            url.strip_prefix(request.url)
+                .is_some_and(|rest| rest.starts_with('?'))
+        });
+        let signed = signed.ok_or_else(|| {
+            Error::Network(
+                tr(
+                    "登录 Nova 并有余额或订阅时才能用",
+                    "needs a Nova account with a balance or subscription",
+                )
+                .into(),
+            )
+        })?;
+        let request = Request {
+            url: &signed,
+            ..request
+        };
+        match download::download(&request, cancel, progress) {
+            Err(Error::Network(reason)) if reason == "HTTP 403" && renewed < 3 => renewed += 1,
+            result => return result,
+        }
+    }
+}
+
 /// 挨个地方试，直到下到一个没问题的文件。太慢的放到最后再试一次。
 fn fetch(
     places: &[Source],
@@ -301,7 +357,10 @@ fn fetch(
             size: found.size,
             may_switch,
         };
-        download::download(&request, &options.cancel, options.progress)?;
+        match source {
+            Source::Bucket => from_bucket(request, options, options.progress)?,
+            _ => download::download(&request, &options.cancel, options.progress)?,
+        }
         (options.progress)(Progress::Checking);
         let actual = match &found.digest {
             Some(Digest::Sha256(_)) => Some(Digest::Sha256(files::hash_file::<Sha256>(path)?)),
@@ -657,7 +716,10 @@ fn unpack_codex(path: &Path, folder: &Path) -> io::Result<String> {
 
 /// 装好以后再做，不成功也不影响使用，Claude 会自己去官网下载。
 fn prepare(machine: &Machine, found: &Installation, options: &Options) {
-    if found.tool == Tool::ClaudeDesktop && found.method == Method::Package && options.bucket {
+    if found.tool == Tool::ClaudeDesktop
+        && found.method == Method::Package
+        && !matches!(options.bucket, Bucket::Off)
+    {
         let _ = workspace::prepare(machine, &found.path, is_arm(machine), options);
     }
 }
@@ -672,7 +734,7 @@ mod tests {
     fn options() -> Options<'static> {
         Options {
             direct: true,
-            bucket: true,
+            bucket: Bucket::Open,
             cancel: Cancel::default(),
             progress: &|_| {},
         }
@@ -759,7 +821,7 @@ mod tests {
     fn leaves_out_the_bucket_when_told() {
         let mut options = options();
         assert_eq!(places(Tool::GrokBuild, &options).len(), 3);
-        options.bucket = false;
+        options.bucket = Bucket::Off;
         assert_eq!(
             places(Tool::GrokBuild, &options),
             [Source::Official, Source::Mirror]
@@ -872,5 +934,51 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// 临时地址过期后换一个新的，从断开的地方接着下。
+    #[test]
+    fn renews_expired_addresses() {
+        let body: Vec<u8> = (0..40_000_000u32).map(|n| (n % 251) as u8).collect();
+        let page = |forbid_after| Page {
+            body: body.clone(),
+            ranges: true,
+            forbid_after,
+            ..Page::default()
+        };
+        let (base, log) = serve(vec![
+            ("/a.exe?sign=1", page(Some(3))),
+            ("/a.exe?sign=2", page(None)),
+        ]);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.exe");
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap();
+        let url = format!("{base}/a.exe");
+        let request = Request {
+            client: &client,
+            url: &url,
+            path: &path,
+            digest: Some("same"),
+            size: Some(body.len() as u64),
+            may_switch: false,
+        };
+        let asked = std::cell::Cell::new(0);
+        let ask = || {
+            asked.set(asked.get() + 1);
+            Some(format!("{url}?sign={}", asked.get()))
+        };
+        signed(request, &ask, &Cancel::default(), &|_| {}).unwrap();
+        assert_eq!(asked.get(), 2);
+        assert!(std::fs::read(&path).unwrap() == body);
+        assert!(!log.lock().unwrap().is_empty());
+
+        // 不能用，或者给的是别处的地址，都当作这里下不了。
+        for answer in [None, Some("https://example.com/a.exe?sign=1".to_string())] {
+            let result = signed(request, &|| answer.clone(), &Cancel::default(), &|_| {});
+            assert!(matches!(result, Err(Error::Network(_))));
+        }
     }
 }

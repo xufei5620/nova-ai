@@ -10,7 +10,9 @@ use crate::{
     Error, Machine, Options, Progress,
     detect::CLAUDE_FAMILY,
     download::{self, Request},
-    files, net, source,
+    files,
+    install::from_bucket,
+    net, source,
 };
 
 const NAMES: [&str; 3] = ["rootfs.vhdx", "vmlinuz", "initrd"];
@@ -63,8 +65,8 @@ pub fn prepare(
         let path = machine
             .store("downloads")
             .join(format!("claude-{}", part.name));
-        download::download(
-            &Request {
+        from_bucket(
+            Request {
                 client: &client,
                 url: &source::bucket_url(&key),
                 path: &path,
@@ -72,7 +74,7 @@ pub fn prepare(
                 size: Some(part.size),
                 may_switch: true,
             },
-            &options.cancel,
+            options,
             &|progress| {
                 if let Progress::Downloading { done, total, speed } = progress {
                     (options.progress)(Progress::Preparing { done, total, speed });

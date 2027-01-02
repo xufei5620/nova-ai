@@ -34,7 +34,7 @@ mod workspace;
 pub use detect::{Installation, Method, find, version};
 pub use error::Error;
 pub use install::{
-    Cancel, Options, Progress, behind_proxy, install, install_as_admin, latest, update,
+    Bucket, Cancel, Options, Progress, behind_proxy, install, install_as_admin, latest, update,
 };
 pub use launch::{Started, explain_exit, open};
 pub use machine::Machine;

@@ -24,9 +24,9 @@ use gpui_kit::{
 };
 use nova_core::{Language, language, tr};
 use nova_tools::{
-    Cancel, Choice, Error, Installation, LoginState, Machine, Mode, Options, Progress, Service,
-    Settings, Status, Tool, apply, behind_proxy, explain_exit, find, install, install_as_admin,
-    latest, newer, open, status, update, version, website,
+    Bucket, Cancel, Choice, Error, Installation, LoginState, Machine, Mode, Options, Progress,
+    Service, Settings, Status, Tool, apply, behind_proxy, explain_exit, find, install,
+    install_as_admin, latest, newer, open, status, update, version, website,
 };
 
 use crate::{agent::Downloads, brand::Brand};
@@ -200,8 +200,8 @@ fn run<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> oneshot:
 fn options<'a>(direct: bool, cancel: Cancel, progress: &'a dyn Fn(Progress)) -> Options<'a> {
     Options {
         direct,
-        // 有了 Nova 账号以后，可以改成只给能用的账号打开。
-        bucket: true,
+        // Nova 账号上线后换成 `Bucket::Ask`，只给有余额或订阅的用户用。
+        bucket: Bucket::Open,
         cancel,
         progress,
     }

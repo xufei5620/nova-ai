@@ -15,7 +15,7 @@
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
 use nova_tools::{
-    Cancel, Choice, Endpoint, Error, Machine, Options, Progress, Settings, Tool, apply,
+    Bucket, Cancel, Choice, Endpoint, Error, Machine, Options, Progress, Settings, Tool, apply,
     explain_exit, find, install, install_as_admin, latest, open, status, update, version,
 };
 
@@ -47,7 +47,10 @@ fn run() -> Result<(), Error> {
     };
     let options = Options {
         direct: env::var_os("NOVA_TOOLS_DIRECT").is_some(),
-        bucket: env::var_os("NOVA_TOOLS_NO_BUCKET").is_none(),
+        bucket: match env::var_os("NOVA_TOOLS_NO_BUCKET") {
+            Some(_) => Bucket::Off,
+            None => Bucket::Open,
+        },
         cancel: Cancel::default(),
         progress: &|progress| {
             if !matches!(

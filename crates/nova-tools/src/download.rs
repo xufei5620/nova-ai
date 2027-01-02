@@ -33,6 +33,7 @@ const TOO_LONG: Duration = Duration::from_secs(10 * 60);
 /// 速度按最近这段时间算。
 const WINDOW: Duration = Duration::from_secs(20);
 
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     pub client: &'a Client,
     pub url: &'a str,

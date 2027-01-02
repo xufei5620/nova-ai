@@ -126,6 +126,11 @@ pub fn bucket_url(key: &str) -> String {
     format!("{BUCKET}/{key}")
 }
 
+/// 公开地址对应的文件路径。
+pub fn bucket_key(url: &str) -> Option<&str> {
+    url.strip_prefix(BUCKET)?.strip_prefix('/')
+}
+
 /// 读星芒现有的索引。
 fn bucket(client: &Client, tool: Tool, arm: bool) -> Result<Found, Error> {
     let index = match tool {
