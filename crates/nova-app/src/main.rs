@@ -14,6 +14,7 @@ mod reply_text;
 mod settings_view;
 mod side_panel;
 mod theme;
+mod tools_view;
 mod update;
 mod window_place;
 mod workspace;

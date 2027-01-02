@@ -34,6 +34,7 @@ nova-core.workspace = true
 nova-documents.workspace = true
 nova-providers.workspace = true
 nova-store.workspace = true
+nova-tools.workspace = true
 nova-update.workspace = true
 futures-channel = "0.3"
 futures-executor = "0.3"

@@ -9,3 +9,4 @@
 - 下载更新更稳：可以从多个地址下载，一处连不上会自动换下一处。
 - 新的右侧栏，不管用哪家 AI 都一样：看进度、改动和文件，运行命令，打开网页，还能在旁边另外问一句，不打断正在做的事。
 - 聊天可以添加 PDF、Word、Excel、PPT 和 CSV。扫描件在本机自动认出文字，很长的文件会整份读完，表格按全部行计算。
+- 新的“AI 工具”页面（在设置里）：可以下载、安装、更新和打开 ChatGPT、Claude、Codex、Claude Code、DeepSeek、WorkBuddy、Grok Build、Antigravity 和 agy，几个可以同时下，断了能接着下。

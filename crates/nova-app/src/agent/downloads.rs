@@ -87,6 +87,17 @@ impl Downloads {
         downloads
     }
 
+    pub fn get(cx: &App) -> Option<Entity<Self>> {
+        cx.try_global::<Shared>()
+            .map(|Shared(downloads)| downloads.clone())
+    }
+
+    /// 正在下载的那个完成了百分之几。
+    pub fn percent(&self) -> Option<u8> {
+        let (kind, _) = self.current.as_ref()?;
+        Some(self.state(*kind)?.percent())
+    }
+
     pub fn state(&self, kind: AgentKind) -> Option<&Download> {
         self.states.get(&kind)
     }
