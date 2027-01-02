@@ -220,3 +220,41 @@ fn exports_png_and_pdf() {
     let pdf = scene.to_pdf().unwrap();
     assert!(pdf.starts_with(b"%PDF"));
 }
+
+#[test]
+fn moving_a_part_takes_its_arrows_along() {
+    let mut figure = sample();
+    let part = key(&figure, "问卷调查");
+    let old = scene(&figure).area(&figure, part).unwrap();
+    for _ in 0..2 {
+        let area = scene(&figure).area(&figure, part).unwrap();
+        assert!(figure.shift(part, area, -20., 5.));
+    }
+    let new = scene(&figure).area(&figure, part).unwrap();
+    assert_eq!((new.x - old.x, new.y - old.y), (-40., 10.));
+    let svg = figure.to_svg();
+    assert!(svg.contains("translate(-40 10)"), "{svg}");
+    // 连着的两条线仍然横平竖直，没连着的不动。
+    assert!(
+        svg.contains("M900 202L900 264.2L340 264.2L340 350"),
+        "{svg}"
+    );
+    assert!(
+        svg.contains("M340 462L340 515.8L260 515.8L260 590"),
+        "{svg}"
+    );
+    assert!(svg.contains("M940 202V300H820V340"), "{svg}");
+}
+
+#[test]
+fn moving_follows_the_pointer_inside_scaled_groups() {
+    let mut figure = Figure::parse(&wrap(
+        "<g transform='rotate(90 50 50) scale(2)'><g><title>a</title><rect x='5' y='5' width='10' height='10'/></g></g>",
+    ))
+    .unwrap();
+    let part = key(&figure, "a");
+    let old = scene(&figure).area(&figure, part).unwrap();
+    assert!(figure.shift(part, old, 10., 4.));
+    let new = scene(&figure).area(&figure, part).unwrap();
+    assert!((new.x - old.x - 10.).abs() < 0.01 && (new.y - old.y - 4.).abs() < 0.01);
+}

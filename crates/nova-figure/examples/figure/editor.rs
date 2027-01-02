@@ -28,6 +28,9 @@ const DRAW_WIDTH: f32 = 2400.;
 /// 论文双栏宽 180 毫米、每英寸 300 点约为 2126 像素，留一些余量。
 const EXPORT_WIDTH: f32 = 3000.;
 const MARGIN: f32 = 24.;
+const MAX_ZOOM: f32 = 8.;
+/// 放大到这么多时，换更清楚的图片。
+const SHARP_ZOOM: f32 = 2.;
 
 #[derive(Clone, Copy)]
 enum Format {
@@ -50,7 +53,44 @@ impl Format {
 #[derive(Clone, Copy, Default)]
 struct Placement {
     origin: Point<Pixels>,
+    /// 图的中心。
+    center: Point<Pixels>,
     scale: f32,
+}
+
+/// 画面放大了多少、移到了哪里。
+#[derive(Clone, Copy, PartialEq)]
+struct View {
+    zoom: f32,
+    offset: Point<Pixels>,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        Self {
+            zoom: 1.,
+            offset: Point::default(),
+        }
+    }
+}
+
+/// 按住鼠标之后正在做的事。
+#[derive(Clone, Copy)]
+struct Press {
+    start: Point<Pixels>,
+    now: Point<Pixels>,
+    /// 按住的是已经选中的部分时移动它，否则移动画面。
+    part: Option<Key>,
+    /// 按下时画面在哪里。
+    offset: Point<Pixels>,
+}
+
+impl Press {
+    /// 手抖一下不算拖动。
+    fn is_drag(self) -> bool {
+        let moved = self.now - self.start;
+        f32::from(moved.x).abs().max(f32::from(moved.y).abs()) > 4.
+    }
 }
 
 struct Drawn {
@@ -78,6 +118,8 @@ pub struct Editor {
     drawn: Option<Drawn>,
     drawing: Option<Task<()>>,
     placement: Rc<Cell<Placement>>,
+    view: View,
+    press: Option<Press>,
     selected: Option<Key>,
     hovered: Option<(Key, Point<Pixels>)>,
     fields: Option<Fields>,
@@ -120,6 +162,8 @@ impl Editor {
             drawn: None,
             drawing: None,
             placement: Rc::default(),
+            view: View::default(),
+            press: None,
             selected: None,
             hovered: None,
             fields: None,
@@ -136,11 +180,15 @@ impl Editor {
     /// 在后台重新排版和画图。新的开始后，没画完的旧的就不要了。
     fn draw(&mut self, cx: &mut Context<Self>) {
         let figure = self.figure.clone();
+        let width = match self.view.zoom > SHARP_ZOOM {
+            true => DRAW_WIDTH * 2.,
+            false => DRAW_WIDTH,
+        };
         self.drawing = Some(cx.spawn(async move |this, cx| {
             let drawn = cx
                 .background_spawn(async move {
                     let scene = Scene::new(&figure, &Fonts::system())?;
-                    let image = scene.draw(DRAW_WIDTH).map(to_image);
+                    let image = scene.draw(width).map(to_image);
                     Ok::<_, nova_figure::RenderError>((scene, image))
                 })
                 .await;
@@ -456,9 +504,6 @@ impl Editor {
     }
 
     fn click(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.asking.is_some() {
-            return;
-        }
         // 先选中整个部分，在同一处再点一次选中里面的那个图形。
         let key = self.hit(position).map(|hit| {
             if self.selected == Some(hit.part) {
@@ -468,6 +513,88 @@ impl Editor {
             }
         });
         self.select(key, window, cx);
+    }
+
+    fn press(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let hit = self.hit(position);
+        let part = self.selected.filter(|key| {
+            let on_it = hit.is_some_and(|hit| hit.part == *key || hit.shape == *key);
+            on_it && self.asking.is_none()
+        });
+        self.press = Some(Press {
+            start: position,
+            now: position,
+            part,
+            offset: self.view.offset,
+        });
+        self.hovered = None;
+        cx.notify();
+    }
+
+    fn drag(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(press) = &mut self.press else { return };
+        press.now = position;
+        if press.part.is_none() && press.is_drag() {
+            self.view.offset = press.offset + (position - press.start);
+        }
+        cx.notify();
+    }
+
+    fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(press) = self.press.take() else {
+            return;
+        };
+        cx.notify();
+        if !press.is_drag() {
+            if self.asking.is_none() {
+                self.click(press.start, window, cx);
+            }
+            return;
+        }
+        let Some((key, drawn)) = press.part.zip(self.drawn.as_ref()) else {
+            return;
+        };
+        let Some(area) = drawn.scene.area(&self.figure, key) else {
+            return;
+        };
+        let moved = press.now - press.start;
+        let scale = self.placement.get().scale;
+        let (x, y) = (f32::from(moved.x) / scale, f32::from(moved.y) / scale);
+        let mut figure = self.figure.clone();
+        if figure.shift(key, area, x.into(), y.into()) {
+            self.remember(None);
+            self.figure = figure;
+            self.draw(cx);
+        } else {
+            self.status = tr(
+                "这一处是按数据画的，位置不能动",
+                "This part is drawn from data and cannot be moved",
+            )
+            .into();
+        }
+    }
+
+    /// 以鼠标所在的地方为中心放大或缩小。
+    fn zoom(&mut self, position: Point<Pixels>, by: f32, cx: &mut Context<Self>) {
+        let old = self.view;
+        let zoom = (old.zoom * by).clamp(1., MAX_ZOOM);
+        if zoom == 1. {
+            self.view = View::default();
+        } else {
+            let placement = self.placement.get();
+            // 画面中心不动时，鼠标下的点会移开这么多，用偏移补回来。
+            let center = placement.center - old.offset;
+            let from = position - center - old.offset;
+            let ratio = zoom / old.zoom;
+            self.view = View {
+                zoom,
+                offset: position - center - from * ratio,
+            };
+        }
+        if (old.zoom > SHARP_ZOOM) != (zoom > SHARP_ZOOM) {
+            self.draw(cx);
+        }
+        cx.notify();
     }
 
     fn hover(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -491,6 +618,11 @@ impl Editor {
             )
         });
         let accent = cx.theme().blue;
+        let view = self.view;
+        let dragged = self
+            .press
+            .filter(|press| press.part.is_some() && press.is_drag())
+            .map_or(Point::default(), |press| press.now - press.start);
         let picture = canvas(
             |_, _, _| {},
             move |bounds, _, window, _| {
@@ -500,36 +632,43 @@ impl Editor {
                 let room = bounds.size - size(px(MARGIN * 2.), px(MARGIN * 2.));
                 let scale = (f32::from(room.width) / width)
                     .min(f32::from(room.height) / height)
-                    .max(0.01);
+                    .max(0.01)
+                    * view.zoom;
                 let size = size(px(width * scale), px(height * scale));
-                let frame = Bounds::centered_at(bounds.center(), size);
+                let center = bounds.center() + view.offset;
+                let frame = Bounds::centered_at(center, size);
                 placement.set(Placement {
                     origin: frame.origin,
+                    center,
                     scale,
                 });
-                let _ = window.paint_image(frame, frame, Corners::default(), image, 0, false);
-                let mut outline = |area: Option<Area>, color: Hsla, width: f32| {
-                    let Some(area) = area else { return };
-                    let pad = 3.;
-                    let corner = point(
-                        px(area.x * scale - pad) + frame.origin.x,
-                        px(area.y * scale - pad) + frame.origin.y,
-                    );
-                    let size = gpui_kit::size(
-                        px(area.width * scale + pad * 2.),
-                        px(area.height * scale + pad * 2.),
-                    );
-                    window.paint_quad(quad(
-                        Bounds::new(corner, size),
-                        px(4.),
-                        transparent_black(),
-                        px(width),
-                        color,
-                        BorderStyle::Solid,
-                    ));
-                };
-                outline(hovered, accent.opacity(0.5), 1.);
-                outline(selected, accent, 2.);
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    let _ = window.paint_image(frame, frame, Corners::default(), image, 0, false);
+                    let mut outline =
+                        |area: Option<Area>, by: Point<Pixels>, color: Hsla, width: f32| {
+                            let Some(area) = area else { return };
+                            let pad = 3.;
+                            let corner = by
+                                + point(
+                                    px(area.x * scale - pad) + frame.origin.x,
+                                    px(area.y * scale - pad) + frame.origin.y,
+                                );
+                            let size = gpui_kit::size(
+                                px(area.width * scale + pad * 2.),
+                                px(area.height * scale + pad * 2.),
+                            );
+                            window.paint_quad(quad(
+                                Bounds::new(corner, size),
+                                px(4.),
+                                transparent_black(),
+                                px(width),
+                                color,
+                                BorderStyle::Solid,
+                            ));
+                        };
+                    outline(hovered, Point::default(), accent.opacity(0.5), 1.);
+                    outline(selected, dragged, accent, 2.);
+                });
             },
         )
         .size_full();
@@ -540,16 +679,32 @@ impl Editor {
             .h_full()
             .bg(cx.theme().muted)
             .child(picture)
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                this.hover(event.position, cx);
+            .on_mouse_move(
+                cx.listener(|this, event: &MouseMoveEvent, _, cx| match this.press {
+                    Some(_) => this.drag(event.position, cx),
+                    None => this.hover(event.position, cx),
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| this.press(event.position, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.release(window, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| this.release(window, cx)),
+            )
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                let lines = f32::from(event.delta.pixel_delta(px(20.)).y) / 20.;
+                this.zoom(event.position, 1.08f32.powf(lines.clamp(-4., 4.)), cx);
             }))
             .on_hover(cx.listener(|this, inside: &bool, _, cx| {
                 if !inside && this.hovered.take().is_some() {
                     cx.notify();
                 }
-            }))
-            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                this.click(event.position(), window, cx);
             }))
     }
 
@@ -610,8 +765,8 @@ impl Editor {
         let Some(fields) = &self.fields else {
             return panel
                 .child(label(tr(
-                    "点图里的任何一个部分，就能看注释、改文字和颜色。再点一次，选中里面的单个图形。",
-                    "Click any part to see its note and change its text and colors. Click again to select a single shape inside it.",
+                    "点图里的任何一个部分，就能看注释、改文字和颜色。再点一次，选中里面的单个图形。选中后可以拖动，滚轮放大。",
+                    "Click any part to see its note and change its text and colors. Click again to select a single shape inside it. Drag a selected part to move it; scroll to zoom.",
                 )))
                 .into_any_element();
         };
@@ -683,6 +838,15 @@ impl Editor {
                 button("redo", tr("重做", "Redo"))
                     .disabled(busy || self.redo.is_empty())
                     .on_click(cx.listener(|this, _, window, cx| this.step(false, window, cx))),
+            )
+            .child(
+                button("fit", tr("适合窗口", "Fit"))
+                    .disabled(self.view == View::default())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.view = View::default();
+                        this.draw(cx);
+                        cx.notify();
+                    })),
             )
             .child(div().flex_1())
             .child(

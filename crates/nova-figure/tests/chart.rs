@@ -223,5 +223,10 @@ fn the_ai_may_not_edit_data_even_after_reopening() {
         let result = block_on(edit_part(&script(), &figure, find(data), "高一点"));
         assert_eq!(result, Err(AskError::Data));
     }
+    let area = Scene::new(&figure, &Fonts::system())
+        .unwrap()
+        .area(&figure, find("甲"))
+        .unwrap();
+    assert!(!figure.clone().shift(find("甲"), area, 5., 0.));
     assert!(block_on(edit_part(&script(), &figure, find("标题"), "换标题")).is_ok());
 }

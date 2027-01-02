@@ -3,7 +3,7 @@
 use std::fmt;
 
 use futures_util::StreamExt as _;
-use nova_core::{Backend, EventStream, Message, SessionEvent, tr};
+use nova_core::{Backend, Message, SessionEvent, tr};
 
 use crate::{
     ChartError, ChartSpec, Figure, Fonts, Issue, Key, ParseError, RenderError, Scene, Table,
@@ -83,20 +83,36 @@ pub enum Reply {
     NeedsData,
 }
 
-/// 按要求画一张图。格式或排版有问题时，把问题告诉 AI 再画一次。
-///
-/// 第二次请求要先拿到第一次的结果，所以后端由 `start` 在需要时调用。
+/// 按要求画一张图。
 pub async fn generate(
     backend: &dyn Backend,
     request: &str,
     fonts: &Fonts,
 ) -> Result<Reply, AskError> {
+    generate_checked(backend, request, fonts, &|_| Vec::new()).await
+}
+
+/// 同 [`generate`]，再加上调用方自己的检查，例如图里的文字要和论文对得上。
+/// 格式、排版或检查有问题时，把问题告诉 AI 再画一次。
+///
+/// 第二次请求要先拿到第一次的结果，所以后端由 `start` 在需要时调用。
+pub async fn generate_checked(
+    backend: &dyn Backend,
+    request: &str,
+    fonts: &Fonts,
+    check: &dyn Fn(&Figure) -> Vec<Issue>,
+) -> Result<Reply, AskError> {
     let mut history = vec![Message::user(format!("{DRAW}\n\n要求：\n{request}"))];
-    let first = answer(backend.start(&history)).await?;
+    let first = ask(backend, &history).await?;
     if first.trim().starts_with(NEEDS_DATA) {
         return Ok(Reply::NeedsData);
     }
-    let drawn = read(&first, fonts);
+    let read = |text: &str| {
+        let (figure, mut issues) = read(text, fonts)?;
+        issues.extend(check(&figure));
+        Ok((figure, issues))
+    };
+    let drawn = read(&first);
     let problems = match &drawn {
         Ok((_, issues)) if issues.is_empty() => Vec::new(),
         Ok((_, issues)) => issues.iter().map(Issue::to_string).collect(),
@@ -112,8 +128,8 @@ pub async fn generate(
         "这张图有下面的问题，请改正后重新给出完整的 SVG，其他地方不变：\n- {}",
         problems.join("\n- ")
     )));
-    let second = match answer(backend.start(&history)).await {
-        Ok(text) => read(&text, fonts),
+    let second = match ask(backend, &history).await {
+        Ok(text) => read(&text),
         Err(error) => Err(error),
     };
     // 改了反而更差时用第一次的。
@@ -145,7 +161,7 @@ pub async fn edit_part(
          要求：\n{request}\n\n要改的部分：\n{old}\n\n整张图，供参考：\n{}",
         figure.to_svg()
     );
-    let text = answer(backend.start(&[Message::user(prompt)])).await?;
+    let text = ask(backend, &[Message::user(prompt)]).await?;
     let fragment = markup(&text).ok_or_else(|| AskError::NoFigure(text.trim().into()))?;
     figure.replace(part, fragment).map_err(AskError::Parse)?;
     Ok(figure)
@@ -177,7 +193,7 @@ pub async fn choose_chart(
         table.rows().len()
     );
     let mut history = vec![Message::user(prompt)];
-    let first = answer(backend.start(&history)).await?;
+    let first = ask(backend, &history).await?;
     let error = match read_spec(&first, table) {
         Ok(spec) => return Ok(spec),
         Err(error) => error,
@@ -186,7 +202,7 @@ pub async fn choose_chart(
     history.push(Message::user(format!(
         "这样画不了：{error}。请改正后只回答 JSON。"
     )));
-    read_spec(&answer(backend.start(&history)).await?, table)
+    read_spec(&ask(backend, &history).await?, table)
 }
 
 fn read_spec(text: &str, table: &Table) -> Result<ChartSpec, AskError> {
@@ -222,7 +238,9 @@ fn markup(text: &str) -> Option<&str> {
     (end > start).then(|| &text[start..end])
 }
 
-async fn answer(mut events: EventStream) -> Result<String, AskError> {
+/// 问一次，等到回复写完。
+pub async fn ask(backend: &dyn Backend, history: &[Message]) -> Result<String, AskError> {
+    let mut events = backend.start(history);
     let mut text = String::new();
     while let Some(event) = events.next().await {
         match event {

@@ -5014,9 +5014,14 @@ dependencies = [
 name = "nova-research"
 version = "0.3.0"
 dependencies = [
+ "futures-executor",
  "nova-core",
+ "nova-figure",
  "nova-harness",
+ "nova-providers",
  "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

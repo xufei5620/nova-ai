@@ -95,7 +95,7 @@ impl Area {
         self.width * self.height
     }
 
-    fn contains(self, x: f32, y: f32, margin: f32) -> bool {
+    pub(crate) fn contains(self, x: f32, y: f32, margin: f32) -> bool {
         x >= self.x - margin
             && x <= self.right() + margin
             && y >= self.y - margin
@@ -148,6 +148,10 @@ pub enum Issue {
     Overlap(String, String),
     /// 引用了没有定义的东西，例如箭头。
     Missing(String),
+    /// 要画的内容没有画出来，或文字和要求的不一样。
+    NotDrawn(String),
+    /// 多出来的文字，不在要画的内容里。
+    Extra(String),
 }
 
 impl fmt::Display for Issue {
@@ -168,6 +172,17 @@ impl fmt::Display for Issue {
                 tr("叠在一起", " overlap")
             ),
             Self::Missing(id) => write!(f, "{} #{id}", tr("缺少定义", "Missing definition for")),
+            Self::NotDrawn(text) => write!(
+                f,
+                "“{text}”{}",
+                tr(
+                    "没有画出来，或文字不一致",
+                    " is missing or worded differently"
+                )
+            ),
+            Self::Extra(text) => {
+                write!(f, "“{text}”{}", tr("是多出来的文字", " was not asked for"))
+            }
         }
     }
 }

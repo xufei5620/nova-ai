@@ -52,6 +52,15 @@ pub struct TextRun {
     pub text: String,
 }
 
+/// 图里的一处文字，以及它属于哪个部分。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Label {
+    /// 部分的 `id`。不属于任何部分时为空。
+    pub id: String,
+    /// 同一个部分的几行接在一起，去掉了空白。
+    pub text: String,
+}
+
 /// 修改前先复制一份就能撤销。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Figure {
@@ -73,6 +82,14 @@ impl Figure {
             return Err(ParseError::Empty);
         }
         Ok(figure)
+    }
+
+    pub(crate) fn root(&self) -> &Element {
+        &self.root
+    }
+
+    pub(crate) fn root_mut(&mut self) -> &mut Element {
+        &mut self.root
     }
 
     /// 标准的 SVG，可以放进论文，也能再用 Nova 打开。
@@ -122,6 +139,33 @@ impl Figure {
     pub(crate) fn shapes_in(&self, key: Key) -> Vec<Key> {
         let part = self.root.find(key).map(shapes).unwrap_or_default();
         part.into_iter().map(|shape| shape.key).collect()
+    }
+
+    /// 按部分列出图里所有的文字。里层部分的文字不算在外层里。
+    pub fn labels(&self) -> Vec<Label> {
+        let owners = self.owners();
+        let mut labels: Vec<(Key, Label)> = Vec::new();
+        for shape in self.shapes() {
+            let runs = self.texts(shape.key).into_iter().map(|run| run.text);
+            let text = runs.collect::<String>().replace(char::is_whitespace, "");
+            if text.is_empty() {
+                continue;
+            }
+            let owner = owners[&shape.key];
+            match labels.iter_mut().find(|(key, _)| *key == owner) {
+                Some((_, label)) => label.text.push_str(&text),
+                None => {
+                    let id = self.root.find(owner).and_then(|part| part.attr("id"));
+                    let id = id.unwrap_or_default().into();
+                    labels.push((owner, Label { id, text }));
+                }
+            }
+        }
+        labels.into_iter().map(|(_, label)| label).collect()
+    }
+
+    pub fn part_by_id(&self, id: &str) -> Option<Key> {
+        find_id(&self.root, id).map(|part| part.key)
     }
 
     pub fn texts(&self, key: Key) -> Vec<TextRun> {
