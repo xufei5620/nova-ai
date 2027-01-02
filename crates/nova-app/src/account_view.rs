@@ -582,8 +582,8 @@ fn offer_text(invites: &Invites) -> String {
         .replace("{mine}", &mine)
         .replace("{theirs}", &theirs);
     tr(
-        "朋友用新账号累计用掉 {spend} 后，{rewards}，直接加到余额里。每人最多拿 {max} 次邀请奖励。",
-        "Once a friend's new account has used {spend}, {rewards}, added straight to the balance. You can be rewarded up to {max} times.",
+        "朋友用新账号累计用掉 {spend} 后，{rewards}，一两天内加到余额里。每人最多拿 {max} 次邀请奖励。",
+        "Once a friend's new account has used {spend}, {rewards}, added to the balance within a day or two. You can be rewarded up to {max} times.",
     )
     .replace("{spend}", &spend)
     .replace("{rewards}", &rewards)
