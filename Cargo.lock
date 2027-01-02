@@ -5728,6 +5728,7 @@ dependencies = [
  "image",
  "jiff 1.2.0",
  "nova-agents",
+ "nova-bots",
  "nova-core",
  "nova-documents",
  "nova-figure",
@@ -5754,6 +5755,7 @@ dependencies = [
 name = "nova-bots"
 version = "0.3.0"
 dependencies = [
+ "futures-executor",
  "futures-util",
  "nova-core",
  "nova-providers",

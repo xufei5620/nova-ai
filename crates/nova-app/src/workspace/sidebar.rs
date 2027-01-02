@@ -21,7 +21,7 @@ use nova_core::tr;
 use nova_store::{Place, Project, SessionSummary, WorkKind};
 
 use super::{Page, Workspace, search_label};
-use crate::{account, agent::brand_icon, team, theme::quiet, update};
+use crate::{account, agent::brand_icon, bots, team, theme::quiet, update};
 
 /// 每个项目先显示这么多条，其余点“显示全部”。
 const SHOWN_IN_PROJECT: usize = 5;
@@ -320,7 +320,7 @@ impl Workspace {
     }
 
     /// 输入一个名字的对话框。
-    pub(super) fn ask_name(
+    pub fn ask_name(
         title: &'static str,
         value: String,
         window: &mut Window,
@@ -391,6 +391,12 @@ impl Workspace {
             AgentKind::from_key(&record.agent)
                 .map_or_else(other, brand_icon)
                 .small()
+        });
+        // 和 bot 聊的，让人一眼看出是哪个。
+        let bot = self.bots.read(cx).of_session(id).map(str::to_string);
+        let bot = bot.map(|bot| match self.bots.read(cx).get(&bot) {
+            Some(bot) => bots::avatar(&bot, px(18.), cx).into_any_element(),
+            None => Icon::new(Lucide::Bot).small().into_any_element(),
         });
         let agent = self.agents.get(id).map(|agent| agent.read(cx));
         let waiting = self.needs_user(id, cx);
@@ -481,6 +487,7 @@ impl Workspace {
                             .gap_2()
                             .children(mark)
                             .children(icon)
+                            .children(bot)
                             .child(div().flex_1().min_w_0().truncate().child(title))
                             .child(status),
                     )
@@ -986,10 +993,16 @@ impl Workspace {
 
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let fresh = self.sessions.iter().all(|s| s.id != self.active);
+        // 刚点开、还没说话的 bot 也算在 bot 那一页里。
+        let with_bot = fresh
+            && self
+                .chats
+                .get(&self.active)
+                .is_some_and(|chat| chat.read(cx).bot_id().is_some());
         let create = Button::new("new-chat")
             .ghost()
             .tooltip(tr("新建", "New"))
-            .selected(fresh && self.page == Page::Session)
+            .selected(fresh && !with_bot && self.page == Page::Session)
             .on_click(cx.listener(|this, _, window, cx| this.new_chat(window, cx)));
         let studios = [
             (
@@ -1034,6 +1047,18 @@ impl Workspace {
                 this.page = Page::Research;
                 cx.notify();
             }));
+        let bots = Button::new("bots")
+            .ghost()
+            .tooltip("Bot")
+            .selected(self.page == Page::Bots || with_bot && self.page == Page::Session)
+            .on_click(cx.listener(|this, _, _, cx| {
+                // 已经在这一页时，再点一次回到列表；没保存的编辑留着。
+                if this.page == Page::Bots {
+                    this.bots_view.update(cx, |view, cx| view.close(cx));
+                }
+                this.page = Page::Bots;
+                cx.notify();
+            }));
         let frame = div()
             .flex_none()
             .h_full()
@@ -1060,6 +1085,7 @@ impl Workspace {
                 .children(self.render_bell(cx))
                 .children(studios)
                 .child(research.icon(Lucide::FlaskConical))
+                .child(bots.icon(Lucide::Bot))
                 .children(waiting.map(|id| {
                     Button::new("waiting")
                         .warning()
@@ -1220,7 +1246,8 @@ impl Workspace {
                     .child(research.w_full().child(entry(
                         Icon::new(Lucide::FlaskConical),
                         tr("科研", "Research"),
-                    ))),
+                    )))
+                    .child(bots.w_full().child(entry(Icon::new(Lucide::Bot), "Bot"))),
             )
             .children(self.sidebar.searching.then(|| {
                 Input::new(&self.search)

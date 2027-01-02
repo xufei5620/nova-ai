@@ -274,8 +274,8 @@ impl Kit {
                 data,
             },
         }));
-        "The proposal is shown to the user as a card with a button to review and save it. Nothing \
-         is saved yet. Tell the user in one or two sentences what it would do."
+        "The proposal is shown to the user as a card right below your reply, with a button to review \
+         and save it. Nothing is saved yet. Tell the user in one or two sentences what it would do."
             .into()
     }
 }
@@ -334,15 +334,9 @@ impl Tools for Kit {
         tools
     }
 
-    fn describe(&self, name: &str, arguments: &Value) -> String {
-        match name {
-            MESSAGE => format!(
-                "- {} {}",
-                tr("去找", "Asking"),
-                arguments["to"].as_str().unwrap_or_default()
-            ),
-            _ => String::new(),
-        }
+    /// 传话和建议都有自己的卡片，不用再说一遍。
+    fn describe(&self, _: &str, _: &Value) -> String {
+        String::new()
     }
 
     fn call<'a>(&'a self, name: &'a str, arguments: &'a Value) -> Answer<'a> {

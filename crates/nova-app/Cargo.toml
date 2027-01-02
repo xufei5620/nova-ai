@@ -30,6 +30,7 @@ gpui-kit = { workspace = true, features = [
     "tree-sitter-yaml",
 ] }
 nova-agents.workspace = true
+nova-bots.workspace = true
 nova-core.workspace = true
 nova-documents.workspace = true
 nova-figure.workspace = true
