@@ -211,6 +211,144 @@ pub fn scope_label(name: &str) -> String {
             "stop asking about the same action in this task",
         )
         .into(),
-        _ => name.into(),
+        _ => named_scope(name).unwrap_or_else(|| name.into()),
+    }
+}
+
+/// 中间带着命令、网址或文件夹名的说法。名字原样留着，只翻译前后的话。
+fn named_scope(name: &str) -> Option<String> {
+    // 一条命令里又读写文件夹又运行程序时，两样写在一起。
+    let both = name
+        .strip_prefix("Yes, and allow access to ")
+        .or_else(|| name.strip_prefix("Yes, and allow "))
+        .and_then(|rest| rest.strip_suffix(" commands"))
+        .and_then(|rest| rest.split_once(" access and ").or(rest.split_once(" and ")));
+    if let Some((folders, commands)) = both {
+        let text = tr(
+            "以后在这个项目里读写 {folders}、运行 {commands} 都不再问",
+            "stop asking about access to {folders} and about {commands} commands",
+        );
+        let text = text.replace("{folders}", folders);
+        return Some(text.replace("{commands}", commands));
+    }
+    // 更具体的排在前面。
+    let forms = [
+        (
+            "Yes, and don't ask again for commands that start with ",
+            "",
+            tr(
+                "以后运行 {} 开头的命令都不再问",
+                "stop asking about commands that start with {}",
+            ),
+        ),
+        (
+            "Yes, and don't ask again for this command in this session",
+            "",
+            tr(
+                "这个任务里再运行这个命令不再问",
+                "stop asking about this command in this task",
+            ),
+        ),
+        (
+            "Yes, and don't ask again for ",
+            " commands",
+            tr("以后运行 {} 都不再问", "stop asking about {} commands"),
+        ),
+        (
+            "Yes, and don't ask again for ",
+            "",
+            tr("以后用 {} 都不再问", "stop asking about {}"),
+        ),
+        (
+            "Yes, allow reading from ",
+            " from this project",
+            tr(
+                "以后在这个项目里读 {} 都不再问",
+                "stop asking about reading {} in this project",
+            ),
+        ),
+        (
+            "Yes, allow reading from ",
+            " during this session",
+            tr(
+                "这个任务里读 {} 都不再问",
+                "stop asking about reading {} in this task",
+            ),
+        ),
+        (
+            "Yes, allow all edits in ",
+            " during this session",
+            tr(
+                "这个任务里改 {} 里的文件都不再问",
+                "stop asking about edits in {} in this task",
+            ),
+        ),
+        (
+            "Yes, and always allow access to ",
+            " from this project",
+            tr(
+                "以后在这个项目里读写 {} 都不再问",
+                "always allow access to {} from this project",
+            ),
+        ),
+        (
+            "Yes, and allow this host for this conversation",
+            "",
+            tr(
+                "这个任务里连接这个网址不再问",
+                "stop asking about this host in this task",
+            ),
+        ),
+        (
+            "Yes, and allow this host in the future",
+            "",
+            tr("以后连接这个网址都不再问", "always allow this host"),
+        ),
+        (
+            "Yes, and allow these permissions for this session",
+            "",
+            tr(
+                "这个任务里这些权限不再问",
+                "stop asking about these permissions in this task",
+            ),
+        ),
+    ];
+    forms.into_iter().find_map(|(before, after, text)| {
+        let middle = name.strip_prefix(before)?.strip_suffix(after)?;
+        // 整句都认得的不该有多余的字；该有名字的不能是空的。
+        (text.contains("{}") != middle.is_empty()).then(|| text.replace("{}", middle))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use nova_core::tr;
+
+    use super::scope_label;
+
+    #[test]
+    fn keeps_names_when_translating_how_far_a_permission_goes() {
+        for (name, kept) in [
+            ("Yes, and don't ask again for npm test commands", "npm test"),
+            ("Yes, and don't ask again for example.com", "example.com"),
+            (
+                "Yes, and don't ask again for commands that start with `git add`",
+                "`git add`",
+            ),
+            (
+                "Yes, and allow access to .cache/ and which node * commands",
+                tr(
+                    "读写 .cache/、运行 which node *",
+                    ".cache/ and about which node *",
+                ),
+            ),
+            ("Yes, allow all edits in src/ during this session", "src/"),
+        ] {
+            let label = scope_label(name);
+            assert!(label.contains(kept) && label != name, "{label}");
+        }
+        // 不认得的一字不改。
+        let odd = "Yes, and do something new";
+        assert_eq!(scope_label(odd), odd);
     }
 }

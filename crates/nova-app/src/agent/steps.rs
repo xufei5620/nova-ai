@@ -15,6 +15,13 @@ pub fn describe(tool: &ToolCall, cwd: &Path, running: bool) -> String {
     let (chinese, doing, done, object) = match tool.kind {
         ToolKind::Execute => match tool.note.as_deref().map(shorten) {
             Some(note) => ("运行命令：", "Running: ", "Ran: ", note),
+            // Claude Code 刚开始写命令时，标题只有这个词。
+            None if tool.command.is_none() && tool.title == "Terminal" => (
+                "运行命令",
+                "Running a command",
+                "Ran a command",
+                String::new(),
+            ),
             None => {
                 let command = tool.command.as_deref().unwrap_or(&tool.title);
                 (

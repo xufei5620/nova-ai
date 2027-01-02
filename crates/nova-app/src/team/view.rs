@@ -141,6 +141,17 @@ pub struct TeamView {
     attachments: Vec<Attachment>,
     /// 正在后台读取的文件数量，读完才能发。
     reading: usize,
+    scroll: ScrollHandle,
+    seen: Seen,
+}
+
+/// 上次画的时候有哪些，多出来的要让用户看得到。
+#[derive(Default, PartialEq)]
+struct Seen {
+    runs: usize,
+    /// 等用户处理的成员。
+    asking: Vec<usize>,
+    result: bool,
 }
 
 impl TeamView {
@@ -208,6 +219,8 @@ impl TeamView {
             hinted: false,
             attachments: Vec::new(),
             reading: 0,
+            scroll: ScrollHandle::new(),
+            seen: Seen::default(),
         };
         this.check(cx);
         this
@@ -1314,59 +1327,101 @@ impl TeamView {
         let runs: Vec<_> = (0..count)
             .filter_map(|index| self.render_run(index, window, cx))
             .collect();
+        let result = self.render_result(cx);
+        let has_result = result.is_some();
+        let goal = div()
+            .p_3()
+            .rounded_lg()
+            .bg(cx.theme().muted)
+            .child(SharedString::from(goal));
+        let doing = doing.map(|text| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(muted)
+                .child(Spinner::new().small())
+                .child(text)
+        });
+        let skipped = skipped.map(|text| div().text_sm().text_color(muted).child(text));
+        let error = self.error.clone();
+        let error = error.map(|error| div().text_sm().text_color(cx.theme().danger).child(error));
+        let note = self.note.clone().map(|note| div().text_sm().child(note));
+        let resume = stuck.then(|| {
+            div().flex().child(
+                Button::new("team-resume")
+                    .primary()
+                    .small()
+                    .label(tr("继续没做完的", "Continue what is left"))
+                    .on_click(cx.listener(|this, _, window, cx| this.resume(window, cx))),
+            )
+        });
+        // 每一项直接放在滚动的框里，才能滚到其中一项。
+        let mut items = vec![goal.into_any_element()];
+        items.extend(runs);
+        items.extend(doing.map(IntoElement::into_any_element));
+        items.extend(self.render_verdict(cx));
+        items.extend(skipped.map(IntoElement::into_any_element));
+        items.extend(error.map(IntoElement::into_any_element));
+        items.extend(note.map(IntoElement::into_any_element));
+        items.extend(resume.map(IntoElement::into_any_element));
+        items.extend(result);
+        self.reveal(count, has_result, items.len() - 1, window, cx);
         div()
             .id("team-progress")
             .size_full()
             .overflow_y_scroll()
-            .child(
+            .track_scroll(&self.scroll)
+            .children(items.into_iter().map(|item| {
                 div()
                     .w_full()
                     .max_w(px(760.))
                     .mx_auto()
-                    .p_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .p_3()
-                            .rounded_lg()
-                            .bg(cx.theme().muted)
-                            .child(SharedString::from(goal)),
-                    )
-                    .children(runs)
-                    .children(doing.map(|text| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(muted)
-                            .child(Spinner::new().small())
-                            .child(text)
-                    }))
-                    .children(self.render_verdict(cx))
-                    .children(skipped.map(|text| div().text_sm().text_color(muted).child(text)))
-                    .children(
-                        self.error.clone().map(|error| {
-                            div().text_sm().text_color(cx.theme().danger).child(error)
-                        }),
-                    )
-                    .children(self.note.clone().map(|note| div().text_sm().child(note)))
-                    .children(stuck.then(|| {
-                        div().flex().child(
-                            Button::new("team-resume")
-                                .primary()
-                                .small()
-                                .label(tr("继续没做完的", "Continue what is left"))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.resume(window, cx)),
-                                ),
-                        )
-                    }))
-                    .children(self.render_result(cx)),
-            )
+                    .px_4()
+                    .py(px(6.))
+                    .child(item)
+            }))
             .into_any_element()
+    }
+
+    /// 有人等着批准、多了一步或出了结果时，滚到那里。用户往上翻着看时，只为等他处理的事和结果打断。
+    fn reveal(
+        &mut self,
+        runs: usize,
+        result: bool,
+        last: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let asking = self.members.iter();
+        let asking = asking.filter(|(_, member)| member.read(cx).needs_user(cx));
+        let mut asking: Vec<usize> = asking.map(|(index, _)| *index).collect();
+        asking.sort_unstable();
+        let now = Seen {
+            runs,
+            asking,
+            result,
+        };
+        if now == self.seen {
+            return;
+        }
+        let at_bottom = self.scroll.max_offset().y + self.scroll.offset().y < px(80.);
+        let new = now.asking.iter().find(|i| !self.seen.asking.contains(i));
+        let target = match new {
+            Some(index) => Some(index + 1),
+            None if now.result && !self.seen.result => Some(last),
+            None => (now.runs > self.seen.runs && at_bottom).then_some(now.runs),
+        };
+        self.seen = now;
+        if let Some(target) = target {
+            let scroll = self.scroll.clone();
+            // 要等新的内容画出来，才知道它有多高。
+            window.on_next_frame(move |window, _| {
+                scroll.scroll_to_item(target);
+                window.refresh();
+            });
+        }
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -296,8 +296,8 @@ async fn chart(
         .map_err(|error| error.to_string())?;
     let chart = draw_chart(&table, &spec).map_err(|error| error.to_string())?;
     let mut note = tr(
-        "数字都由程序从表格里取，点开每一处能看到它在第几行。",
-        "Every number was taken from the table by the program; click one to see its row.",
+        "数字都由程序从表格里取，点开每一处能看到它从哪几行来。",
+        "Every number was taken from the table by the program; click one to see where it came from.",
     )
     .to_string();
     note.extend(figures::told(&chart).map(|told| format!("\n\n{told}")));
