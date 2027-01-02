@@ -11,7 +11,9 @@ use windows::{
     Foundation::Uri,
     Management::Deployment::{DeploymentOptions, PackageManager},
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0},
+        Foundation::{
+            CloseHandle, ERROR_FILE_NOT_FOUND, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
+        },
         Security::{
             Cryptography::{CERT_NAME_ATTR_TYPE, CertGetNameStringW, szOID_ORGANIZATION_NAME},
             WinTrust::{
@@ -40,13 +42,16 @@ use windows::{
                 AO_NONE, ApplicationActivationManager, IApplicationActivationManager,
                 SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
             },
-            WindowsAndMessaging::SW_HIDE,
+            WindowsAndMessaging::{
+                HWND_BROADCAST, SMTO_ABORTIFHUNG, SW_HIDE, SendMessageTimeoutW, WM_SETTINGCHANGE,
+            },
         },
     },
     core::{HRESULT, HSTRING, PCWSTR, w},
 };
 
 use nova_core::tr;
+use windows_registry::{CURRENT_USER, LOCAL_MACHINE};
 
 use crate::Error;
 
@@ -82,9 +87,9 @@ pub fn find_package(family: &str) -> Option<Package> {
 }
 
 /// 安装应用包。Windows 会核对包的签名，不需要微软商店。
-pub fn add_package(path: &Path, admin: bool) -> Result<(), Error> {
+pub fn add_package(path: &Path, family: &str, name: &str, admin: bool) -> Result<(), Error> {
     if admin {
-        return add_package_as_admin(path);
+        return add_package_as_admin(path, family, name);
     }
     let add = || -> windows::core::Result<Result<(), (HRESULT, String)>> {
         let uri = Uri::CreateUri(&HSTRING::from(path))?;
@@ -103,15 +108,15 @@ pub fn add_package(path: &Path, admin: bool) -> Result<(), Error> {
     };
     match add() {
         Ok(Ok(())) => Ok(()),
-        Ok(Err((code, text))) => Err(explain(code, &text)),
-        Err(error) => Err(explain(error.code(), &error.message())),
+        Ok(Err((code, text))) => Err(explain(code, &text, name)),
+        Err(error) => Err(explain(error.code(), &error.message(), name)),
     }
 }
 
-fn explain(code: HRESULT, text: &str) -> Error {
+fn explain(code: HRESULT, text: &str, name: &str) -> Error {
     let reason = match code.0 as u32 {
         0x8007_3D28 | 0x8007_0005 => return Error::NeedsAdmin,
-        0x8007_3D02 => return Error::Running(vec!["ChatGPT".into()]),
+        0x8007_3D02 => return Error::Running(vec![name.into()]),
         0x800B_0100..=0x800B_0114 | 0x8009_6010 => {
             return Error::Untrusted(format!("0x{:08X}", code.0));
         }
@@ -134,7 +139,7 @@ fn explain(code: HRESULT, text: &str) -> Error {
 }
 
 /// 弹出 Windows 的管理员确认框，用系统自带的命令安装。
-fn add_package_as_admin(path: &Path) -> Result<(), Error> {
+fn add_package_as_admin(path: &Path, family: &str, name: &str) -> Result<(), Error> {
     // 单引号里只有单引号本身需要写两遍。
     let quoted = path.display().to_string().replace('\'', "''");
     let arguments = HSTRING::from(format!(
@@ -160,13 +165,146 @@ fn add_package_as_admin(path: &Path) -> Result<(), Error> {
         WaitForSingleObject(process.0, INFINITE);
         let mut code = 0;
         GetExitCodeProcess(process.0, &mut code)
-            .map_err(|error| explain(error.code(), &error.message()))?;
+            .map_err(|error| explain(error.code(), &error.message(), name))?;
         match code {
-            0 => Ok(()),
+            0 if find_package(family).is_some() => Ok(()),
+            // 用的是别人的管理员账号，装到了那个账号里。文件已经在电脑上，给自己登记一下就行。
+            0 => register(family, name),
             _ => Err(Error::Install(
                 tr("Windows 没能装上", "Windows could not install it").into(),
             )),
         }
+    }
+}
+
+fn register(family: &str, name: &str) -> Result<(), Error> {
+    let register = || {
+        PackageManager::new()?
+            .RegisterPackageByFamilyNameAndOptionalPackagesAsync(
+                &family.into(),
+                None::<&windows_collections::IIterable<HSTRING>>,
+                DeploymentOptions::None,
+                None::<&windows::Management::Deployment::PackageVolume>,
+                None::<&windows_collections::IIterable<HSTRING>>,
+            )?
+            .join()
+    };
+    match register() {
+        Ok(_) => Ok(()),
+        Err(error) => Err(explain(error.code(), &error.message(), name)),
+    }
+}
+
+/// 卸载列表里的一条登记。
+pub struct UninstallEntry {
+    pub version: Option<String>,
+    folder: Option<String>,
+    icon: Option<String>,
+}
+
+impl UninstallEntry {
+    /// 程序可能在哪里。
+    pub fn programs(&self, name: &str) -> Vec<PathBuf> {
+        let folder = self.folder.iter().filter(|folder| !folder.is_empty());
+        let folder = folder.map(|folder| Path::new(folder.trim_matches('"')).join(name));
+        // 后面常常跟着图标编号，比如 `a.exe,0`。
+        let icon = self.icon.iter().filter_map(|icon| {
+            let path = icon
+                .rsplit_once(',')
+                .map_or(icon.as_str(), |(path, _)| path);
+            let path = path.trim_matches('"');
+            path.to_lowercase()
+                .ends_with(&name.to_lowercase())
+                .then(|| path.into())
+        });
+        folder.chain(icon).collect()
+    }
+}
+
+pub fn uninstall_entry(id: &str) -> Option<UninstallEntry> {
+    const LIST: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+    const LIST_32: &str = r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall";
+    let places = [
+        (CURRENT_USER, LIST),
+        (LOCAL_MACHINE, LIST),
+        (LOCAL_MACHINE, LIST_32),
+    ];
+    // 有的安装程序会给编号加上花括号。
+    let names = [id.to_string(), format!("{{{id}}}")];
+    places.iter().find_map(|(root, list)| {
+        names.iter().find_map(|name| {
+            let key = root.open(format!(r"{list}\{name}")).ok()?;
+            let text = |name| key.get_string(name).ok();
+            Some(UninstallEntry {
+                version: text("DisplayVersion"),
+                folder: text("InstallLocation"),
+                icon: text("DisplayIcon"),
+            })
+        })
+    })
+}
+
+/// 加到当前用户的 PATH 最前面，新开的终端就能直接用。已经有了就不动。
+pub fn add_to_path(folder: &Path) -> std::io::Result<()> {
+    let folder = folder.to_string_lossy().replace('/', "\\");
+    let key = CURRENT_USER.create("Environment")?;
+    let old = match key.get_string("Path") {
+        Ok(old) => old,
+        Err(error) if error.code() == HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0) => String::new(),
+        // 读不出来时不能写，否则会丢掉用户原来的。
+        Err(error) => return Err(error.into()),
+    };
+    let same = |part: &str| {
+        part.trim_matches('"')
+            .trim_end_matches('\\')
+            .eq_ignore_ascii_case(folder.trim_end_matches('\\'))
+    };
+    if old.split(';').any(same) {
+        return Ok(());
+    }
+    let new = match old.is_empty() {
+        true => folder,
+        false => format!("{folder};{old}"),
+    };
+    key.set_expand_string("Path", new)?;
+    unsafe {
+        // 告诉桌面环境变量变了，否则要重新登录才生效。
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            WPARAM(0),
+            LPARAM(w!("Environment").as_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            2000,
+            None,
+        );
+    }
+    Ok(())
+}
+
+/// 让 `link` 指向 `target` 文件夹，不需要管理员。原来的链接会换掉，真的文件夹不动。
+pub fn junction(link: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    if std::fs::symlink_metadata(link).is_ok() {
+        // 只删得掉链接和空文件夹，里面有东西时报错。
+        std::fs::remove_dir(link)?;
+    }
+    if let Some(parent) = link.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = |path: &Path| path.to_string_lossy().replace('/', "\\");
+    let mut command = std::process::Command::new("cmd");
+    command.raw_arg(format!(
+        "/d /c mklink /J \"{}\" \"{}\"",
+        text(link),
+        text(target)
+    ));
+    let output = crate::process::run(&mut command, Duration::from_secs(20))?;
+    match output.status.success() {
+        true => Ok(()),
+        false => Err(std::io::Error::other(
+            String::from_utf8_lossy(&output.stderr).trim().to_string(),
+        )),
     }
 }
 
@@ -323,10 +461,35 @@ mod tests {
     }
 
     #[test]
+    fn links_folders_and_reads_the_uninstall_list() {
+        let root = std::env::temp_dir().join(format!("nova-link-{}", std::process::id()));
+        for name in ["a b", "c"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("name"), name).unwrap();
+            junction(&root.join("link"), &root.join(name)).unwrap();
+            let read = std::fs::read_to_string(root.join("link/name")).unwrap();
+            assert_eq!(read, name);
+        }
+        assert!(root.join("a b/name").exists(), "只换链接，不删原来的文件");
+        assert!(junction(&root.join("c"), &root.join("a b")).is_err());
+        std::fs::remove_dir(root.join("link")).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert!(uninstall_entry("nova-nothing").is_none());
+        let entry = UninstallEntry {
+            version: None,
+            folder: Some(String::new()),
+            icon: Some(r"C:\A\App.exe,0".into()),
+        };
+        assert_eq!(entry.programs("app.exe"), [Path::new(r"C:\A\App.exe")]);
+        assert!(entry.programs("other.exe").is_empty());
+    }
+
+    #[test]
     fn explains_why_a_package_cannot_be_installed() {
         let path = std::env::temp_dir().join(format!("nova-bad-{}.msix", std::process::id()));
         std::fs::write(&path, "not a package").unwrap();
-        let error = add_package(&path, false).unwrap_err();
+        let error = add_package(&path, "Nobody.Nothing_8wekyb3d8bbwe", "", false).unwrap_err();
         assert!(matches!(error, Error::Install(_)), "{error:?}");
         std::fs::remove_file(path).unwrap();
     }

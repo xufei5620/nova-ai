@@ -2,6 +2,8 @@ use std::{fmt, io, path::PathBuf};
 
 use nova_core::tr;
 
+use crate::Source;
+
 #[derive(Debug)]
 pub enum Error {
     /// 这些程序还开着，它们会在内存里保留旧的登录和设置。让用户退出后再试。
@@ -15,6 +17,10 @@ pub enum Error {
     Endpoint,
     Io(io::Error),
     Network(String),
+    /// 照现在的速度要下很久。
+    Slow,
+    /// 每个能下载的地方都试过了，后面是各自的原因。
+    Everywhere(Vec<(Source, Error)>),
     Cancelled,
     /// 下载的文件和官方公布的不一致，或签名不对。已经删掉。
     Untrusted(String),
@@ -81,6 +87,23 @@ impl fmt::Display for Error {
                 );
             }
             Self::Install(reason) => return f.write_str(reason),
+            Self::Everywhere(reasons) => {
+                let reasons = reasons.iter().map(|(source, reason)| {
+                    // 前面已经说了是下载失败，这里只留原因。
+                    match reason {
+                        Self::Network(reason) => format!("{}: {reason}", source.name()),
+                        reason => format!("{}: {reason}", source.name()),
+                    }
+                });
+                let reasons: Vec<_> = reasons.collect();
+                return write!(
+                    f,
+                    "{} ({})",
+                    tr("几个下载地址都没有成功", "Every download address failed"),
+                    reasons.join("; ")
+                );
+            }
+            Self::Slow => tr("下载太慢", "The download is too slow"),
             Self::Endpoint => tr(
                 "服务地址或密钥不正确",
                 "The service address or key is invalid",

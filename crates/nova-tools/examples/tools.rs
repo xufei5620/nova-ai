@@ -2,19 +2,21 @@
 //!
 //! ```text
 //! tools status
-//! tools install|install-admin|update|open chatgpt|codex|claude [文件夹]
+//! tools install|install-admin|update|latest|open 工具 [文件夹]
 //! tools keep|official|nova codex|claude
 //! ```
 //!
+//! 工具是 chatgpt、codex、claude-desktop、claude、deepseek、workbuddy、grok、antigravity、agy。
 //! `nova` 从环境变量 `NOVA_TOOLS_URL` 和 `NOVA_TOOLS_KEY` 读地址和密钥；
 //! 备份和收好的登录在 `%LOCALAPPDATA%\nova-tools-test`，测完用 `keep` 恢复原样。
-//! `NOVA_TOOLS_LANGUAGE` 设置 ChatGPT 的界面语言；`NOVA_TOOLS_DIRECT=1` 不走系统代理。
+//! `NOVA_TOOLS_LANGUAGE` 设置 ChatGPT 的界面语言；`NOVA_TOOLS_DIRECT=1` 不走系统代理；
+//! `NOVA_TOOLS_NO_BUCKET=1` 不用国内存储桶。
 
 use std::{env, path::PathBuf, process::ExitCode, time::Duration};
 
 use nova_tools::{
     Cancel, Choice, Endpoint, Error, Machine, Options, Progress, Settings, Tool, apply,
-    explain_exit, find, install, install_as_admin, open, status, update, version,
+    explain_exit, find, install, install_as_admin, latest, open, status, update, version,
 };
 
 fn main() -> ExitCode {
@@ -35,13 +37,23 @@ fn run() -> Result<(), Error> {
     let tool = match args.get(1) {
         Some(&"codex") => Tool::CodexCli,
         Some(&"claude") => Tool::ClaudeCode,
+        Some(&"claude-desktop") => Tool::ClaudeDesktop,
+        Some(&"deepseek") => Tool::DeepSeek,
+        Some(&"workbuddy") => Tool::WorkBuddy,
+        Some(&"grok") => Tool::GrokBuild,
+        Some(&"antigravity") => Tool::Antigravity,
+        Some(&"agy") => Tool::Agy,
         _ => Tool::ChatGpt,
     };
     let options = Options {
         direct: env::var_os("NOVA_TOOLS_DIRECT").is_some(),
+        bucket: env::var_os("NOVA_TOOLS_NO_BUCKET").is_none(),
         cancel: Cancel::default(),
         progress: &|progress| {
-            if !matches!(progress, Progress::Downloading { .. }) {
+            if !matches!(
+                progress,
+                Progress::Downloading { .. } | Progress::Preparing { .. }
+            ) {
                 println!("{progress:?}");
             }
         },
@@ -58,6 +70,10 @@ fn run() -> Result<(), Error> {
         }
         Some(&"update") => {
             println!("{:#?}", update(&machine, tool, &options)?);
+            return Ok(());
+        }
+        Some(&"latest") => {
+            println!("{:?}", latest(&machine, tool, &options));
             return Ok(());
         }
         Some(&"open") => {
@@ -81,7 +97,12 @@ fn run() -> Result<(), Error> {
         Some(_) => return Err(Error::Unsupported),
     };
     let language = env::var("NOVA_TOOLS_LANGUAGE").ok();
-    let outcome = apply(&machine, tool.settings(), &choice, language.as_deref())?;
+    let outcome = apply(
+        &machine,
+        tool.settings().ok_or(Error::Unsupported)?,
+        &choice,
+        language.as_deref(),
+    )?;
     println!("{outcome:#?}");
     Ok(())
 }

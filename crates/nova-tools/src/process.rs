@@ -13,6 +13,11 @@ pub fn running(settings: Settings) -> Vec<String> {
         Settings::Codex => &[("codex", "Codex"), ("chatgpt", "ChatGPT")],
         Settings::ClaudeCode => &[("claude", "Claude Code")],
     };
+    among(wanted)
+}
+
+/// 这些程序里正开着的，返回给用户看的名字。
+pub fn among(wanted: &[(&str, &str)]) -> Vec<String> {
     let names = names();
     wanted
         .iter()

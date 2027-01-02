@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{Machine, Tool, process};
 
 pub(crate) const CHATGPT_FAMILY: &str = "OpenAI.Codex_2p2nqsd0c76g0";
+pub(crate) const CLAUDE_FAMILY: &str = "Claude_pzs8sxrjxfjjc";
 
 /// 当初是怎么装的，更新时要用同一种办法。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,12 +36,35 @@ pub struct Installation {
     pub healthy: bool,
 }
 
-/// 有没有装。只看文件，不运行程序，很快。
+/// 有没有装。只看文件和系统里的登记，不运行程序，很快。
 pub fn find(machine: &Machine, tool: Tool) -> Option<Installation> {
     let program = match tool {
-        Tool::ChatGpt => return desktop(tool, CHATGPT_FAMILY),
+        Tool::ChatGpt => return packaged(tool, CHATGPT_FAMILY),
+        Tool::ClaudeDesktop => {
+            // 官网的另一种安装程序装出来的不是应用包。
+            return packaged(tool, CLAUDE_FAMILY)
+                .or_else(|| registered(tool, &["AnthropicClaude"], "claude.exe"));
+        }
+        // 国内版和国际版都认。
+        Tool::WorkBuddy => {
+            let ids = [
+                "BFD312E9-1019-4F57-9F44-F86246833B50",
+                "C02C88CB-5DAE-4330-AEC1-572CFD048A59",
+            ];
+            return registered(tool, &ids, "WorkBuddy.exe");
+        }
+        Tool::DeepSeek => {
+            let ids = ["1bf39983-50d0-5fe0-9ef4-cece76f67c5e"];
+            return registered(tool, &ids, "DeepSeek Harness.exe");
+        }
+        Tool::Antigravity => {
+            let ids = ["121a0be4-63bd-531e-acf8-fc3924c7e984"];
+            return registered(tool, &ids, "Antigravity.exe");
+        }
         Tool::CodexCli => "codex",
         Tool::ClaudeCode => "claude",
+        Tool::GrokBuild => "grok",
+        Tool::Agy => "agy",
     };
     candidates(machine, tool, program)
         .into_iter()
@@ -55,7 +79,7 @@ pub fn find(machine: &Machine, tool: Tool) -> Option<Installation> {
 }
 
 #[cfg(windows)]
-fn desktop(tool: Tool, family: &str) -> Option<Installation> {
+fn packaged(tool: Tool, family: &str) -> Option<Installation> {
     let package = crate::windows::find_package(family)?;
     Some(Installation {
         tool,
@@ -67,8 +91,42 @@ fn desktop(tool: Tool, family: &str) -> Option<Installation> {
 }
 
 #[cfg(not(windows))]
-fn desktop(_: Tool, _: &str) -> Option<Installation> {
+fn packaged(_: Tool, _: &str) -> Option<Installation> {
     None
+}
+
+/// 普通安装程序装的软件，看它在系统的卸载列表里登记的位置。
+#[cfg(windows)]
+fn registered(tool: Tool, ids: &[&str], program: &str) -> Option<Installation> {
+    ids.iter().find_map(|id| {
+        let entry = crate::windows::uninstall_entry(id)?;
+        let path = entry
+            .programs(program)
+            .into_iter()
+            .find(|path| path.is_file())?;
+        Some(Installation {
+            tool,
+            method: Method::Official,
+            path,
+            version: entry.version,
+            healthy: true,
+        })
+    })
+}
+
+#[cfg(not(windows))]
+fn registered(_: Tool, _: &[&str], _: &str) -> Option<Installation> {
+    None
+}
+
+/// 命令行工具官方安装的位置。
+pub(crate) fn official_folder(machine: &Machine, tool: Tool) -> PathBuf {
+    match tool {
+        Tool::CodexCli => machine.local.join("Programs/OpenAI/Codex/bin"),
+        Tool::GrokBuild => machine.home.join(".grok/bin"),
+        Tool::Agy => machine.local.join("agy/bin"),
+        _ => machine.home.join(".local/bin"),
+    }
 }
 
 /// 先找终端里实际会运行的那个，再找刚装好、还没进 PATH 的。
@@ -82,10 +140,7 @@ fn candidates(machine: &Machine, tool: Tool, program: &str) -> Vec<PathBuf> {
         .unwrap_or_default();
     // 这里是商店应用的别名，不是真正的程序。
     folders.retain(|folder| !folder.ends_with("Microsoft/WindowsApps"));
-    folders.push(match tool {
-        Tool::CodexCli => machine.local.join("Programs/OpenAI/Codex/bin"),
-        _ => machine.home.join(".local/bin"),
-    });
+    folders.push(official_folder(machine, tool));
     if let Some(roaming) = machine.env("APPDATA") {
         folders.push(Path::new(roaming).join("npm"));
     }
@@ -111,6 +166,8 @@ fn method(machine: &Machine, path: &Path) -> Method {
     let official = [
         machine.home.join(".local/bin"),
         machine.local.join("Programs/OpenAI/Codex"),
+        machine.home.join(".grok/bin"),
+        machine.local.join("agy/bin"),
     ];
     if text.contains("/winget/") {
         Method::WinGet
@@ -125,7 +182,7 @@ fn method(machine: &Machine, path: &Path) -> Method {
 
 /// 命令行工具的版本。要运行一次它，放在后台做。
 pub fn version(installation: &Installation) -> Option<String> {
-    if installation.method == Method::Package {
+    if !installation.tool.is_command_line() {
         return installation.version.clone();
     }
     let output = process::run(

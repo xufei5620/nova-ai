@@ -2,7 +2,11 @@ use std::{path::Path, process::Command, time::Duration};
 
 use nova_core::tr;
 
-use crate::{Error, Machine, Tool, find};
+use crate::{
+    Error, Machine, Method, Tool,
+    detect::{CHATGPT_FAMILY, CLAUDE_FAMILY},
+    find,
+};
 
 /// 刚打开的程序。
 #[derive(Debug)]
@@ -26,13 +30,18 @@ impl Started {
 /// 打开工具。这里不做任何检查，点了马上开；检查平时在后台用 `status` 做好。
 pub fn open(machine: &Machine, tool: Tool, folder: &Path) -> Result<Started, Error> {
     let pid = match tool {
-        Tool::ChatGpt => desktop(&format!("{}!App", crate::detect::CHATGPT_FAMILY))?,
-        Tool::CodexCli | Tool::ClaudeCode => {
+        // 点了马上开，不先查装没装。
+        Tool::ChatGpt => desktop(&format!("{CHATGPT_FAMILY}!App"))?,
+        _ => {
             let found = find(machine, tool).ok_or(Error::NotInstalled)?;
+            if found.method == Method::Package {
+                let pid = desktop(&format!("{CLAUDE_FAMILY}!Claude"))?;
+                return Ok(Started { pid });
+            }
             let mut command = Command::new(found.path);
             command.current_dir(folder);
             #[cfg(windows)]
-            {
+            if tool.is_command_line() {
                 use std::os::windows::process::CommandExt as _;
                 // 命令行工具要有自己的窗口。
                 command.creation_flags(::windows::Win32::System::Threading::CREATE_NEW_CONSOLE.0);

@@ -14,6 +14,7 @@ mod claude;
 mod codex;
 mod detect;
 mod document;
+mod download;
 mod error;
 mod files;
 mod install;
@@ -24,46 +25,86 @@ mod msix;
 mod net;
 mod process;
 mod rivals;
+mod source;
 mod switch;
 #[cfg(windows)]
 mod windows;
+mod workspace;
 
 pub use detect::{Installation, Method, find, version};
 pub use error::Error;
-pub use install::{Cancel, Options, Progress, install, install_as_admin, update};
+pub use install::{
+    Cancel, Options, Progress, behind_proxy, install, install_as_admin, latest, update,
+};
 pub use launch::{Started, explain_exit, open};
 pub use machine::Machine;
 pub use rivals::{Rival, Rivals};
+pub use source::{Source, newer, website};
 pub use switch::{Choice, LoginState, Mode, Outcome, Service, Status, apply, status};
 
 use serde::{Deserialize, Serialize};
 
 /// 可以单独安装和打开的工具。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Tool {
     /// ChatGPT 桌面端，里面带 Codex。
     ChatGpt,
     CodexCli,
+    ClaudeDesktop,
     ClaudeCode,
+    DeepSeek,
+    WorkBuddy,
+    /// Grok Build 的命令行版。
+    GrokBuild,
+    /// Antigravity 桌面端。
+    Antigravity,
+    /// Antigravity 的命令行版。
+    Agy,
 }
 
 impl Tool {
-    pub const ALL: [Self; 3] = [Self::ChatGpt, Self::CodexCli, Self::ClaudeCode];
+    pub const ALL: [Self; 9] = [
+        Self::ChatGpt,
+        Self::CodexCli,
+        Self::ClaudeDesktop,
+        Self::ClaudeCode,
+        Self::DeepSeek,
+        Self::WorkBuddy,
+        Self::GrokBuild,
+        Self::Antigravity,
+        Self::Agy,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::ChatGpt => "ChatGPT",
             Self::CodexCli => "Codex",
+            Self::ClaudeDesktop => "Claude",
             Self::ClaudeCode => "Claude Code",
+            Self::DeepSeek => "DeepSeek Harness",
+            Self::WorkBuddy => "WorkBuddy",
+            Self::GrokBuild => "Grok Build",
+            Self::Antigravity => "Antigravity",
+            Self::Agy => "agy",
         }
     }
 
-    /// 这个工具读哪一份设置。ChatGPT 桌面端和 Codex 命令行共用一份，切换时一起变。
-    pub fn settings(self) -> Settings {
+    /// 在终端窗口里用的工具。
+    pub fn is_command_line(self) -> bool {
+        matches!(
+            self,
+            Self::CodexCli | Self::ClaudeCode | Self::GrokBuild | Self::Agy
+        )
+    }
+
+    /// 这个工具读哪一份设置，`None` 是 Nova 还不会切换它的账号。
+    /// ChatGPT 桌面端和 Codex 命令行共用一份，切换时一起变。
+    pub fn settings(self) -> Option<Settings> {
         match self {
-            Self::ChatGpt | Self::CodexCli => Settings::Codex,
-            Self::ClaudeCode => Settings::ClaudeCode,
+            Self::ChatGpt | Self::CodexCli => Some(Settings::Codex),
+            Self::ClaudeCode => Some(Settings::ClaudeCode),
+            _ => None,
         }
     }
 }
