@@ -81,7 +81,10 @@ impl ToolCall {
     }
 
     pub fn is_finished(&self) -> bool {
-        matches!(self.status, ToolStatus::Completed | ToolStatus::Failed)
+        matches!(
+            self.status,
+            ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Stopped
+        )
     }
 }
 
@@ -94,13 +97,13 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    /// 上次退出时没跑完的工具，读出来算失败。
+    /// 上次退出时没跑完的工具，读出来算停下了。
     pub fn with_entries(mut entries: Vec<Entry>) -> Self {
         for entry in &mut entries {
             if let Entry::Tool(tool) = entry
                 && !tool.is_finished()
             {
-                tool.status = ToolStatus::Failed;
+                tool.status = ToolStatus::Stopped;
             }
         }
         Self {
@@ -206,7 +209,7 @@ impl Transcript {
         })
     }
 
-    /// 一轮结束。还没完成的工具不会再有更新，标为失败。返回改动过的位置。
+    /// 一轮结束。还没完成的工具不会再有更新，标明结果。返回改动过的位置。
     pub fn end_turn(&mut self, end: TurnEnd) -> Vec<usize> {
         self.message = None;
         let start = self.turn_start();
@@ -217,7 +220,8 @@ impl Transcript {
             {
                 tool.status = match end {
                     TurnEnd::Done => ToolStatus::Completed,
-                    _ => ToolStatus::Failed,
+                    TurnEnd::Failed => ToolStatus::Failed,
+                    _ => ToolStatus::Stopped,
                 };
                 changed.push(index);
             }
@@ -336,10 +340,10 @@ mod tests {
         let mut log = Transcript::default();
         log.apply(AgentEvent::Tool(tool("t")));
         assert_eq!(log.end_turn(TurnEnd::Cancelled), [0]);
-        assert_eq!(log.tool("t").unwrap().status, ToolStatus::Failed);
+        assert_eq!(log.tool("t").unwrap().status, ToolStatus::Stopped);
 
         let saved = serde_json::to_string(&Entry::Tool(ToolCall::default())).unwrap();
         let log = Transcript::with_entries(vec![serde_json::from_str(&saved).unwrap()]);
-        assert!(matches!(&log.entries()[0], Entry::Tool(t) if t.status == ToolStatus::Failed));
+        assert!(matches!(&log.entries()[0], Entry::Tool(t) if t.status == ToolStatus::Stopped));
     }
 }

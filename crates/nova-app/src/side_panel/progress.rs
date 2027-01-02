@@ -18,6 +18,8 @@ pub enum StepState {
     Waiting,
     Done,
     Failed,
+    /// 没做完就停了。
+    Stopped,
 }
 
 pub struct Step {
@@ -36,6 +38,8 @@ pub struct Progress {
     pub waiting: bool,
     /// 这一轮出错停下了。
     pub failed: bool,
+    /// 不在做，也没有做完。
+    pub stopped: bool,
     pub plan: Vec<PlanStep>,
     /// 这一轮的步骤，按发生的顺序。
     pub steps: Vec<Step>,
@@ -108,6 +112,8 @@ pub fn render(progress: Progress, cx: &App) -> AnyElement {
                 .into_any_element()
         } else if progress.running {
             Spinner::new().small().into_any_element()
+        } else if progress.stopped {
+            Icon::new(IconName::Minus).small().into_any_element()
         } else {
             Icon::new(IconName::CircleCheck).small().into_any_element()
         })
@@ -130,12 +136,10 @@ pub fn render(progress: Progress, cx: &App) -> AnyElement {
         section(title.into(), cx).children(progress.steps.into_iter().rev().take(MAX_STEPS).map(
             |step| {
                 let (label, color) = match step.state {
-                    StepState::Running if !progress.running => {
-                        (tr("没做完", "Not finished"), muted)
-                    }
                     StepState::Running => (tr("进行中", "Running"), muted),
                     StepState::Waiting => (tr("等你批准", "Waiting for you"), theme.warning),
                     StepState::Done => ("", muted),
+                    StepState::Stopped => (tr("没做完", "Not finished"), muted),
                     StepState::Failed => (tr("没成功", "Did not succeed"), theme.danger),
                 };
                 div()
