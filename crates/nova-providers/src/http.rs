@@ -340,13 +340,19 @@ impl ApiError {
         let code = self.code.as_ref().and_then(Value::as_str);
         let text = format!("{} {}", code.unwrap_or_default(), self.message).to_lowercase();
         let has = |words: &[&str]| words.iter().any(|word| text.contains(word));
-        if has(&["pre_consume_token_quota", "token quota is not enough"]) {
+        if has(&[
+            "pre_consume_token_quota",
+            "token quota is not enough",
+            "令牌额度",
+        ]) {
             Some(tr(
                 "这个密钥的额度用完了，请换一个密钥，或者提高它的额度",
                 "This API key has used up its quota. Use another key or raise its limit",
             ))
         } else if has(&[
             "insufficient_user_quota",
+            "insufficient_quota",
+            "余额不足",
             "user quota is not enough",
             "用户额度不足",
             "insufficient balance",
