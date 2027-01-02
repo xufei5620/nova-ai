@@ -11,6 +11,13 @@ permissions:
   contents: read
 
 jobs:
+  # 下载官方的 agy（约 340 MB），配本机的假模型，确认改文件、运行命令前一定会先问。
+  antigravity:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test -p nova-agents --locked --test antigravity -- --ignored --nocapture
   windows:
     runs-on: windows-latest
     steps:
@@ -26,10 +33,6 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
-      # 下载官方的 agy（约 340 MB），配本机的假模型，确认改文件、运行命令前一定会先问。
-      - name: Check that Antigravity asks before every change
-        timeout-minutes: 15
-        run: cargo test -p nova-agents --locked --test antigravity -- --ignored --nocapture
       - run: cargo build --release --locked -p nova-app
       - uses: actions/upload-artifact@v4
         with:

@@ -183,7 +183,7 @@ impl Bench {
     /// 让模型做一个操作。`choice` 是用户点的按钮，`None` 表示一直不回答，几秒后关掉。
     /// 每次提问时都检查还什么都没有改。
     fn run(&self, mode: &str, name: &str, args: Value, choice: Option<ChoiceKind>) -> Turn {
-        fs::remove_dir_all(&self.work).unwrap();
+        clear(&self.work);
         fs::create_dir_all(&self.work).unwrap();
         fs::write(self.work.join("旧 文件.txt"), "旧\n").unwrap();
         *self.model.action.lock().unwrap() = json!({"name": name, "args": args, "id": "c1"});
@@ -267,13 +267,18 @@ impl Bench {
 
 impl Drop for Bench {
     fn drop(&mut self) {
-        // 程序刚退出时文件可能还占用着。
-        for _ in 0..20 {
-            if fs::remove_dir_all(self.root.parent().unwrap()).is_ok() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(500));
+        if !thread::panicking() {
+            clear(self.root.parent().unwrap());
         }
+    }
+}
+
+/// 删掉文件夹。上一个程序刚退出时，Windows 上可能还占用着。
+fn clear(dir: &Path) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while let Err(error) = fs::remove_dir_all(dir) {
+        assert!(Instant::now() < until, "{}: {error}", dir.display());
+        thread::sleep(Duration::from_millis(200));
     }
 }
 
