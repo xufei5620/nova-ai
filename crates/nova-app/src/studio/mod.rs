@@ -986,6 +986,11 @@ impl Studio {
         let (about, key) = (work.detail.clone(), work.id.clone());
         let tile = match &work.state {
             WorkState::Done => tile
+                // 只用文字做的视频没有封面，别留一块空白。
+                .when(picture.is_none(), |tile| {
+                    let icon = if video { Lucide::Video } else { Lucide::Image };
+                    tile.child(centre().child(Icon::new(icon).size_8().text_color(muted)))
+                })
                 .children(picture)
                 .when(video, |tile| tile.child(play_mark())),
             WorkState::Running => {

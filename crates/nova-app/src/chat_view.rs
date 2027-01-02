@@ -872,8 +872,8 @@ impl ChatView {
                     SessionEvent::TextDelta(delta) => text.push_str(&delta),
                     SessionEvent::ReasoningDelta(_)
                     | SessionEvent::Attachment(_)
-                    | SessionEvent::Note(_)
-                    | SessionEvent::Undelivered { .. } => {}
+                    | SessionEvent::Undelivered { .. }
+                    | SessionEvent::Note(_) => {}
                     SessionEvent::Completed => break,
                     SessionEvent::Failed(_) | SessionEvent::ProxyFailed(_) => return,
                 }

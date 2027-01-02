@@ -402,6 +402,7 @@ impl Workspace {
                 AccountEvent::SignedOut(reason) => this.notice = reason.clone(),
                 AccountEvent::Models => {}
             }
+            this.resume_works(cx);
             this.refresh_agents(cx);
             cx.notify();
         })
@@ -1746,6 +1747,27 @@ mod tests {
         wait(cx, |_| service.received("GET /api/inbox"));
         click(window.into(), "read-all", cx);
         account.read_with(cx, |account, _| assert_eq!(account.unread(), 0));
+
+        // 账号页上有自己的邀请链接，刚注册的人还能补填朋友的邀请码。
+        cx.update_window(window.into(), |_, window, cx| {
+            view.update(cx, |view, cx| view.open_account(false, window, cx));
+        })
+        .unwrap();
+        wait(cx, |cx| account.read_with(cx, |a, _| a.invites().is_some()));
+        click(window.into(), "copy-link", cx);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("https://nova.invalid/i/ABCD2345"));
+        click(window.into(), "enter-invite", cx);
+        cx.update_window(window.into(), |_, window, cx| {
+            let page = view.read(cx).account.as_ref().unwrap().0.clone();
+            crate::account_view::tests::fill_invite(&page, "WXYZ2345", window, cx);
+        })
+        .unwrap();
+        click(window.into(), "submit-account", cx);
+        wait(cx, |cx| {
+            account.read_with(cx, |a, _| !a.invites().unwrap().can_enter)
+        });
+        assert!(service.received("POST /api/invite/enter"));
 
         account.update(cx, |account, cx| account.sign_out(cx));
         click(window.into(), "account", cx);

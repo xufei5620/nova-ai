@@ -221,7 +221,7 @@ pub fn parse(data: &str) -> Result<Progress, String> {
             };
         }
         Event::MessageStop => progress.closed = true,
-        Event::Error { error } => return Err(error.message),
+        Event::Error { error } => return Err(error.reason()),
         Event::Other => {}
     }
     Ok(progress)

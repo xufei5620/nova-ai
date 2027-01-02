@@ -731,6 +731,6 @@ impl Render for BotsView {
                     this.open(path.clone(), cx);
                 }
             }))
-            .child(div().p_8().w_full().max_w(px(820.)).child(body))
+            .child(div().p_8().w_full().max_w(px(820.)).mx_auto().child(body))
     }
 }

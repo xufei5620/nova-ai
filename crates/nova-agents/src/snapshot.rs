@@ -27,6 +27,9 @@ const SETTLE: Duration = Duration::from_secs(2);
 /// 自动生成的文件夹，里面的文件多而且不需要审阅。
 const GENERATED: [&str; 4] = ["node_modules", ".venv", "__pycache__", ".git"];
 const INDEX: &str = "nova-index.json";
+/// 被忽略的单个文件（例如 `.env`）不大时也留一份，免得被改坏、删掉后找不回来。
+const MAX_IGNORED: u64 = 1024 * 1024;
+const MAX_IGNORED_COUNT: usize = 1000;
 
 const FILE: u32 = 0o100644;
 const EXECUTABLE: u32 = 0o100755;
@@ -98,6 +101,10 @@ impl Snapshot {
         }
     }
 
+    pub(crate) fn store(&self) -> &Path {
+        &self.store
+    }
+
     /// 几个文件夹共用一个 `store` 时，每个文件夹起一个不同的名字。共用之后，
     /// 一个文件夹的记录可以写到另一个文件夹里，相同的内容也只存一份。
     pub fn named(mut self, name: &str) -> Self {
@@ -111,12 +118,21 @@ impl Snapshot {
 
     /// 记录当前内容，返回它的编号。
     pub fn take(&self) -> Result<String> {
+        self.record_all(false)
+    }
+
+    /// 和 [`Self::take`] 一样，另外从现在起也记录被忽略的小文件。被忽略的文件夹仍然不记录。
+    pub fn take_with_ignored(&self) -> Result<String> {
+        self.record_all(true)
+    }
+
+    fn record_all(&self, ignored: bool) -> Result<String> {
         let _lock = self.locked();
         fs::create_dir_all(self.store.join("objects"))?;
         let started = SystemTime::now();
         let deadline = Instant::now() + TIMEOUT;
         let known = self.known();
-        let mut paths = self.walk(deadline)?;
+        let mut paths = self.walk(deadline, ignored)?;
         // 记录过的文件后来被忽略，或所在文件夹读不了，仍然接着记录。
         paths.extend(known.keys().cloned());
 
@@ -259,6 +275,15 @@ impl Snapshot {
         Ok(skipped)
     }
 
+    /// 和 [`Self::write_out`] 一样，但写到一半失败时（例如文件被别的程序占用）尽量恢复原样。
+    pub fn replace(&self, from: &str, to: &str) -> Result<Vec<String>> {
+        self.write_out(Some(from), to).inspect_err(|_| {
+            if let Ok(now) = self.take() {
+                let _ = self.write_out(Some(&now), from);
+            }
+        })
+    }
+
     /// 链接是相对的，而且不会指到文件夹外面。
     fn link_stays_inside(&self, path: &str, node: &Node) -> Result<bool> {
         let link = self.load(&node.id)?;
@@ -320,7 +345,7 @@ impl Snapshot {
 
     // ---- 工作文件夹 ----
 
-    fn walk(&self, deadline: Instant) -> Result<BTreeSet<String>> {
+    fn walk(&self, deadline: Instant, ignored: bool) -> Result<BTreeSet<String>> {
         // 文件夹本身读不了时要报错，不能当成空的。
         fs::read_dir(&self.cwd)?;
         let walk = WalkBuilder::new(&self.cwd)
@@ -331,11 +356,15 @@ impl Snapshot {
             .filter_entry(|entry| !is_generated(&entry.file_name().to_string_lossy()))
             .build();
         let mut paths = BTreeSet::new();
+        let mut folders = Vec::new();
         for entry in walk {
             if Instant::now() > deadline {
                 return Err(too_large());
             }
             let Ok(entry) = entry else { continue };
+            if ignored && entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                folders.push(entry.path().to_path_buf());
+            }
             if entry.file_type().is_some_and(|kind| !kind.is_dir())
                 && let Ok(path) = entry.path().strip_prefix(&self.cwd)
                 && let Some(path) = slashed(path)
@@ -343,6 +372,22 @@ impl Snapshot {
                 paths.insert(path);
             }
         }
+        let small = |entry: &fs::DirEntry| {
+            entry
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_IGNORED)
+        };
+        let more: Vec<_> = folders
+            .iter()
+            .filter_map(|folder| fs::read_dir(folder).ok())
+            .flat_map(|entries| entries.flatten())
+            .filter_map(|entry| {
+                let path = slashed(entry.path().strip_prefix(&self.cwd).ok()?)?;
+                (!is_generated(&path) && !paths.contains(&path) && small(&entry)).then_some(path)
+            })
+            .take(MAX_IGNORED_COUNT)
+            .collect();
+        paths.extend(more);
         Ok(paths)
     }
 
@@ -455,7 +500,7 @@ impl Snapshot {
     }
 
     /// 先写临时文件再改名，中途退出不会留下半个文件。
-    fn publish(&self, path: &Path, data: &[u8]) -> io::Result<()> {
+    pub(crate) fn publish(&self, path: &Path, data: &[u8]) -> io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let partial = self
