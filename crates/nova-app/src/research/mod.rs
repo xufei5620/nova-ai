@@ -452,6 +452,12 @@ impl ResearchView {
                 .cursor_pointer()
                 .hover(|style| style.bg(cx.theme().secondary))
                 .on_click(cx.listener(move |this, _, _, cx| this.pick(feature, cx)))
+                .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
+                .on_drop(cx.listener(move |this, files: &ExternalPaths, _, cx| {
+                    if let Some(path) = files.paths().first() {
+                        this.read(feature, path.clone(), cx);
+                    }
+                }))
                 .child(Icon::new(card.icon.clone()).mt_1())
                 .child(
                     div()
@@ -479,8 +485,8 @@ impl ResearchView {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(
-                        "选一件事，再选文件。支持 PDF、扫描件和 Word。",
-                        "Pick a task, then a file. PDF, scans and Word are supported.",
+                        "点一件事再选文件，或者把文件拖到卡片上。支持 PDF、扫描件和 Word。",
+                        "Click a task and pick a file, or drop a file on a card. PDF, scans and Word are supported.",
                     )),
             )
             .children(cards)
@@ -594,7 +600,7 @@ impl ResearchView {
                     .child(cost),
             )
             .child(
-                div().child(
+                div().flex().child(
                     Button::new("research-start")
                         .primary()
                         .label(tr("开始", "Start"))
@@ -789,7 +795,7 @@ impl Render for ResearchView {
                         .child(SharedString::from(message.clone())),
                 )
                 .child(
-                    div().child(
+                    div().flex().child(
                         Button::new("research-again")
                             .label(tr("返回", "Back"))
                             .on_click(cx.listener(|this, _, _, cx| this.show(Screen::Home, cx))),
@@ -800,7 +806,8 @@ impl Render for ResearchView {
             Screen::Done(done) => self.render_done(done, cx),
             Screen::Checked(checked) => self.render_checked(checked, cx),
         };
-        let back = (!matches!(self.screen, Screen::Home)).then(|| div().child(self.back(cx)));
+        let back =
+            (!matches!(self.screen, Screen::Home)).then(|| div().flex().child(self.back(cx)));
         div()
             .id("research-scroll")
             .size_full()
