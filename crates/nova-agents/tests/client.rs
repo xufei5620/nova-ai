@@ -8,8 +8,8 @@ use std::{
 use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::StreamExt as _;
 use nova_agents::{
-    AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, FieldAnswer, SessionStart,
-    ToolStatus, TurnEnd, connect,
+    AgentCommand, AgentEvent, AgentHandle, AgentKind, ChoiceKind, FieldAnswer, Gateway,
+    SessionStart, ToolStatus, TurnEnd, connect,
 };
 use serde_json::{Value, json};
 
@@ -42,6 +42,7 @@ fn fake_agent() {
     };
     let mut steering = Value::Null;
     let mut prompt = Value::Null;
+    let mut routed = false;
     for line in std::io::stdin().lock().lines() {
         let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let id = message["id"].clone();
@@ -52,10 +53,22 @@ fn fake_agent() {
         match message["method"].as_str() {
             Some("initialize") => reply(json!({
                 "protocolVersion": 1,
-                "agentCapabilities": {"sessionCapabilities": {"resume": {}}},
+                "agentCapabilities": {
+                    "sessionCapabilities": {"resume": {}},
+                    "providers": if scenario == "old" { Value::Null } else { json!({}) },
+                },
                 "authMethods": [{"id": "browser", "name": "浏览器"}],
                 "_meta": {"steering": {"supported": true}},
             })),
+            Some("providers/set") => {
+                assert_eq!(message["params"]["baseUrl"], "https://service.invalid");
+                assert_eq!(message["params"]["headers"]["x-api-key"], "test-key");
+                routed = true;
+                reply(json!({}));
+            }
+            Some("session/new") if scenario == "routed" && !routed => {
+                fail(-32602, "没有先设置服务")
+            }
             Some("session/resume") => fail(-32602, "没有这个会话"),
             Some("session/new") if scenario == "login" => fail(-32000, "Authentication required"),
             Some("authenticate") => reply(json!({})),
@@ -98,6 +111,9 @@ fn fake_agent() {
                 reply(json!({"outcome": "promptRequired"}));
             }
             Some("session/prompt") if scenario == "stubborn" => {}
+            Some("session/prompt") if scenario == "routed" => {
+                fail(-32000, "Authentication required")
+            }
             Some("session/prompt") => {
                 prompt = id.clone();
                 send(json!({"jsonrpc": "2.0", "method": "session/update",
@@ -129,13 +145,30 @@ fn fake_agent() {
 }
 
 fn start(scenario: &str, resume: Option<&str>) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
-    start_kind(AgentKind::Claude, scenario, resume)
+    start_with(AgentKind::Claude, scenario, resume, None)
 }
 
 fn start_kind(
     kind: AgentKind,
     scenario: &str,
     resume: Option<&str>,
+) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
+    start_with(kind, scenario, resume, None)
+}
+
+fn start_routed(scenario: &str) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
+    let gateway = Gateway {
+        url: "https://service.invalid".into(),
+        key: "test-key".into(),
+    };
+    start_with(AgentKind::Claude, scenario, None, Some(gateway))
+}
+
+fn start_with(
+    kind: AgentKind,
+    scenario: &str,
+    resume: Option<&str>,
+    gateway: Option<Gateway>,
 ) -> (AgentHandle, UnboundedReceiver<AgentEvent>) {
     let command = AgentCommand {
         program: std::env::current_exe().unwrap(),
@@ -149,6 +182,7 @@ fn start_kind(
         options: [("model", "big"), ("mode", "acceptEdits"), ("model", "没有")]
             .map(|(category, value)| (category.into(), value.into()))
             .to_vec(),
+        gateway,
     };
     connect(kind, command, std::env::temp_dir(), start)
 }
@@ -303,6 +337,30 @@ fn asks_to_log_in() {
     };
     agent.login(methods[0].id.clone());
     assert_eq!(next(&mut events), AgentEvent::LoggedIn);
+}
+
+/// 用 Nova 账号时先设好服务再开会话；被拒绝时说明原因，不叫用户登录。
+#[test]
+fn uses_the_gateway_instead_of_an_account() {
+    let (agent, mut events) = start_routed("routed");
+    agent.prompt("一".to_string());
+    assert!(matches!(next(&mut events), AgentEvent::Ready { .. }));
+    assert_eq!(next(&mut events), AgentEvent::TurnStarted);
+    let AgentEvent::Error(reason) = next(&mut events) else {
+        panic!("应说明账号失效");
+    };
+    assert!(reason.contains("Nova 账号"), "{reason}");
+    assert_eq!(next(&mut events), AgentEvent::TurnEnded(TurnEnd::Failed));
+
+    let (_agent, mut events) = start_routed("login");
+    assert!(matches!(next(&mut events), AgentEvent::Closed(r) if r.contains("Nova 账号")));
+}
+
+/// 适配器不支持换服务时停下，不能转而使用用户自己的账号。
+#[test]
+fn never_falls_back_to_the_account() {
+    let (_agent, mut events) = start_routed("old");
+    assert!(matches!(next(&mut events), AgentEvent::Closed(_)));
 }
 
 #[test]

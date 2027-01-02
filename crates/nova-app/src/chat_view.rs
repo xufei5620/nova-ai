@@ -81,6 +81,11 @@ pub enum ChatEvent {
         text: String,
         attachments: Vec<Attachment>,
     },
+    /// 改由几个 AI 分工来做，同样带上内容。
+    SwitchToTeam {
+        text: String,
+        attachments: Vec<Attachment>,
+    },
     /// 发第一条消息之前，用户选了在哪里做。
     ChoosePlace(Option<Project>),
 }
@@ -323,7 +328,7 @@ impl ChatView {
         write(&requests, reply, &[])
     }
 
-    pub fn switch_to(&mut self, kind: AgentKind, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn switch_to(&mut self, worker: Worker, window: &mut Window, cx: &mut Context<Self>) {
         if !self.reading.is_empty() {
             return;
         }
@@ -335,10 +340,14 @@ impl ChatView {
         let attachments = std::mem::take(&mut self.attachments);
         self.input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        cx.emit(ChatEvent::SwitchToAgent {
-            kind,
-            text,
-            attachments,
+        cx.emit(match worker {
+            Worker::Chat => return,
+            Worker::Agent(kind) => ChatEvent::SwitchToAgent {
+                kind,
+                text,
+                attachments,
+            },
+            Worker::Team => ChatEvent::SwitchToTeam { text, attachments },
         });
     }
 
@@ -1148,8 +1157,8 @@ impl Render for ChatView {
         if !aside {
             let this = cx.weak_entity();
             let picker = worker_picker(Worker::Chat, move |worker, window, cx| {
-                if let Worker::Agent(kind) = worker {
-                    let _ = this.update(cx, |this, cx| this.switch_to(kind, window, cx));
+                if worker != Worker::Chat {
+                    let _ = this.update(cx, |this, cx| this.switch_to(worker, window, cx));
                 }
             });
             left.push(picker.into_any_element());

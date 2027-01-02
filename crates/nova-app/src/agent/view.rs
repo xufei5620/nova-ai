@@ -27,13 +27,16 @@ use gpui_kit::{
 };
 use nova_agents::{
     AgentCommand, AgentEvent, AgentHandle, AgentKind, Approval, ChoiceKind, ConfigOption, Entry,
-    FieldAnswer, LoginMethod, PermissionRequest, Prompt, QuestionRequest, SessionStart, Setup,
-    SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus, Transcript, TurnEnd,
-    file_patch, open_login, preview_change, relative_path,
+    FieldAnswer, Gateway, LoginMethod, PermissionRequest, Prompt, QuestionRequest, SessionStart,
+    Setup, SlashCommand, Snapshot, SnapshotError, ToolCall, ToolKind, ToolStatus, Transcript,
+    TurnEnd, file_patch, open_login, preview_change, relative_path,
 };
 use nova_core::{Attachment, AttachmentContent, tr};
 use nova_store::{AgentRecord, SessionSummary, Store};
+use nova_team::EditRule;
 use serde::{Deserialize, Serialize};
+
+use crate::model::SharedModels;
 
 use super::{
     AgentHost,
@@ -122,6 +125,16 @@ pub enum AgentEventKind {
         folder: Option<PathBuf>,
         text: String,
     },
+    /// 发第一条消息之前，用户改选了让几个 AI 分工。
+    SwitchToTeam {
+        text: String,
+        attachments: Vec<Attachment>,
+        files: Vec<PathBuf>,
+    },
+    /// 开始工作，包括出错后继续。
+    Started,
+    /// 一轮结束。等登录时不算结束。
+    Finished(TurnEnd),
     SaveFailed(String),
 }
 
@@ -137,6 +150,8 @@ pub struct Restored {
 enum SetupState {
     Checking,
     Done(Setup),
+    /// 还没开始对话就连不上，附原因。
+    Failed(String),
 }
 
 /// 输入框里等着发送的附件。
@@ -220,6 +235,10 @@ pub struct AgentView {
     id: String,
     store: Store,
     host: Arc<dyn AgentHost>,
+    /// 设置里和 Nova 账号里可用的模型服务。
+    shared_models: SharedModels,
+    /// 当前连接用的 Nova 账号。换了以后要重新连接。
+    gateway: Option<Gateway>,
     kind: AgentKind,
     cwd: Option<PathBuf>,
     recent: Vec<PathBuf>,
@@ -288,14 +307,26 @@ pub struct AgentView {
     sent_images: HashMap<usize, Vec<Attachment>>,
     window: AnyWindowHandle,
     scroller: Entity<MessageScrollerState>,
+    /// 分工协作里的一员：由主 AI 派活，用户只看和审批。
+    member: Option<EditRule>,
+    /// 这一轮里有操作被用户或 `member` 拒绝。Codex 被拒绝后会停下整轮。
+    refused: bool,
+    /// 准备好之后要发的话。
+    later: Option<Prompt>,
     _subscriptions: [Subscription; 5],
+}
+
+/// 每个任务视图共用的服务。
+pub struct Services {
+    pub host: Arc<dyn AgentHost>,
+    pub models: SharedModels,
+    pub store: Store,
 }
 
 impl AgentView {
     pub fn new(
         id: String,
-        host: Arc<dyn AgentHost>,
-        store: Store,
+        services: Services,
         recent: Vec<PathBuf>,
         restored: Option<Restored>,
         window: &mut Window,
@@ -307,6 +338,11 @@ impl AgentView {
                 .submit_on_enter(true)
                 .placeholder(placeholder(AgentKind::Claude, false, true))
         });
+        let Services {
+            host,
+            models: shared_models,
+            store,
+        } = services;
         let changes = cx.new(ChangesView::new);
         let downloads = Downloads::shared(&host, &store, cx);
         let models = cx.new(|cx| ModelPicker::new(AgentKind::Claude, cx));
@@ -381,6 +417,8 @@ impl AgentView {
             id,
             store,
             host,
+            shared_models,
+            gateway: None,
             kind,
             cwd,
             recent,
@@ -437,6 +475,9 @@ impl AgentView {
                 state.scroll_to_end(cx);
                 state
             }),
+            member: None,
+            refused: false,
+            later: None,
             _subscriptions: subscriptions,
         };
         this.check(fresh, cx);
@@ -496,9 +537,104 @@ impl AgentView {
             || self.panel.read(cx).has_unsaved(cx)
     }
 
+    /// 作为分工协作里的一员。`rule` 决定哪些改文件的请求不用问用户。
+    pub fn join_team(&mut self, rule: EditRule) {
+        self.member = Some(rule);
+    }
+
+    /// 准备好就发出去。还要下载或登录时，等用户处理完再发。
+    pub fn submit_when_ready(&mut self, prompt: Prompt, cx: &mut Context<Self>) {
+        if !self.submit_prompt(prompt.clone(), cx) {
+            self.later = Some(prompt);
+        }
+    }
+
+    /// 等用户下载、登录、审批或回答。
+    pub fn needs_user(&self, cx: &App) -> bool {
+        let ready = match self.downloads.read(cx).state(self.kind) {
+            Some(download) => !matches!(download, Download::Failed(_)),
+            None => matches!(
+                self.setup,
+                SetupState::Checking | SetupState::Done(Setup::Ready(_))
+            ),
+        };
+        self.needs_approval() || self.login.is_some() || !ready
+    }
+
+    /// 需要用户处理的事，可以放在别的界面里显示。
+    pub fn render_requests(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        self.prepare_question(window, cx);
+        let question = self.question.as_ref().map(|(card, _)| card.clone());
+        [
+            self.render_setup(cx),
+            self.render_login(cx),
+            self.render_permission(cx),
+            question.map(IntoElement::into_any_element),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    /// 正在做什么，一句话。
+    pub fn activity(&self) -> String {
+        let cwd = self.cwd.as_deref().unwrap_or(Path::new(""));
+        steps::activity(&self.log.entries()[self.log.turn_start()..], cwd)
+    }
+
+    /// 最近一轮最后说的那段话。
+    pub fn last_reply(&self) -> String {
+        let turn = self.log.entries()[self.log.turn_start()..].iter();
+        let text = turn.rev().find_map(|entry| match entry {
+            Entry::Text { text } => Some(text.clone()),
+            _ => None,
+        });
+        text.unwrap_or_default()
+    }
+
+    /// 最近一轮里有操作被拒绝了。
+    pub fn was_refused(&self) -> bool {
+        self.refused
+    }
+
+    /// 最近一轮显示过的错误。
+    pub fn last_error(&self) -> Option<String> {
+        let turn = self.log.entries()[self.log.turn_start()..].iter();
+        turn.rev().find_map(|entry| match entry {
+            Entry::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+    }
+
+    /// 现在用的模型，编号和名字。
+    pub fn model(&self) -> String {
+        let model = self.options.iter().find(|o| o.category == "model");
+        let Some(model) = model else {
+            return String::new();
+        };
+        let chosen = model.choices.iter().find(|c| c.value == model.current);
+        let name = chosen.map_or("", |choice| choice.name.as_str());
+        if name.to_lowercase().contains("default") {
+            return model.current.clone();
+        }
+        format!("{} {name}", model.current)
+    }
+
     /// 正在执行，或者在等用户审批。
     pub fn is_running(&self) -> bool {
         self.running
+    }
+
+    #[cfg(test)]
+    pub fn allow_first(&mut self, cx: &mut Context<Self>) {
+        if let Some(request) = self.permissions.front() {
+            let (key, choice) = (request.key, request.choices[0].id.clone());
+            self.answer(key, choice, cx);
+        }
     }
 
     #[cfg(test)]
@@ -539,6 +675,9 @@ impl AgentView {
                     this.connect(cx);
                 }
                 this.send_waiting(cx);
+                if let Some(prompt) = this.later.take() {
+                    this.submit_when_ready(prompt, cx);
+                }
                 cx.notify();
             });
         })
@@ -673,8 +812,13 @@ impl AgentView {
                 attachments: Vec::new(),
                 files: Vec::new(),
             }),
+            Worker::Team if self.started() => cx.emit(AgentEventKind::SwitchToTeam {
+                text: self.hand_off_text(cx),
+                attachments: Vec::new(),
+                files: Vec::new(),
+            }),
             Worker::Agent(kind) => self.set_kind(kind, cx),
-            Worker::Chat => {
+            Worker::Chat | Worker::Team => {
                 let text = self.input.read(cx).value().to_string();
                 let (mut attachments, mut files) = (Vec::new(), Vec::new());
                 for item in std::mem::take(&mut self.attached) {
@@ -686,6 +830,14 @@ impl AgentView {
                 }
                 self.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
+                if worker == Worker::Team {
+                    cx.emit(AgentEventKind::SwitchToTeam {
+                        text,
+                        attachments,
+                        files,
+                    });
+                    return;
+                }
                 cx.emit(AgentEventKind::SwitchToChat {
                     text,
                     attachments,
@@ -815,6 +967,7 @@ impl AgentView {
         if self.agent.is_some() {
             return;
         }
+        self.gateway = self.shared_models.borrow().agent_gateway(self.kind);
         // 先模型后思考强度，因为能选的强度随模型变化。权限方式放最后。
         let mut options = self.chosen.clone();
         options.sort_by_key(|(key, _)| match key.as_str() {
@@ -826,10 +979,35 @@ impl AgentView {
         let start = SessionStart {
             resume: self.remote.clone(),
             options,
+            gateway: self.gateway.clone(),
         };
         let (agent, events) = self.host.connect(self.kind, command, cwd, start);
         self.agent = Some(agent);
         self.events = Some(self.listen(events, cx));
+    }
+
+    /// Nova 账号登录、退出或换了用法：空闲的会话马上换过去，正在执行的等下一条消息再换。
+    pub fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        if let SetupState::Failed(_) = self.setup {
+            return self.check(true, cx);
+        }
+        let connected = self.agent.is_some();
+        self.drop_stale_connection();
+        if connected {
+            self.connect(cx);
+        }
+        cx.notify();
+    }
+
+    fn drop_stale_connection(&mut self) {
+        if self.agent.is_some()
+            && self.gateway != self.shared_models.borrow().agent_gateway(self.kind)
+        {
+            self.disconnect();
+        }
     }
 
     fn listen(
@@ -947,6 +1125,7 @@ impl AgentView {
         let waiting = match &self.setup {
             SetupState::Checking => true,
             SetupState::Done(setup) => matches!(setup, Setup::NeedsInstall { .. }),
+            SetupState::Failed(_) => false,
         };
         self.can_submit() || (self.cwd.is_some() && waiting && !self.send_when_ready)
     }
@@ -1018,7 +1197,7 @@ impl AgentView {
     }
 
     /// 上一轮出错之后接着做。什么都还没做就重发原来的消息，否则让它继续。
-    fn retry(&mut self, cx: &mut Context<Self>) {
+    pub fn retry(&mut self, cx: &mut Context<Self>) {
         let turn = &self.log.entries()[self.log.turn_start()..];
         let untouched = turn
             .iter()
@@ -1028,9 +1207,8 @@ impl AgentView {
                 self.failed = false;
                 self.start_turn(prompt, cx);
             }
-            _ => {
-                self.submit(resume_text().into(), cx);
-            }
+            // 重新打开之后可能还没准备好，不能丢掉。
+            _ => self.submit_when_ready(resume_text().to_string().into(), cx),
         }
     }
 
@@ -1039,6 +1217,7 @@ impl AgentView {
         self.prompted = false;
         self.idle = None;
         self.last_prompt = Some(prompt.clone());
+        self.drop_stale_connection();
         self.connect(cx);
         // 动手之前先记下文件夹的内容，审阅时才有对比的起点。
         let snapshot = self
@@ -1080,6 +1259,8 @@ impl AgentView {
 
     fn set_running(&mut self, running: bool, cx: &mut Context<Self>) {
         if running && !self.running {
+            self.refused = false;
+            cx.emit(AgentEventKind::Started);
             self.started_at = Some(Instant::now());
             self.took = None;
             self.failed = false;
@@ -1104,6 +1285,7 @@ impl AgentView {
     }
 
     pub fn stop(&mut self, cx: &mut Context<Self>) {
+        self.later = None;
         if !self.running {
             return;
         }
@@ -1205,6 +1387,15 @@ impl AgentView {
                 if let Some(index) = self.log.apply(AgentEvent::Permission(request.clone())) {
                     self.changed(index, cx);
                 }
+                let tool = request.tool.id.as_str();
+                if let (Some(rule), Some(tool), Some(agent)) =
+                    (&self.member, self.log.tool(tool), &self.agent)
+                    && let Some(choice) = rule.decide(tool, &request.choices)
+                {
+                    agent.answer(request.key, Some(choice));
+                    self.refused |= *rule == EditRule::Refuse;
+                    return;
+                }
                 self.permissions.push_back(request);
                 self.load_preview(cx);
                 cx.emit(AgentEventKind::Approval);
@@ -1215,6 +1406,11 @@ impl AgentView {
                 self.disconnect();
                 self.broken = true;
                 cx.emit(AgentEventKind::Approval);
+                // 还没开始对话时显示在准备区，仍然可以换智能体或重试。
+                if !self.started() {
+                    self.setup = SetupState::Failed(reason);
+                    return;
+                }
                 self.notice(reason, true, cx);
                 if self.running {
                     self.finish_turn(TurnEnd::Failed, cx);
@@ -1268,6 +1464,7 @@ impl AgentView {
         self.save(cx);
         self.refresh_changes(cx);
         self.rest(cx);
+        cx.emit(AgentEventKind::Finished(end));
         cx.notify();
     }
 
@@ -1502,7 +1699,16 @@ impl AgentView {
         if self.permissions.front().is_none_or(|r| r.key != key) {
             return;
         }
-        self.permissions.pop_front();
+        let request = self.permissions.pop_front();
+        self.refused |= request.is_some_and(|request| {
+            request.choices.iter().any(|known| {
+                known.id == choice
+                    && matches!(
+                        known.kind,
+                        ChoiceKind::RejectOnce | ChoiceKind::RejectAlways
+                    )
+            })
+        });
         if let Some(agent) = &self.agent {
             agent.answer(key, Some(choice));
         }
@@ -1774,7 +1980,10 @@ impl AgentView {
         let picker = worker_picker(Worker::Agent(self.kind), move |worker, window, cx| {
             let _ = this.update(cx, |this, cx| this.choose_worker(worker, window, cx));
         });
-        left.push(picker.into_any_element());
+        // 派给它的活不能中途换人。
+        if self.member.is_none() {
+            left.push(picker.into_any_element());
+        }
         left.extend(self.render_mode(cx));
         // Claude Code 的计划模式已经显示在权限按钮上。
         if self
@@ -2175,6 +2384,7 @@ impl AgentView {
                 tr("正在检查运行环境…", "Checking your setup…").into(),
                 vec![Spinner::new().small().into_any_element()],
             ),
+            SetupState::Failed(error) => (error.clone(), vec![recheck(cx).into_any_element()]),
             SetupState::Done(Setup::NodeMissing) => {
                 let text = tr(
                     "需要先安装 Node.js 22 或更新的版本，装好后点“重新检查”。",
@@ -3072,7 +3282,10 @@ impl AgentView {
                     .children(question)
                     .children(self.render_plan(cx))
                     .children(self.render_status(cx))
-                    .child(self.render_composer(cx)),
+                    // 做完的活已经合起来了，要再改就对整个团队说。
+                    .children(
+                        (self.member.is_none() || self.running).then(|| self.render_composer(cx)),
+                    ),
             )
             .into_any_element()
     }
@@ -3136,7 +3349,7 @@ mod tests {
     };
     use nova_agents::{
         AgentCommand, AgentEvent, AgentHandle, AgentKind, AgentRequest, ChoiceKind, ConfigChoice,
-        ConfigOption, Entry, FileChange, InstallStep, LoginMethod, PermissionChoice,
+        ConfigOption, Entry, FileChange, Gateway, InstallStep, LoginMethod, PermissionChoice,
         PermissionRequest, SessionStart, Setup, ToolKind, ToolStatus, ToolUpdate, TurnEnd,
         question_request,
     };
@@ -3144,8 +3357,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        AgentEventKind, AgentHost, AgentView, Attached, FRAME, Source, Worker, placeholder,
+        AgentEventKind, AgentHost, AgentView, Attached, FRAME, Services, SetupState, Source,
+        Worker, placeholder, resume_text,
     };
+    use crate::model::SharedModels;
 
     type Connection = (
         mpsc::UnboundedReceiver<AgentRequest>,
@@ -3209,6 +3424,7 @@ mod tests {
 
     struct Fixture {
         host: Arc<FakeHost>,
+        models: SharedModels,
         view: Entity<AgentView>,
         window: WindowHandle<Root>,
         dir: PathBuf,
@@ -3229,17 +3445,31 @@ mod tests {
                 missing: AtomicBool::new(false),
             });
             let mut view = None;
+            let models = SharedModels::default();
             let (agent_host, recent) = (host.clone(), vec![dir.clone()]);
+            let agent_models = models.clone();
             let window = cx.add_window(|window, cx| {
                 let agent = cx.new(|cx| {
                     let store = Store::in_memory().unwrap();
-                    AgentView::new("a".into(), agent_host, store, recent, None, window, cx)
+                    AgentView::new(
+                        "a".into(),
+                        Services {
+                            host: agent_host,
+                            models: agent_models,
+                            store,
+                        },
+                        recent,
+                        None,
+                        window,
+                        cx,
+                    )
                 });
                 view = Some(agent.clone());
                 Root::new(agent, window, cx)
             });
             let fixture = Self {
                 host,
+                models,
                 view: view.unwrap(),
                 window,
                 dir,
@@ -3309,6 +3539,42 @@ mod tests {
             name: id.into(),
             kind,
         }
+    }
+
+    /// 重新打开后马上点“继续”，那时还在检查有没有装好。
+    #[gpui_kit::test]
+    fn retries_once_ready_and_knows_what_was_refused(cx: &mut TestAppContext) {
+        let f = Fixture::new("retry", cx);
+        f.emit(ready(), cx);
+        f.submit("做", cx);
+        f.request(cx);
+        f.emit(
+            AgentEvent::Permission(PermissionRequest {
+                key: 1,
+                tool: ToolUpdate {
+                    id: "t".into(),
+                    ..Default::default()
+                },
+                choices: vec![choice("no", ChoiceKind::RejectOnce)],
+            }),
+            cx,
+        );
+        assert!(!f.view.read_with(cx, |view, _| view.was_refused()));
+        f.view
+            .update(cx, |view, cx| view.answer(1, "no".into(), cx));
+        f.request(cx);
+        f.emit(AgentEvent::TurnEnded(TurnEnd::Cancelled), cx);
+        assert!(f.view.read_with(cx, |view, _| view.was_refused()));
+
+        f.view.update(cx, |view, cx| {
+            view.setup = SetupState::Checking;
+            view.retry(cx);
+            assert!(!view.running);
+            view.check(false, cx);
+        });
+        let text = resume_text();
+        assert!(matches!(f.request(cx), AgentRequest::Prompt(prompt) if prompt.text == text));
+        assert!(!f.view.read_with(cx, |view, _| view.was_refused()));
     }
 
     /// Codex 的审批消息不带修改内容，要从之前的工具调用里取。
@@ -3751,5 +4017,47 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert_eq!(*sent.borrow(), Some(("写一半".to_string(), 1)));
+    }
+
+    /// 登录 Nova 后，空闲的会话改用它重新连接；开工前连不上时可以改设置再试。
+    #[gpui_kit::test]
+    fn switches_to_the_nova_account(cx: &mut TestAppContext) {
+        let f = Fixture::new("service", cx);
+        let gateway = |f: &Fixture| {
+            f.host
+                .connections
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .2
+                .gateway
+                .clone()
+        };
+        assert_eq!(gateway(&f), None);
+
+        let service = Gateway {
+            url: "https://service.invalid".into(),
+            key: "test-key".into(),
+        };
+        f.models.borrow_mut().service = Some(service.clone());
+        f.view.update(cx, |view, cx| view.settings_changed(cx));
+        assert_eq!(gateway(&f), Some(service));
+        f.view.update(cx, |view, cx| view.settings_changed(cx));
+        assert_eq!(
+            f.host.connections.lock().unwrap().len(),
+            2,
+            "没有变化就不重连"
+        );
+
+        f.emit(AgentEvent::Closed("没有能用的模型".into()), cx);
+        f.view.read_with(cx, |view, _| {
+            assert!(!view.started(), "还能换智能体");
+            assert!(!view.can_submit());
+        });
+        f.models.borrow_mut().own_agent_login = true;
+        f.view.update(cx, |view, cx| view.settings_changed(cx));
+        f.wait(cx, |f, _| f.host.connections.lock().unwrap().len() == 3);
+        assert_eq!(gateway(&f), None);
     }
 }

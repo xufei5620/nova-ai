@@ -172,6 +172,16 @@ impl ResearchView {
         }
     }
 
+    /// 正在读文件，或者 AI 正在写。这时重启会白花钱。
+    pub fn is_running(&self) -> bool {
+        matches!(self.screen, Screen::Reading(_) | Screen::Running { .. })
+    }
+
+    /// 写好了但还没保存，关掉就没有了。
+    pub fn has_unsaved(&self) -> bool {
+        matches!(&self.screen, Screen::Done(done) if done.saved.is_none())
+    }
+
     fn show(&mut self, screen: Screen, cx: &mut Context<Self>) {
         self.turn += 1;
         self.screen = screen;

@@ -3,7 +3,10 @@ use std::{
     fmt, fs, io,
     io::{Read as _, Write as _},
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -27,10 +30,10 @@ const INDEX: &str = "nova-index.json";
 
 const FILE: u32 = 0o100644;
 const EXECUTABLE: u32 = 0o100755;
-const LINK: u32 = 0o120000;
+pub(crate) const LINK: u32 = 0o120000;
 const TREE: u32 = 0o40000;
 /// 没有保存内容的条目：太大的文件。旧记录里是嵌套的 Git 仓库。
-const OPAQUE: u32 = 0o160000;
+pub(crate) const OPAQUE: u32 = 0o160000;
 
 /// 记录工作文件夹某一刻的内容，用来找出之后的全部改动，包括命令改的文件。
 ///
@@ -40,6 +43,9 @@ const OPAQUE: u32 = 0o160000;
 pub struct Snapshot {
     store: PathBuf,
     cwd: PathBuf,
+    index: PathBuf,
+    /// 同时记录两次时，后写的不能盖掉先写的。复制出来的共用一把锁。
+    lock: Arc<Mutex<()>>,
 }
 
 /// 不能记录或恢复的原因。
@@ -58,17 +64,17 @@ impl From<io::Error> for SnapshotError {
     }
 }
 
-type Result<T> = std::result::Result<T, SnapshotError>;
-type Id = [u8; 20];
+pub(crate) type Result<T> = std::result::Result<T, SnapshotError>;
+pub(crate) type Id = [u8; 20];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Node {
-    mode: u32,
-    id: Id,
+pub(crate) struct Node {
+    pub mode: u32,
+    pub id: Id,
 }
 
 /// 路径用正斜杠，相对于工作文件夹。
-type Files = BTreeMap<String, Node>;
+pub(crate) type Files = BTreeMap<String, Node>;
 
 /// 上次记录时的文件状态，大小和时间都没变就不用再读一遍。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,19 +89,33 @@ struct Known {
 impl Snapshot {
     /// `store` 是这个会话专用的文件夹。
     pub fn new(store: PathBuf, cwd: PathBuf) -> Self {
-        Self { store, cwd }
+        let index = store.join(INDEX);
+        Self {
+            store,
+            cwd,
+            index,
+            lock: Arc::default(),
+        }
+    }
+
+    /// 几个文件夹共用一个 `store` 时，每个文件夹起一个不同的名字。共用之后，
+    /// 一个文件夹的记录可以写到另一个文件夹里，相同的内容也只存一份。
+    pub fn named(mut self, name: &str) -> Self {
+        self.index = self.store.join(format!("{name}.json"));
+        self
+    }
+
+    fn locked(&self) -> MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(|error| error.into_inner())
     }
 
     /// 记录当前内容，返回它的编号。
     pub fn take(&self) -> Result<String> {
+        let _lock = self.locked();
         fs::create_dir_all(self.store.join("objects"))?;
         let started = SystemTime::now();
         let deadline = Instant::now() + TIMEOUT;
-        let index = self.store.join(INDEX);
-        let known: BTreeMap<String, Known> = fs::read(&index)
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+        let known = self.known();
         let mut paths = self.walk(deadline)?;
         // 记录过的文件后来被忽略，或所在文件夹读不了，仍然接着记录。
         paths.extend(known.keys().cloned());
@@ -120,9 +140,19 @@ impl Snapshot {
             }
         }
         let tree = self.write_tree(&files.iter().collect::<Vec<_>>(), 0)?;
-        let data = serde_json::to_vec(&seen).map_err(io::Error::from)?;
-        self.publish(&index, &data)?;
+        self.remember(&seen)?;
         Ok(hex(&tree))
+    }
+
+    fn known(&self) -> BTreeMap<String, Known> {
+        fs::read(&self.index)
+            .ok()
+            .and_then(|data| serde_json::from_slice(&data).ok())
+            .unwrap_or_default()
+    }
+
+    fn remember(&self, known: &BTreeMap<String, Known>) -> io::Result<()> {
+        self.publish(&self.index, &serde_json::to_vec(known)?)
     }
 
     /// 两次记录之间的差异，统一差异格式。
@@ -163,6 +193,93 @@ impl Snapshot {
                 _ => Ok(()),
             };
         };
+        self.put(path, &target, node)
+    }
+
+    /// 把文件夹从 `from` 的内容改成 `to` 的内容，只动有差别的文件。`from` 为空表示空文件夹。
+    /// 返回没能写出的文件：太大而没有保存内容的，以及指向文件夹外面的链接。
+    pub fn write_out(&self, from: Option<&str>, to: &str) -> Result<Vec<String>> {
+        let _lock = self.locked();
+        fs::create_dir_all(&self.cwd)?;
+        let from = from.map(|tree| self.read(tree)).transpose()?;
+        let (from, to) = (from.unwrap_or_default(), self.read(to)?);
+        let mut known = self.known();
+        // 先删后写：同一个位置可能从文件变成文件夹，或者只改了大小写。
+        for (path, node) in from.iter().filter(|(path, _)| !to.contains_key(*path)) {
+            // 太大的文件删了就找不回来。
+            if node.mode == OPAQUE {
+                continue;
+            }
+            let target = self.target(path)?;
+            match fs::remove_file(&target) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(SnapshotError(format!("{path}: {error}")));
+                }
+                _ => {}
+            }
+            // 删空的文件夹一起去掉，里面还有东西时会失败，正好留下。
+            let parents = target.ancestors().skip(1);
+            for dir in parents.take_while(|dir| *dir != self.cwd) {
+                if fs::remove_dir(dir).is_err() {
+                    break;
+                }
+            }
+            known.remove(path);
+        }
+        let mut skipped = Vec::new();
+        for (path, node) in &to {
+            if from.get(path) == Some(node) {
+                continue;
+            }
+            if node.mode == OPAQUE || (node.mode == LINK && !self.link_stays_inside(path, node)?) {
+                skipped.push(path.clone());
+                continue;
+            }
+            let target = self.target(path)?;
+            match self.put(path, &target, node) {
+                // Windows 上没有权限时不能建链接。
+                Err(_) if node.mode == LINK => skipped.push(path.clone()),
+                Err(error) => return Err(SnapshotError(format!("{path}: {error}"))),
+                Ok(()) => {
+                    // 写出的文件即使被 `.gitignore` 忽略，之后也要接着记录，否则会当成被删除。
+                    known.insert(
+                        path.clone(),
+                        Known {
+                            mode: node.mode,
+                            id: hex(&node.id),
+                            size: 0,
+                            modified: None,
+                        },
+                    );
+                }
+            }
+        }
+        fs::create_dir_all(&self.store)?;
+        self.remember(&known)?;
+        Ok(skipped)
+    }
+
+    /// 链接是相对的，而且不会指到文件夹外面。
+    fn link_stays_inside(&self, path: &str, node: &Node) -> Result<bool> {
+        let link = self.load(&node.id)?;
+        let link = String::from_utf8_lossy(&link).replace('\\', "/");
+        let mut depth = path.matches('/').count() as i32;
+        for part in Path::new(&link).components() {
+            match part {
+                Component::Normal(_) => depth += 1,
+                Component::CurDir => {}
+                Component::ParentDir => depth -= 1,
+                Component::RootDir | Component::Prefix(_) => return Ok(false),
+            }
+            if depth < 0 {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// 把一个文件的内容写到 `target`，它是 [`Self::target`] 检查过的位置。
+    fn put(&self, path: &str, target: &Path, node: &Node) -> Result<()> {
         let Some(content) = self.content(node)? else {
             return Err(SnapshotError(format!(
                 "{path}: {}",
@@ -176,19 +293,19 @@ impl Snapshot {
             fs::create_dir_all(dir)?;
         }
         // 链接要先去掉，否则会写到它指向的文件里。
-        if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_symlink()) {
-            fs::remove_file(&target)?;
+        if fs::symlink_metadata(target).is_ok_and(|meta| meta.is_symlink()) {
+            fs::remove_file(target)?;
         }
         if node.mode == LINK {
-            let _ = fs::remove_file(&target);
-            return Ok(make_link(&String::from_utf8_lossy(&content), &target)?);
+            let _ = fs::remove_file(target);
+            return Ok(make_link(&String::from_utf8_lossy(&content), target)?);
         }
-        fs::write(&target, content)?;
+        fs::write(target, content)?;
         #[cfg(unix)]
         if node.mode == EXECUTABLE {
             use std::os::unix::fs::PermissionsExt as _;
-            let mode = fs::metadata(&target)?.permissions().mode();
-            fs::set_permissions(&target, fs::Permissions::from_mode(mode | 0o111))?;
+            let mode = fs::metadata(target)?.permissions().mode();
+            fs::set_permissions(target, fs::Permissions::from_mode(mode | 0o111))?;
         }
         Ok(())
     }
@@ -317,7 +434,7 @@ impl Snapshot {
         self.store.join("objects").join(&name[..2]).join(&name[2..])
     }
 
-    fn write(&self, kind: &str, data: &[u8]) -> io::Result<Id> {
+    pub(crate) fn write(&self, kind: &str, data: &[u8]) -> io::Result<Id> {
         let header = format!("{kind} {}\0", data.len());
         let id = Sha1::new()
             .chain_update(&header)
@@ -330,7 +447,9 @@ impl Snapshot {
             encoder.write_all(header.as_bytes())?;
             encoder.write_all(data)?;
             fs::create_dir_all(path.parent().expect("对象都在子文件夹里"))?;
-            self.publish(&path, &encoder.finish()?)?;
+            // 别的文件夹可能正好存了同样的内容，Windows 上这时改名会失败。
+            self.publish(&path, &encoder.finish()?)
+                .or_else(|error| if path.is_file() { Ok(()) } else { Err(error) })?;
         }
         Ok(id)
     }
@@ -368,7 +487,7 @@ impl Snapshot {
     }
 
     /// 没有保存内容时是 `None`。
-    fn content(&self, node: &Node) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn content(&self, node: &Node) -> Result<Option<Vec<u8>>> {
         match node.mode {
             OPAQUE => Ok(None),
             _ => self.load(&node.id).map(Some),
@@ -376,7 +495,7 @@ impl Snapshot {
     }
 
     /// `files` 是同一个文件夹里的全部文件，`skip` 是这个文件夹的路径长度。
-    fn write_tree(&self, files: &[(&String, &Node)], skip: usize) -> io::Result<Id> {
+    pub(crate) fn write_tree(&self, files: &[(&String, &Node)], skip: usize) -> io::Result<Id> {
         let mut entries: Vec<(String, Node)> = Vec::new();
         let mut rest = files;
         while let Some((path, node)) = rest.first() {
@@ -404,7 +523,7 @@ impl Snapshot {
         self.write("tree", &data)
     }
 
-    fn read(&self, tree: &str) -> Result<Files> {
+    pub(crate) fn read(&self, tree: &str) -> Result<Files> {
         let id = parse_id(tree).ok_or_else(|| SnapshotError(format!("{tree}?")))?;
         let mut files = Files::new();
         self.read_tree(&id, "", &mut files)?;
@@ -456,7 +575,7 @@ fn slashed(path: &Path) -> Option<String> {
         .map(|parts| parts.join("/"))
 }
 
-fn hex(id: &Id) -> String {
+pub(crate) fn hex(id: &Id) -> String {
     id.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 

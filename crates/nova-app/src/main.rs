@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod account;
+mod account_view;
 mod agent;
 mod attachments;
 mod brand;
@@ -8,12 +10,14 @@ mod composer;
 mod handoff;
 mod hotkey;
 mod language;
+mod messages_view;
 mod model;
 mod model_menu;
 mod reply_text;
 mod research;
 mod settings_view;
 mod side_panel;
+mod team;
 mod theme;
 mod tools_view;
 mod update;
@@ -75,6 +79,7 @@ fn main() {
                 update::init(updater, instances, store.clone(), cx);
             }
             let models = SharedModels::default();
+            account::init(store.clone(), models.clone(), cx);
             // 设置 NOVA_DEMO 后使用本地演示模型和演示智能体，方便不联网调试界面。
             let demo = std::env::var_os("NOVA_DEMO").is_some();
             let backend: Rc<dyn Backend> = if demo {

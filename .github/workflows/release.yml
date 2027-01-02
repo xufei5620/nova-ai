@@ -32,9 +32,10 @@ jobs:
           }
           "VERSION=$version" >> $env:GITHUB_ENV
       - run: cargo test --workspace --locked
-      # 下面几个仓库变量没设时，程序只从 GitHub 更新。
+      # 下面几个仓库变量可以不设：没有服务地址就没有账号功能，没有后两个就只从 GitHub 更新。
       - run: cargo build --release --locked -p nova-app
         env:
+          NOVA_SERVICE_URL: ${{ vars.NOVA_SERVICE_URL }}
           NOVA_UPDATE_PUBLIC_KEY: ${{ vars.NOVA_UPDATE_PUBLIC_KEY }}
           NOVA_UPDATE_MIRRORS: ${{ vars.R2_PUBLIC_URL }} ${{ vars.COS_BUCKET && format('https://{0}.cos.{1}.myqcloud.com', vars.COS_BUCKET, vars.COS_REGION || 'ap-shanghai') }}
       - run: dotnet tool install -g vpk --version 1.2.161

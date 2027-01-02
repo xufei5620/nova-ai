@@ -21,7 +21,7 @@ use nova_core::tr;
 use nova_store::{Place, Project, SessionSummary};
 
 use super::{Page, Workspace, search_label};
-use crate::{agent::brand_icon, theme::quiet, update};
+use crate::{account, agent::brand_icon, team, theme::quiet, update};
 
 /// 每个项目先显示这么多条，其余点“显示全部”。
 const SHOWN_IN_PROJECT: usize = 5;
@@ -144,13 +144,20 @@ impl Workspace {
         named.map_or_else(|| folder_name(key), |project| project.name.clone())
     }
 
+    /// 在等用户审批或回答。
+    fn needs_user(&self, id: &str, cx: &App) -> bool {
+        let agent = self.agents.get(id);
+        let team = self.teams.get(id);
+        agent.is_some_and(|agent| agent.read(cx).needs_approval())
+            || team.is_some_and(|team| team.read(cx).needs_user(cx))
+    }
+
     pub(super) fn sections(&self, cx: &App) -> Sections {
         let mut sections = Sections::default();
         for session in &self.sessions {
             let id = session.id.clone();
             let place = self.place(&id);
-            let waiting = self.agents.get(&id);
-            if waiting.is_some_and(|agent| agent.read(cx).needs_approval()) {
+            if self.needs_user(&id, cx) {
                 sections.waiting.push(id);
             } else if place.archived {
                 sections.archived.push(id);
@@ -377,13 +384,21 @@ impl Workspace {
         let session = self.sessions.iter().chain(found).find(|s| s.id == id)?;
         let record = self.agent_records.get(id);
         let icon = record.map(|record| {
+            let other = || match record.agent.as_str() {
+                team::KEY => Icon::new(Lucide::Users),
+                _ => Icon::new(IconName::Bot),
+            };
             AgentKind::from_key(&record.agent)
-                .map_or_else(|| Icon::new(IconName::Bot), brand_icon)
+                .map_or_else(other, brand_icon)
                 .small()
         });
         let agent = self.agents.get(id).map(|agent| agent.read(cx));
-        let waiting = agent.is_some_and(|agent| agent.needs_approval());
+        let waiting = self.needs_user(id, cx);
         let running = agent.is_some_and(|agent| agent.is_running())
+            || self
+                .teams
+                .get(id)
+                .is_some_and(|team| team.read(cx).is_running())
             || self
                 .chats
                 .get(id)
@@ -843,15 +858,25 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// 左下角的头像和名字，点开才有设置。账号还没做，先显示“未登录”。
+    /// 左下角的头像、名字和余额，点开才有设置。
     fn render_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
-        let name = tr("未登录", "Not signed in");
+        let account = account::get(cx);
+        let account = account.as_ref().map(|account| account.read(cx));
+        let email = account.and_then(|account| account.email().map(SharedString::new));
+        let signed_out = tr("未登录", "Not signed in");
+        let name = match account.and_then(|account| account.name()) {
+            Some(name) => SharedString::new(name),
+            None => signed_out.into(),
+        };
+        let balance = account.and_then(|account| account.balance());
+        let can_sign_in = account.is_some_and(|account| !account.is_loading());
+        let avatar = avatar(email.as_ref().map(|_| name.as_ref()), cx);
         let button = Button::new("account")
             .custom(quiet(cx.theme().sidebar_foreground, cx))
-            .accessibility_label(name);
+            .accessibility_label(name.clone());
         let button = if self.sidebar.collapsed {
-            button.px_0().w_8().tooltip(name).child(avatar(cx))
+            button.px_0().w_8().tooltip(name).child(avatar)
         } else {
             button.w_full().px_2().child(
                 div()
@@ -859,30 +884,104 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(avatar(cx))
-                    .child(div().flex_1().min_w_0().truncate().child(name)),
+                    .child(avatar)
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .children(balance.clone().map(|balance| {
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(balance)
+                    })),
             )
         };
         button.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-            let this = this.clone();
-            menu.min_w(px(240.))
-                .item(
-                    PopupMenuItem::new(name)
+            // 菜单项：打开一页。
+            let open =
+                |label: SharedString,
+                 icon: Icon,
+                 open: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                    let this = this.clone();
+                    PopupMenuItem::new(label)
+                        .icon(icon)
+                        .on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| open(this, window, cx));
+                        })
+                };
+            let menu = menu.min_w(px(240.));
+            let menu = match &email {
+                Some(email) => {
+                    let balance = balance.clone().unwrap_or_else(|| "…".into());
+                    let balance = format!("{}  {balance}", tr("余额", "Balance"));
+                    menu.item(
+                        PopupMenuItem::new(email.clone())
+                            .icon(Icon::new(IconName::User))
+                            .disabled(true),
+                    )
+                    .item(open(
+                        balance.into(),
+                        Icon::new(Lucide::Wallet),
+                        |this, window, cx| this.open_account(false, window, cx),
+                    ))
+                }
+                None if can_sign_in => menu.item(open(
+                    tr("登录或注册", "Sign in or sign up").into(),
+                    Icon::new(IconName::User),
+                    |this, window, cx| this.open_account(false, window, cx),
+                )),
+                None => menu.item(
+                    PopupMenuItem::new(signed_out)
                         .icon(Icon::new(IconName::User))
                         .disabled(true),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new(tr("设置", "Settings"))
-                        .icon(Icon::new(IconName::Settings))
-                        .on_click(move |_, _, cx| {
-                            let _ = this.update(cx, |this, cx| {
-                                this.page = Page::Settings;
-                                cx.notify();
-                            });
-                        }),
-                )
+                ),
+            };
+            let menu = menu.separator().item(open(
+                tr("设置", "Settings").into(),
+                Icon::new(IconName::Settings),
+                |this, _, cx| this.show(Page::Settings, cx),
+            ));
+            match &email {
+                Some(_) => menu.item(open(
+                    tr("退出登录", "Sign out").into(),
+                    Icon::new(Lucide::LogOut),
+                    |_, _, cx| {
+                        if let Some(account) = account::get(cx) {
+                            account.update(cx, |account, cx| account.sign_out(cx));
+                        }
+                    },
+                )),
+                None => menu,
+            }
         })
+    }
+
+    /// 公告和消息，有没读的时候带一个红点。没有账号功能的版本不显示。
+    fn render_bell(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let unread = account::get(cx)?.read(cx).unread();
+        let label: SharedString = match unread {
+            0 => tr("消息", "Messages").into(),
+            count => format!("{} ({count})", tr("没读的消息", "Unread messages")).into(),
+        };
+        let button = Button::new("messages")
+            .ghost()
+            .small()
+            .icon(Lucide::Bell)
+            .tooltip(label)
+            .selected(self.page == Page::Messages)
+            .on_click(cx.listener(|this, _, _, cx| this.open_messages(cx)));
+        let dot = div()
+            .absolute()
+            .top_1()
+            .right_1()
+            .size_1p5()
+            .rounded_full()
+            .bg(cx.theme().danger);
+        Some(
+            div()
+                .relative()
+                .child(button)
+                .children((unread > 0).then_some(dot)),
+        )
     }
 
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -923,6 +1022,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, _, cx| this.set_collapsed(false, cx))),
                 )
                 .child(create.icon(Lucide::SquarePen))
+                .children(self.render_bell(cx))
                 .child(research.icon(Lucide::FlaskConical))
                 .children(waiting.map(|id| {
                     Button::new("waiting")
@@ -1061,6 +1161,7 @@ impl Workspace {
                                 cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
                             ),
                     )
+                    .children(self.render_bell(cx))
                     .child(
                         Button::new("collapse-sidebar")
                             .ghost()
@@ -1102,7 +1203,6 @@ impl Workspace {
                     .items_center()
                     .gap_1()
                     .child(div().flex_1().min_w_0().child(self.render_account(cx)))
-                    // 有了账号以后，余额放在这里。
                     .children(update::sidebar_button(cx)),
             )
             .into_any_element()
@@ -1144,18 +1244,27 @@ fn chevron(open: bool) -> Icon {
     Icon::new(icon).small().flex_none()
 }
 
-/// 没有登录时的默认头像。
-fn avatar(cx: &App) -> Div {
-    div()
+/// 名字的第一个字。没有登录时是默认头像。
+fn avatar(name: Option<&str>, cx: &App) -> Div {
+    let theme = cx.theme();
+    let circle = div()
         .flex_none()
         .size_6()
         .rounded_full()
         .flex()
         .items_center()
-        .justify_center()
-        .bg(cx.theme().muted_foreground.opacity(0.2))
-        .text_color(cx.theme().muted_foreground)
-        .child(Icon::new(IconName::User).xsmall())
+        .justify_center();
+    match name.and_then(|name| name.chars().next()) {
+        Some(first) => circle
+            .bg(theme.primary)
+            .text_color(theme.primary_foreground)
+            .text_xs()
+            .child(first.to_uppercase().to_string()),
+        None => circle
+            .bg(theme.muted_foreground.opacity(0.2))
+            .text_color(theme.muted_foreground)
+            .child(Icon::new(IconName::User).xsmall()),
+    }
 }
 
 /// 靠左的图标和文字。按钮自带的图标和文字只能居中。
