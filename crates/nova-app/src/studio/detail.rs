@@ -91,7 +91,8 @@ impl Studio {
             WorkKind::Video => dirs::video_dir(),
         };
         let folder = folder.or_else(dirs::home_dir).unwrap_or_default();
-        let extension = file.extension().unwrap_or_default().to_string_lossy();
+        let extension = file.extension().unwrap_or_default();
+        let extension = extension.to_string_lossy().into_owned();
         // 标题里可能有不能当文件名的字符。
         let title: String = work
             .title
@@ -110,6 +111,7 @@ impl Studio {
             let Ok(Ok(Some(path))) = picked.await else {
                 return;
             };
+            let path = crate::save_path::with_extension(path, &extension);
             let copy = cx.background_spawn(async move { std::fs::copy(file, path) });
             if let Err(error) = copy.await {
                 let _ = this.update(cx, |this, cx| {

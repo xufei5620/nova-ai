@@ -769,7 +769,7 @@ impl Workspace {
         let id = |name: &str| SharedString::from(format!("{name}-{key}"));
         let (toggle, create, into) = (key.clone(), key.clone(), key.clone());
         let group = id("project-row");
-        let (this, menu_project) = (cx.weak_entity(), project.clone());
+        let menu = Self::project_menu(cx.weak_entity(), project.clone());
         div()
             .flex()
             .flex_col()
@@ -780,6 +780,7 @@ impl Workspace {
             }))
             .child(
                 div()
+                    .id(id("project-header"))
                     .group(group.clone())
                     .flex()
                     .items_center()
@@ -825,47 +826,7 @@ impl Workspace {
                                     .small()
                                     .icon(IconName::Ellipsis)
                                     .tooltip(tr("更多操作", "More"))
-                                    .dropdown_menu(move |menu, _, _| {
-                                        let (rename, remove) = (this.clone(), this.clone());
-                                        let project = menu_project.clone();
-                                        let key = project.key.clone();
-                                        menu.item(
-                                            PopupMenuItem::new(tr("重命名", "Rename")).on_click(
-                                                move |_, window, cx| {
-                                                    let (this, key) =
-                                                        (rename.clone(), project.key.clone());
-                                                    let title = tr("重命名项目", "Rename project");
-                                                    let name = project.name.clone();
-                                                    Self::ask_name(
-                                                        title,
-                                                        name,
-                                                        window,
-                                                        cx,
-                                                        move |name, cx| {
-                                                            let key = key.clone();
-                                                            let _ = this.update(cx, |this, cx| {
-                                                                this.save_project(
-                                                                    Project { key, name },
-                                                                    cx,
-                                                                )
-                                                            });
-                                                        },
-                                                    )
-                                                },
-                                            ),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new(tr(
-                                                "移除项目（保留对话）",
-                                                "Remove project, keep chats",
-                                            ))
-                                            .on_click(move |_, _, cx| {
-                                                let _ = remove.update(cx, |this, cx| {
-                                                    this.remove_project(&key, cx)
-                                                });
-                                            }),
-                                        )
-                                    }),
+                                    .dropdown_menu(menu.clone()),
                             ),
                     )
                     .child(
@@ -877,10 +838,42 @@ impl Workspace {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.new_in_project(&create, window, cx)
                             })),
-                    ),
+                    )
+                    .context_menu(menu),
             )
             .children(rows.map(|rows| div().pl_4().flex().flex_col().children(rows)))
             .into_any_element()
+    }
+
+    /// 一个项目的菜单，“…”和鼠标右键共用。
+    fn project_menu(
+        this: WeakEntity<Self>,
+        project: Project,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + Clone + 'static
+    {
+        move |menu, _, _| {
+            let (rename, remove) = (this.clone(), this.clone());
+            let project = project.clone();
+            let key = project.key.clone();
+            menu.item(
+                PopupMenuItem::new(tr("重命名", "Rename")).on_click(move |_, window, cx| {
+                    let (this, key) = (rename.clone(), project.key.clone());
+                    let title = tr("重命名项目", "Rename project");
+                    let name = project.name.clone();
+                    Self::ask_name(title, name, window, cx, move |name, cx| {
+                        let key = key.clone();
+                        let _ = this
+                            .update(cx, |this, cx| this.save_project(Project { key, name }, cx));
+                    })
+                }),
+            )
+            .item(
+                PopupMenuItem::new(tr("移除项目（保留对话）", "Remove project, keep chats"))
+                    .on_click(move |_, _, cx| {
+                        let _ = remove.update(cx, |this, cx| this.remove_project(&key, cx));
+                    }),
+            )
+        }
     }
 
     /// 左下角的头像、名字和余额，点开才有设置。
@@ -1078,6 +1071,8 @@ impl Workspace {
                 // 已经在这一页时，再点一次回到列表；没保存的编辑留着。
                 if this.page == Page::Bots {
                     this.bots_view.update(cx, |view, cx| view.close(cx));
+                } else {
+                    this.bots_view.update(cx, |view, _| view.forget_note());
                 }
                 this.page = Page::Bots;
                 cx.notify();

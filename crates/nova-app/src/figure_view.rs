@@ -433,6 +433,7 @@ impl FigureView {
             let Ok(Ok(Some(path))) = picked.await else {
                 return;
             };
+            let path = crate::save_path::with_extension(path, &extension);
             let target = path.clone();
             let saved = cx
                 .background_spawn(async move {

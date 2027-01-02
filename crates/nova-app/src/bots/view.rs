@@ -82,6 +82,11 @@ impl BotsView {
         }
     }
 
+    /// 离开过这一页，上次的提示就过时了。
+    pub fn forget_note(&mut self) {
+        self.note = None;
+    }
+
     fn home(&mut self, cx: &mut Context<Self>) {
         self.screen = Screen::Home;
         cx.notify();
@@ -248,6 +253,7 @@ impl BotsView {
             let Ok(Ok(Some(path))) = picked.await else {
                 return;
             };
+            let path = crate::save_path::with_extension(path, "skill");
             let target = path.clone();
             let write = cx.background_spawn(async move { std::fs::write(target, export(&pack)) });
             let result = write.await;

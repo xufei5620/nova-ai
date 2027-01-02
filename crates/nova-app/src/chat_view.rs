@@ -1220,10 +1220,13 @@ impl ChatView {
         let folder = dirs::picture_dir().or_else(dirs::home_dir);
         let picked = cx.prompt_for_new_path(&folder.unwrap_or_default(), Some(&attachment.name));
         let data = data.clone();
+        let extension = attachment.name.rsplit_once('.').map(|(_, end)| end);
+        let extension = extension.unwrap_or("png").to_string();
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(path))) = picked.await else {
                 return;
             };
+            let path = crate::save_path::with_extension(path, &extension);
             let write = cx.background_spawn(async move { std::fs::write(path, &data) });
             if let Err(error) = write.await {
                 let _ = this.update(cx, |this, cx| {

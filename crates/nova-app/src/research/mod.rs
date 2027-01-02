@@ -531,6 +531,7 @@ impl ResearchView {
             let Ok(Ok(Some(path))) = picked.await else {
                 return;
             };
+            let path = crate::save_path::with_extension(path, "md");
             let result = std::fs::write(&path, text);
             let _ = this.update(cx, |this, cx| {
                 if let Screen::Checked(checked) = &mut this.screen {
