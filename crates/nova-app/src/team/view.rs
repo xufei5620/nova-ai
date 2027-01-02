@@ -175,7 +175,7 @@ impl TeamView {
                         this.set_draft(text.clone(), Vec::new(), window, cx);
                     }
                 }
-                ChangesEvent::Accepted(_) => {}
+                ChangesEvent::Accepted(_) | ChangesEvent::Undone => {}
             }),
             // 在别处下载好一家，这里马上能选。
             cx.subscribe(&downloads, |this, _, _: &Downloaded, cx| {

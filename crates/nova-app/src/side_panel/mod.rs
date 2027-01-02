@@ -702,7 +702,7 @@ impl SidePanel {
             (
                 Page::Changes,
                 tr(
-                    "改了哪些文件，可以逐个查看和撤销",
+                    "改了哪些文件，可以逐个查看和撤回",
                     "Review edited files one by one, or undo them",
                 ),
             ),

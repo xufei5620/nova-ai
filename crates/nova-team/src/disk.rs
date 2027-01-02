@@ -212,13 +212,7 @@ impl Disk {
             Some(Keep::Mine) => self.user.pick(&merged.tree, &mine, &conflicts)?,
             Some(Keep::Theirs) => self.user.pick(&merged.tree, &theirs, &conflicts)?,
         };
-        if let Err(error) = self.user.write_out(Some(&mine), &tree) {
-            // 写到一半失败（例如文件被别的程序占用），尽量恢复原样。
-            if let Ok(now) = self.user.take() {
-                let _ = self.user.write_out(Some(&now), &mine);
-            }
-            return Err(error);
-        }
+        self.user.replace(&mine, &tree)?;
         Ok(Ok(Applied {
             before: mine,
             after: self.user.take()?,
@@ -233,7 +227,7 @@ impl Disk {
         let merged = self.user.merge(&applied.after, &now, &applied.before)?;
         let kept: Vec<_> = merged.conflicts.into_iter().map(|c| c.path).collect();
         let tree = self.user.pick(&merged.tree, &now, &kept)?;
-        self.user.write_out(Some(&now), &tree)?;
+        self.user.replace(&now, &tree)?;
         Ok(Undone { kept })
     }
 
