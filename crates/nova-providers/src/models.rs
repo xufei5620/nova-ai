@@ -24,6 +24,8 @@ pub struct ModelList {
     pub chat: Vec<String>,
     /// 可以按描述画图的。
     pub images: Vec<String>,
+    /// 可以做视频的。
+    pub videos: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -115,9 +117,14 @@ fn sort_out(mut models: Vec<Model>, official_openai: bool, sorted: bool) -> Mode
         .filter(|model| draws(model))
         .map(|model| model.id.clone())
         .collect();
+    let videos: Vec<String> = models
+        .iter()
+        .filter(|model| films(model))
+        .map(|model| model.id.clone())
+        .collect();
     let chat = models
         .into_iter()
-        .filter(|model| !images.contains(&model.id))
+        .filter(|model| !images.contains(&model.id) && !videos.contains(&model.id))
         .filter(|model| match &model.output_modalities {
             Some(output) => output.iter().any(|kind| kind == "text"),
             None => true,
@@ -132,7 +139,11 @@ fn sort_out(mut models: Vec<Model>, official_openai: bool, sorted: bool) -> Mode
         .map(|model| model.id)
         .filter(|id| can_chat(id, official_openai))
         .collect();
-    ModelList { chat, images }
+    ModelList {
+        chat,
+        images,
+        videos,
+    }
 }
 
 /// 能不能按描述画图。接口注明了就按注明的，没有就看名称。
@@ -163,6 +174,26 @@ fn draws(model: &Model) -> bool {
             .any(|word| list.contains(&word))
     };
     (openai || has(&WORDS)) && !has(&NOT)
+}
+
+/// 能不能做视频。接口注明了就按注明的，没有就看名称。
+fn films(model: &Model) -> bool {
+    /// 名称里单独成词时，说明它是视频模型。
+    const WORDS: [&str; 7] = [
+        "hailuo", "kling", "seedance", "sora", "veo", "video", "vidu",
+    ];
+    if let Some(output) = &model.output_modalities {
+        return output.iter().any(|kind| kind == "video");
+    }
+    let kinds = model.supported_endpoint_types.as_deref().unwrap_or(&[]);
+    if !kinds.is_empty() {
+        return kinds.iter().any(|kind| kind == "openai-video");
+    }
+    let id = model.id.to_lowercase();
+    !id.starts_with("ft:")
+        && id
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| WORDS.contains(&word))
 }
 
 /// 中转站标注的、不能聊天的接口类型。
@@ -319,7 +350,29 @@ mod tests {
         ModelList {
             chat: Vec::new(),
             images: ids.iter().map(|id| id.to_string()).collect(),
+            videos: Vec::new(),
         }
+    }
+
+    #[test]
+    fn finds_models_that_make_videos() {
+        let mut named = model("some-model", 1.);
+        named.supported_endpoint_types = Some(vec!["openai-video".into()]);
+        let list = sort_out(
+            vec![
+                named,
+                model("grok-imagine-video-1.5", 3.),
+                model("veo-4", 2.),
+                model("gpt-6", 4.),
+            ],
+            false,
+            false,
+        );
+        assert_eq!(
+            list.videos,
+            ["grok-imagine-video-1.5", "veo-4", "some-model"]
+        );
+        assert_eq!(list.chat, ["gpt-6"]);
     }
 
     #[test]
@@ -467,7 +520,7 @@ mod tests {
             block_on(list_models(Protocol::Anthropic, &url, "test-key", false)),
             Ok(ModelList {
                 chat: vec!["claude-opus-5-6".into(), "claude-haiku-4-5-20251001".into()],
-                images: Vec::new()
+                ..ModelList::default()
             })
         );
         let request = requests.recv().unwrap().to_lowercase();
