@@ -406,8 +406,8 @@ impl Workspace {
                 alert
                     .title(tr("现在重启更新？", "Restart now?"))
                     .description(tr(
-                        "没发送的内容、打开的终端和侧边聊天，重启后都会丢失。",
-                        "Unsent messages, open terminals and side chats will be lost.",
+                        "没发送的附件、打开的终端和侧边聊天，重启后都会丢失。没发送的文字会留着。",
+                        "Unsent attachments, open terminals and side chats will be lost. Unsent text is kept.",
                     ))
                     .show_cancel(true)
                     .cancel_text(tr("取消", "Cancel"))
