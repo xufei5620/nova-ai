@@ -1,6 +1,9 @@
 //! 画示意图和数据图。加了论文就按论文画并核对出处，加了表格就画数据图，都没有就按描述画。
 
-use std::{path::PathBuf, rc::Rc};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 use gpui_kit::{
     component::{
@@ -55,7 +58,7 @@ pub struct FigureForm {
 impl FigureForm {
     pub fn new(
         models: SharedModels,
-        paper: Option<PathBuf>,
+        file: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -67,9 +70,11 @@ impl FigureForm {
                     "想画什么图？例如：画出这篇论文的方法流程",
                     "What should it show? For example: the method of this paper",
                 ))
-                .default_value(match paper {
-                    Some(_) => tr("画出这篇论文的方法流程", "Draw the method of this paper"),
-                    None => "",
+                .default_value(match &file {
+                    Some(path) if !is_sheet(path) => {
+                        tr("画出这篇论文的方法流程", "Draw the method of this paper")
+                    }
+                    _ => "",
                 })
         });
         let subscription = cx.subscribe_in(&request, window, |this, _, event, _, cx| {
@@ -89,8 +94,8 @@ impl FigureForm {
             error: None,
             _subscription: subscription,
         };
-        if let Some(paper) = paper {
-            this.read(paper, cx);
+        if let Some(file) = file {
+            this.read(file, cx);
         }
         this
     }
@@ -196,6 +201,14 @@ impl FigureForm {
         }));
         cx.notify();
     }
+}
+
+fn is_sheet(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| {
+        ["xlsx", "xlsm", "xlsb", "xls", "ods", "csv", "tsv"]
+            .iter()
+            .any(|sheet| extension.eq_ignore_ascii_case(sheet))
+    })
 }
 
 /// 返回图和要告诉用户的话。

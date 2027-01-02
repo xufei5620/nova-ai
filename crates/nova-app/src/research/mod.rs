@@ -188,9 +188,9 @@ impl ResearchView {
     }
 
     /// 画图的页面。`paper` 是已经选好的论文。
-    fn draw(&mut self, paper: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+    fn draw(&mut self, file: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
         let models = self.models.clone();
-        let form = cx.new(|cx| FigureForm::new(models, paper, window, cx));
+        let form = cx.new(|cx| FigureForm::new(models, file, window, cx));
         cx.subscribe(&form, |this, _, event, cx| match event {
             FormEvent::Drawn(drawn) => {
                 this.show(Screen::Home, cx);
@@ -492,6 +492,16 @@ impl ResearchView {
                     Feature::Figure => this.draw(None, window, cx),
                     _ => this.pick(feature, cx),
                 }))
+                .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().accent))
+                .on_drop(cx.listener(move |this, files: &ExternalPaths, window, cx| {
+                    let Some(path) = files.paths().first().cloned() else {
+                        return;
+                    };
+                    match feature {
+                        Feature::Figure => this.draw(Some(path), window, cx),
+                        _ => this.read(feature, path, cx),
+                    }
+                }))
                 .child(Icon::new(card.icon.clone()).mt_1())
                 .child(
                     div()
@@ -519,8 +529,8 @@ impl ResearchView {
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(tr(
-                        "选一件事，再选文件。支持 PDF、扫描件和 Word，画图还支持表格。",
-                        "Pick a task, then a file. PDF, scans and Word are supported, and tables for figures.",
+                        "点一件事再选文件，或者把文件拖到卡片上。支持 PDF、扫描件和 Word，画图还支持表格。",
+                        "Click a task and pick a file, or drop a file on a card. PDF, scans and Word are supported, and tables for figures.",
                     )),
             )
             .children(cards)
@@ -634,7 +644,7 @@ impl ResearchView {
                     .child(cost),
             )
             .child(
-                div().child(
+                div().flex().child(
                     Button::new("research-start")
                         .primary()
                         .label(tr("开始", "Start"))
@@ -836,7 +846,7 @@ impl Render for ResearchView {
                         .child(SharedString::from(message.clone())),
                 )
                 .child(
-                    div().child(
+                    div().flex().child(
                         Button::new("research-again")
                             .label(tr("返回", "Back"))
                             .on_click(cx.listener(|this, _, _, cx| this.show(Screen::Home, cx))),
@@ -848,7 +858,8 @@ impl Render for ResearchView {
             Screen::Checked(checked) => self.render_checked(checked, cx),
             Screen::Figure(form) => div().child(form.clone()),
         };
-        let back = (!matches!(self.screen, Screen::Home)).then(|| div().child(self.back(cx)));
+        let back =
+            (!matches!(self.screen, Screen::Home)).then(|| div().flex().child(self.back(cx)));
         div()
             .id("research-scroll")
             .size_full()
