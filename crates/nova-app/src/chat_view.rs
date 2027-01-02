@@ -42,7 +42,7 @@ use crate::{
         worker_picker,
     },
     draft,
-    draw_request::{wants_change, wants_picture},
+    draw_request::{wants_change, wants_edit, wants_picture},
     figure_view::{FigureEvent, FigureView},
     figures::{self, Figures},
     handoff,
@@ -358,7 +358,8 @@ impl ChatView {
         }
     }
 
-    /// 这句话要不要交给画图的模型。带了附件，或者正在改一张能编辑的图，都由聊天来回答。
+    /// 这句话要不要交给画图的模型。带了附件，或者正在改一张能编辑的图，都由聊天来回答；
+    /// 只带了一张图片、明说要怎么改画面的除外。
     fn draws(&self, text: &str) -> bool {
         let last = self.session.messages().last();
         let editable = last.is_some_and(|message| {
@@ -367,14 +368,21 @@ impl ChatView {
             message.role == Role::Assistant
                 && contents.any(|content| !matches!(content, AttachmentContent::Image(..)))
         });
-        let change =
-            || last.is_some_and(has_drawing) && wants_change(text) && self.backend.can_rework();
-        (wants_picture(text) || change())
+        let change = match &self.attachments[..] {
+            [] => {
+                wants_picture(text)
+                    || last.is_some_and(has_drawing)
+                        && wants_change(text)
+                        && self.backend.can_rework()
+            }
+            [one] => is_image(one) && wants_edit(text) && self.backend.can_rework(),
+            _ => false,
+        };
+        change
             && self.bot.is_none()
             && self.aside.is_none()
-            && self.attachments.is_empty()
             && self.reading.is_empty()
-            && !editable
+            && (!editable || !self.attachments.is_empty())
             && self.backend.drawing_model().is_some()
     }
 
@@ -1714,7 +1722,10 @@ fn drawing(history: &[Message]) -> Option<Drawing> {
     let (asked, before) = history.split_last()?;
     let mut drawing = Drawing::new(asked.text.as_str());
     let last = before.last().filter(|message| has_drawing(message));
-    if let Some(message) = last.filter(|_| wants_change(&asked.text)) {
+    let last = last.filter(|_| wants_change(&asked.text));
+    // 自己带了图的，改的是带来的那张。
+    let own = Some(asked).filter(|asked| asked.attachments.iter().any(is_image));
+    if let Some(message) = own.or(last) {
         let images = message.attachments.iter().rev();
         let found = images.filter_map(|attachment| match &attachment.content {
             AttachmentContent::Image(kind, data) => Some(Picture {
@@ -1729,9 +1740,11 @@ fn drawing(history: &[Message]) -> Option<Drawing> {
 }
 
 fn has_drawing(message: &Message) -> bool {
-    let image =
-        |attachment: &Attachment| matches!(attachment.content, AttachmentContent::Image(..));
-    message.role == Role::Assistant && message.attachments.iter().any(image)
+    message.role == Role::Assistant && message.attachments.iter().any(is_image)
+}
+
+fn is_image(attachment: &Attachment) -> bool {
+    matches!(attachment.content, AttachmentContent::Image(..))
 }
 
 /// 一张图在右侧栏里的编号，越靠后的消息越大。
@@ -2435,6 +2448,19 @@ trailer<</Size 7/Root 1 0 R>>
         backend.emit(SessionEvent::Completed);
         settle(cx);
         view.update(cx, |view, cx| view.truncate(2, cx));
+
+        // 自己带一张图来，说清楚怎么改画面才是改图。
+        let photo = Attachment::generated(b"\x89PNG\r\n\x1a\nme".to_vec()).unwrap();
+        for (text, draws) in [("把背景换成海边", true), ("把这张图里的字打出来", false)]
+        {
+            view.update(cx, |view, _| view.attachments = vec![photo.clone()]);
+            type_and_enter(window, text, cx);
+            let asked = backend.0.borrow().last().unwrap().0.clone();
+            assert_eq!(asked == [Message::user(format!("画 1：{text}"))], draws);
+            backend.emit(SessionEvent::Completed);
+            settle(cx);
+            view.update(cx, |view, cx| view.truncate(2, cx));
+        }
 
         // 重新生成仍然是画图，说别的则是聊天。
         view.update(cx, |view, cx| view.regenerate(cx));

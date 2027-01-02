@@ -273,11 +273,62 @@ pub fn wants_change(text: &str) -> bool {
         || SOFT_ENDS.iter().any(|word| end.ends_with(word))
 }
 
+/// 画面上的东西。
+const VISIBLE: [&str; 32] = [
+    "背景",
+    "照片",
+    "图片",
+    "这张图",
+    "画面",
+    "画风",
+    "风格",
+    "颜色",
+    "天空",
+    "光线",
+    "衣服",
+    "头发",
+    "发型",
+    "帽子",
+    "眼镜",
+    "路人",
+    "卡通",
+    "动漫",
+    "漫画",
+    "水彩",
+    "油画",
+    "素描",
+    "证件照",
+    "白底",
+    "蓝底",
+    "background",
+    "photo",
+    "picture",
+    "image",
+    "style",
+    "sky",
+    "cartoon",
+];
+
+/// 带着图来，要的却是图里的内容。
+const READS: [&str; 20] = [
+    "文字", "的字", "提取", "识别", "读", "内容", "信息", "数字", "公式", "题", "答案", "报错",
+    "错误", "按钮", "配色", "设计", "建议", "text", "extract", "error",
+];
+
+/// 带着一张自己的图时，这句话是不是要改这张图的画面。截图多半是拿来问的，
+/// 所以要同时说到怎么改和改画面上的什么。
+pub fn wants_edit(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let english = ["make ", "change ", "remove ", "replace ", "turn "];
+    wants_change(text) && (has(&CHANGES) || has(&english)) && has(&VISIBLE) && !has(&READS)
+}
+
 #[cfg(test)]
 mod tests {
     use nova_core::Message;
 
-    use super::{wants_change, wants_picture};
+    use super::{wants_change, wants_edit, wants_picture};
     use crate::figures::with_rules;
 
     /// 每句话只走一边：要么画图片，要么由聊天来画能编辑的图，或者先问清楚。
@@ -327,6 +378,32 @@ mod tests {
             "加油",
         ] {
             assert!(!wants_change(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn tells_an_edit_of_an_own_picture_from_a_question_about_it() {
+        for text in [
+            "把背景换成海边",
+            "帮我把这张照片变成卡通风格",
+            "去掉后面的路人",
+            "改成蓝底的证件照",
+            "Remove the background",
+            "Turn this photo into a cartoon",
+        ] {
+            assert!(wants_edit(text), "{text}");
+        }
+        for text in [
+            "把这张图里的文字打出来",
+            "把图片里的报错改成中文",
+            "这张照片是在哪里拍的？",
+            "把这张图片转成表格",
+            "这张图",
+            "这个界面的颜色怎么改成深色",
+            "把它加到日程里",
+            "Turn this picture into text",
+        ] {
+            assert!(!wants_edit(text), "{text}");
         }
     }
 
