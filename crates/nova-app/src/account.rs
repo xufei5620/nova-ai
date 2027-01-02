@@ -6,8 +6,8 @@ use gpui_kit::{prelude::*, *};
 use nova_agents::Gateway;
 use nova_core::tr;
 use nova_providers::{
-    AccountClient, AccountError, AccountInfo, AccountState, Balance, InboxItem, Link, ModelList,
-    NovaKey, ProviderConfig, list_models,
+    AccountClient, AccountError, AccountInfo, AccountState, Balance, InboxItem, Invites, Link,
+    ModelList, NovaKey, ProviderConfig, list_models,
 };
 use nova_store::{Store, delete_api_key, load_api_key, save_api_key};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ const SERVICE_URL: Option<&str> = option_env!("NOVA_SERVICE_URL");
 const POLL: Duration = Duration::from_secs(60);
 /// 刚注册时账号还在准备，查得勤一些。
 const POLL_PREPARING: Duration = Duration::from_secs(4);
+/// 每查这么多次余额，重新查一次能用的模型，服务上架或下架模型后不用重启。
+const MODELS_EVERY: u32 = 30;
 /// 每查这么多次余额，查一次消息。
 const INBOX_EVERY: u32 = 5;
 
@@ -57,6 +59,8 @@ pub struct Account {
     models: SharedModels,
     state: State,
     info: Option<AccountInfo>,
+    /// 打开账号页时才查询。
+    invites: Option<Invites>,
     inbox: Vec<InboxItem>,
     /// 用户上次选的模型。
     model: Option<String>,
@@ -86,6 +90,7 @@ fn init_at(root: &str, store: Store, models: SharedModels, cx: &mut App) {
             models,
             state: State::Loading,
             info: None,
+            invites: None,
             inbox: Vec::new(),
             model: None,
             direct: false,
@@ -230,12 +235,13 @@ impl Account {
         &self,
         email: String,
         code: String,
+        invite: Option<String>,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool, AccountError>> {
         let (root, direct) = (self.root.clone(), self.direct);
         cx.spawn(async move |this, cx| {
             let client = AccountClient::new(&root, None, direct);
-            let signed = client.verify(&email, &code).await?;
+            let signed = client.verify(&email, &code, invite.as_deref()).await?;
             let client = AccountClient::new(&root, Some(signed.token.clone()), direct);
             let key = match client.create_key("Nova AI").await {
                 Ok(key) => key,
@@ -268,7 +274,7 @@ impl Account {
             key: login.key.key.clone(),
         });
         self.state = State::SignedIn(login);
-        (self.info, self.inbox) = (None, Vec::new());
+        (self.info, self.invites, self.inbox) = (None, None, Vec::new());
         // 先用上次的模型，不等查询结果。
         if let Some(model) = self.model.clone() {
             self.use_model(&model);
@@ -306,10 +312,53 @@ impl Account {
             models.available.remove(&Provider::Nova);
         }
         self.state = State::SignedOut;
-        (self.info, self.inbox) = (None, Vec::new());
+        (self.info, self.invites, self.inbox) = (None, None, Vec::new());
         self.poll(cx);
         cx.emit(AccountEvent::SignedOut(reason));
         cx.notify();
+    }
+
+    // ---- 邀请 ----
+
+    pub fn invites(&self) -> Option<&Invites> {
+        self.invites.as_ref()
+    }
+
+    /// 查不到时不显示这一块，不打扰用户。
+    pub fn load_invites(&self, cx: &mut Context<Self>) {
+        let Some(login) = self.login() else { return };
+        let (client, token) = (self.client(), login.token.clone());
+        cx.spawn(async move |this, cx| {
+            let Ok(invites) = client.invites().await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                // 等待时可能换了账号。
+                if this.login().is_some_and(|login| login.token == token) {
+                    this.invites = Some(invites);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn enter_invite(
+        &self,
+        code: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), AccountError>> {
+        let client = self.client();
+        cx.spawn(async move |this, cx| {
+            client.enter_invite(&code).await?;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(invites) = &mut this.invites {
+                    invites.can_enter = false;
+                }
+                cx.notify();
+            });
+            Ok(())
+        })
     }
 
     // ---- 关联已有账号 ----
@@ -366,7 +415,9 @@ impl Account {
                 };
                 if signed_in {
                     let info = client.account().await;
-                    let Ok(lookup) = this.update(cx, |this, cx| this.set_info(info, cx)) else {
+                    let refresh = round % MODELS_EVERY == 0;
+                    let lookup = this.update(cx, |this, cx| this.set_info(info, refresh, cx));
+                    let Ok(lookup) = lookup else {
                         return;
                     };
                     if let Some(lookup) = lookup {
@@ -404,6 +455,7 @@ impl Account {
     fn set_info(
         &mut self,
         info: Result<AccountInfo, AccountError>,
+        refresh: bool,
         cx: &mut Context<Self>,
     ) -> Option<impl Future<Output = Result<ModelList, nova_providers::RequestError>> + use<>> {
         match info {
@@ -418,7 +470,7 @@ impl Account {
         cx.notify();
         let ready = self.info.as_ref()?.state == AccountState::Ready;
         let known = self.models.borrow().available.contains_key(&Provider::Nova);
-        if !ready || known {
+        if !ready || known && !refresh {
             return None;
         }
         let (url, key) = (format!("{}/v1", self.root), self.login()?.key.key.clone());
@@ -546,6 +598,15 @@ pub mod tests {
                             r#"{"state":"ready","linked_username":null,
                                 "balance":{"amount":12.5,"unit":"$"}}"#,
                         ),
+                        "GET /api/invite" => (
+                            200,
+                            r#"{"code":"ABCD2345","link":"https://nova.invalid/i/ABCD2345",
+                                "offer":{"spend":10,"inviter_reward":2,"invitee_reward":1.5,
+                                "unit":"$","max_rewards":50},"invited":3,
+                                "earned":[{"amount":2,"unit":"$"}],"friends":[],
+                                "can_enter":true}"#,
+                        ),
+                        "POST /api/invite/enter" => (200, r#"{"entered":true}"#),
                         "GET /v1/models" => (200, r#"{"data":[{"id":"gpt-5"},{"id":"gpt-4"}]}"#),
                         "GET /api/inbox" => (
                             200,
@@ -604,7 +665,7 @@ pub mod tests {
 
     pub fn sign_in(account: &gpui_kit::Entity<Account>, cx: &mut TestAppContext) {
         let signing = account.update(cx, |account, cx| {
-            account.sign_in(" Ming@Example.com ".into(), "123456".into(), cx)
+            account.sign_in(" Ming@Example.com ".into(), "123456".into(), None, cx)
         });
         signing.detach();
         wait(cx, |cx| {

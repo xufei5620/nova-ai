@@ -119,6 +119,32 @@ impl InboxItem {
     }
 }
 
+/// 现在的邀请奖励，金额的单位都是 `unit`。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct InviteOffer {
+    /// 朋友要花到这么多，双方才有奖励。
+    pub spend: f64,
+    pub inviter_reward: f64,
+    pub invitee_reward: f64,
+    pub unit: String,
+    /// 一个人最多拿几次。
+    pub max_rewards: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Invites {
+    pub code: String,
+    /// 发给朋友的网页。
+    pub link: Option<String>,
+    /// 没有奖励时为空。
+    pub offer: Option<InviteOffer>,
+    pub invited: u32,
+    /// 已经到账的，每种货币一项。
+    pub earned: Vec<Balance>,
+    /// 刚注册不久，还能补填邀请码。
+    pub can_enter: bool,
+}
+
 /// 安装包的临时下载地址。里面带着签名，不要写进日志或错误提示。
 #[derive(Clone, PartialEq, Eq)]
 pub struct Download {
@@ -211,8 +237,12 @@ impl AccountClient {
     }
 
     /// 用验证码登录，没有注册过的邮箱会自动注册。
-    pub async fn verify(&self, email: &str, code: &str) -> Result<SignedIn> {
-        let body = json!({"email": email, "code": code, "device": std::env::consts::OS});
+    /// 邀请码只在注册时有用，已经注册过的会忽略它。
+    pub async fn verify(&self, email: &str, code: &str, invite: Option<&str>) -> Result<SignedIn> {
+        let mut body = json!({"email": email, "code": code, "device": std::env::consts::OS});
+        if let Some(invite) = invite {
+            body["invite"] = invite.into();
+        }
         self.call(Method::POST, "/api/auth/verify", Some(body))
             .await
     }
@@ -252,6 +282,19 @@ impl AccountClient {
         let body = json!({"ticket": ticket, "code": code});
         let _: Value = self
             .call(Method::POST, "/api/account/link/verify", Some(body))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn invites(&self) -> Result<Invites> {
+        self.call(Method::GET, "/api/invite", None).await
+    }
+
+    /// 注册时忘了填邀请码，几天内可以补。
+    pub async fn enter_invite(&self, code: &str) -> Result<()> {
+        let body = json!({"code": code});
+        let _: Value = self
+            .call(Method::POST, "/api/invite/enter", Some(body))
             .await?;
         Ok(())
     }
